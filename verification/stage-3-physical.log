@@ -181,6 +181,7 @@ PASS rejected real Pi restore preserved live workspace, RAM, instructions, conve
 2026/12/03 20:25:44 SBOX REST restore phase +228.300358ms HTTP response written
 PASS after SIGKILL and real daemon restart: original workspace, original guest tmpfs, original Pi provider context and unchanged usage; cold REST restore=1751.192 ms
 MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=18.766 ms
+PASS token limit=1024000, confirmed=40960, remaining reservation=0, guest exit=137, replenished=IDLE
 MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [0.0, 3.223981900452489]; CPU changes (percentage points) [0.0, 0.014027198160846036]
 MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 1); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0, 0.0022812908319503333]
 MEASURE OOM-kill/PID-limit counters (0, 1) -> (0, 1); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0, 0.033246877610207615]
@@ -220,6 +221,7 @@ PASS rejected real Pi restore preserved live workspace, RAM, instructions, conve
 2026/12/03 20:32:37 SBOX REST restore phase +158.194046ms HTTP response written
 PASS after SIGKILL and real daemon restart: original workspace, original guest tmpfs, original Pi provider context and unchanged usage; cold REST restore=1740.356 ms
 MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=21.815 ms
+PASS token limit=1024000, confirmed=40960, remaining reservation=0, guest exit=137, replenished=IDLE
 MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [0.1811992093125412, 3.4615384615384617]; CPU changes (percentage points) [0.0, 0.029990123091221968]
 MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 1); peak RAM changes (%) [0.0, 3.927148548662493]; CPU changes (percentage points) [0.0, 0.004062339094527426]
 MEASURE OOM-kill/PID-limit counters (0, 1) -> (0, 1); peak RAM changes (%) [0.17033961460662195, 3.2721010332950633]; CPU changes (percentage points) [0.0, 0.014020873783305826]
@@ -262,6 +264,7 @@ PASS rejected real Pi restore preserved live workspace, RAM, instructions, conve
 2026/12/03 20:44:04 SBOX REST restore phase +72.669647ms HTTP response written
 PASS after SIGKILL and real daemon restart: original workspace, original guest tmpfs, original Pi provider context and unchanged usage; cold REST restore=1091.046 ms
 MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=11.834 ms
+PASS token limit=1024000, confirmed=40960, remaining reservation=0, guest exit=137, replenished=IDLE
 MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0015272685693561972, 0.005614708748145403]
 MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 1); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0008386957573114573, 0.01447399461460784]
 MEASURE OOM-kill/PID-limit counters (0, 1) -> (0, 1); peak RAM changes (%) [0.0, 2.819332566168009]; CPU changes (percentage points) [0.0012785935296007083, 0.02276441121916442]
@@ -306,6 +309,7 @@ PASS rejected real Pi restore preserved live workspace, RAM, instructions, conve
 2026/12/03 20:45:07 SBOX REST restore phase +178.282249ms HTTP response written
 PASS after SIGKILL and real daemon restart: original workspace, original guest tmpfs, original Pi provider context and unchanged usage; cold REST restore=1820.988 ms
 MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=17.055 ms
+PASS token limit=1024000, confirmed=40960, remaining reservation=0, guest exit=137, replenished=IDLE
 MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0, 0.017526586558538185]
 MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 1); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0, 0.0037047155171711643]
 MEASURE OOM-kill/PID-limit counters (0, 1) -> (0, 1); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0, 0.02317525399340674]
@@ -352,6 +356,7 @@ PASS rejected real Pi restore preserved live workspace, RAM, instructions, conve
 2026/12/03 20:49:48 SBOX REST restore phase +157.990704ms HTTP response written
 PASS after SIGKILL and real daemon restart: original workspace, original guest tmpfs, original Pi provider context and unchanged usage; cold REST restore=1865.559 ms
 MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=18.014 ms
+PASS token limit=1024000, confirmed=40960, remaining reservation=0, guest exit=137, replenished=IDLE
 MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [0.1945417153020955, 0.0]; CPU changes (percentage points) [0.0, 0.009821012809108229]
 MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 1); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0, 0.009925740485277612]
 MEASURE OOM-kill/PID-limit counters (0, 1) -> (0, 1); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0, 0.02680207512299146]
@@ -410,6 +415,7 @@ PASS rejected real Pi restore preserved live workspace, RAM, instructions, conve
 2026/12/03 20:52:14 SBOX REST restore phase +86.863678ms HTTP response written
 PASS after SIGKILL and real daemon restart: original workspace, original guest tmpfs, original Pi provider context and unchanged usage; cold REST restore=1353.880 ms
 MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=27.688 ms
+PASS token limit=1024000, confirmed=40960, remaining reservation=0, guest exit=137, replenished=IDLE
 MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [37.97644044272038, 0.0]; CPU changes (percentage points) [0.9932085761961401, 0.013207521854923812]
 MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 1); peak RAM changes (%) [0.21230204268992425, 2.077484559236384]; CPU changes (percentage points) [0.0, 0.008620544395232368]
 MEASURE OOM-kill/PID-limit counters (0, 1) -> (0, 1); peak RAM changes (%) [0.0, 3.764705882352941]; CPU changes (percentage points) [0.001746848533444528, 0.022370568324555182]
@@ -470,6 +476,7 @@ PASS rejected real Pi restore preserved live workspace, RAM, instructions, conve
 2026/12/03 21:13:51 SBOX REST restore phase +172.060611ms HTTP response written
 PASS after SIGKILL and real daemon restart: original workspace, original guest tmpfs, original Pi provider context and unchanged usage; cold REST restore=1693.773 ms
 MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=25.591 ms
+PASS token limit=1024000, confirmed=40960, remaining reservation=0, guest exit=137, replenished=IDLE
 PASS production crun Guest live-log tail and resume offsets 8208/40976, 40993 stored bytes, natural close and complete REST ranges
 MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [37.96319191776467, 3.667621776504298]; CPU changes (percentage points) [1.0902646930230062, 0.023146069266781907]
 MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 1); peak RAM changes (%) [0.0, 2.1006080707573247]; CPU changes (percentage points) [0.0, 0.005140592185244985]
@@ -540,6 +547,7 @@ PASS rejected real Pi restore preserved live workspace, RAM, instructions, conve
 2026/12/03 21:02:14 SBOX REST restore phase +139.837811ms HTTP response written
 PASS after SIGKILL and real daemon restart: original workspace, original guest tmpfs, original Pi provider context and unchanged usage; cold REST restore=1550.523 ms
 MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=23.434 ms
+PASS token limit=1024000, confirmed=40960, remaining reservation=0, guest exit=137, replenished=IDLE
 PASS production crun Guest live-log tail and resume offsets 8208/40976, 40993 stored bytes, natural close and complete REST ranges
 PASS production cold L1 terminal starts only the second configured node, reconnects, and revokes the cookie with zero token/model activity
 MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [0.0, 2.3917995444191344]; CPU changes (percentage points) [0.00175651835578448, 0.011144169911591575]
@@ -556,6 +564,7 @@ MEASURE default host uplink eth0 outgoing mesh packets: 0 packets captured
     physical_test.go:193: L1 cold guest-ready P95=19.582042ms, n=20, limit=60ms
     physical_test.go:258: L1 guest interrupt P95=3.030698ms, n=24, limit=50ms
 MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=21.389 ms
+PASS token limit=1024000, confirmed=40960, remaining reservation=0, guest exit=137, replenished=IDLE
 PASS production crun Guest live-log tail and resume offsets 8208/40976, 40993 stored bytes, natural close and complete REST ranges
 PASS production cold L1 terminal starts only the second configured node, reconnects, and revokes the cookie with zero token/model activity
 MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [0.0, 2.304665542439573]; CPU changes (percentage points) [0.0, 0.009386853616467489]
@@ -572,6 +581,7 @@ MEASURE default host uplink eth0 outgoing mesh packets: 0 packets captured
     physical_test.go:193: L1 cold guest-ready P95=23.078454ms, n=20, limit=60ms
     physical_test.go:258: L1 guest interrupt P95=2.590268ms, n=24, limit=50ms
 MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=14.332 ms
+PASS token limit=1024000, confirmed=40960, remaining reservation=0, guest exit=137, replenished=IDLE
 PASS production crun Guest live-log tail and resume offsets 8208/40976, 40993 stored bytes, natural close and complete REST ranges
 PASS production cold L1 terminal starts only the second configured node, reconnects, and revokes the cookie with zero token/model activity
 MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [0.09979515730868217, 4.271070615034168]; CPU changes (percentage points) [0.0, 0.004595370986299405]
@@ -647,6 +657,7 @@ PASS actual daemon/Chromium applied lab-mesh without a model turn and executed g
 PASS embedded workbench, HttpOnly login/logout, task creation, persisted selection, live replay, and fail-closed terminal
 PASS after the untimed Chromium restore: real Pi provider context, L2 tmpfs and workspace selected the original branch; confirmed usage was preserved
 MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=13.096 ms
+PASS token limit=1024000, confirmed=40960, remaining reservation=0, guest exit=137, replenished=IDLE
 PASS production crun Guest live-log tail and resume offsets 8208/40976, 40993 stored bytes, natural close and complete REST ranges
 PASS production cold L1 terminal starts only the second configured node, reconnects, and revokes the cookie with zero token/model activity
 MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [0.0, 2.2752497225305217]; CPU changes (percentage points) [0.0, 0.01711662030834002]
@@ -721,6 +732,7 @@ PASS actual daemon/Chromium opened and refreshed a native Pi checkpoint link and
 PASS actual daemon/Chromium applied lab-mesh without a model turn and executed guest shell commands after a cold connection and reconnect at zero token usage
 PASS after the untimed Chromium restore: real Pi provider context, L2 tmpfs and workspace selected the original branch; confirmed usage was preserved
 MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=9.612 ms
+PASS token limit=1024000, confirmed=40960, remaining reservation=0, guest exit=137, replenished=IDLE
 PASS production crun Guest live-log tail and resume offsets 8208/40976, 40993 stored bytes, natural close and complete REST ranges
 PASS production cold L1 terminal starts only the second configured node, reconnects, and revokes the cookie with zero token/model activity
 MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0, 0.00396777120443835]
@@ -795,6 +807,7 @@ PASS actual daemon/Chromium opened and refreshed a native Pi checkpoint link and
 PASS actual daemon/Chromium applied lab-mesh without a model turn and executed guest shell commands after a cold connection and reconnect at zero token usage
 PASS after the untimed Chromium restore: real Pi provider context, L2 tmpfs and workspace selected the original branch; confirmed usage was preserved
 MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=24.416 ms
+PASS token limit=1024000, confirmed=40960, remaining reservation=0, guest exit=137, replenished=IDLE
 PASS production crun Guest live-log tail and resume offsets 8208/40976, 40993 stored bytes, natural close and complete REST ranges
 PASS production cold L1 terminal starts only the second configured node, reconnects, and revokes the cookie with zero token/model activity
 MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0, 0.005108046189967186]
@@ -806,3 +819,20 @@ MEASURE 10.000214s, 895 API calls, P99=19.441 ms, RX=134406.0 PPS, CPU/quota=0.9
 MEASURE production br-lab forward hook=133999.7 PPS
 MEASURE loaded br-lab conntrack entries 0 -> 0
 MEASURE default host uplink eth0 outgoing mesh packets: 0 packets captured
+
+# w25 | https://github.com/AI4Tuffy/sbox/actions/runs/47207552016/job/144615801825
+    physical_test.go:193: L1 cold guest-ready P95=18.956936ms, n=20, limit=60ms
+    physical_test.go:258: L1 guest interrupt P95=2.507381ms, n=24, limit=50ms
+MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=11.471 ms
+PASS token limit=1024000, confirmed=40960, remaining reservation=0, guest exit=137, replenished=IDLE
+PASS production crun Guest live-log tail and resume offsets 8208/40976, 40993 stored bytes, natural close and complete REST ranges
+PASS production cold L1 terminal starts only the second configured node, reconnects, and revokes the cookie with zero token/model activity
+MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [0.0, 3.4944670937682005]; CPU changes (percentage points) [0.0, 0.007617129618291252]
+MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 1); peak RAM changes (%) [0.0, 3.7122969837587005]; CPU changes (percentage points) [0.0, 0.01221711533392257]
+MEASURE OOM-kill/PID-limit counters (0, 1) -> (0, 1); peak RAM changes (%) [0.27600389652559804, 0.0]; CPU changes (percentage points) [0.0, 0.012466049882757957]
+MEASURE OOM-kill/PID-limit counters (0, 1) -> (4, 1); peak RAM changes (%) [0.04884137407065719, 0.3446295232624928]; CPU changes (percentage points) [0.011060027247582975, 0.0007998631579276272]
+MEASURE after OOM: worker=FAILED, peer exec=0, task=RUNNING
+MEASURE 9.999142s, 930 API calls, P99=12.360 ms, RX=163463.6 PPS, CPU/quota=0.9988, RX counters=32, sample spans=9.663/7.807 ms
+MEASURE production br-lab forward hook=165131.9 PPS
+MEASURE loaded br-lab conntrack entries 0 -> 0
+MEASURE default host uplink eth0 outgoing mesh packets: , link-type EN10MB (Ethernet), snapshot length 64 bytes
