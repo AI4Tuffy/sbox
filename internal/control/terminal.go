@@ -34,7 +34,7 @@ func (c *Core) admitTerminal(ctx context.Context, id, name string, b *live, shel
 		b.mu.Unlock()
 		return nil, "", nil, sql.ErrNoRows
 	}
-	if b.stopping != nil || b.checkpointing || t.State == "INTERRUPTING" || t.State == "PAUSED" || (t.Blocked != nil && !t.CanResumeBudget()) {
+	if b.stopping != nil || b.checkpointing || t.State == "INTERRUPTING" || t.State == "PAUSED" || !t.CanResumeBudget() {
 		b.mu.Unlock()
 		return nil, "", nil, conflict("terminal unavailable while the task is paused, interrupting, or restoring")
 	}

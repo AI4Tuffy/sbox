@@ -11,7 +11,7 @@
 - [x] `scripts/verify_acceptance.sh`、`verification/`。构建、静态尺寸、Go race/vet、Guest 取消、流式预算、实际浏览器和缺少主机条件时的非零退出。
 - [x] PVE 上实测 L1/L2/L3、五节点 DAX、L2 空载 PSS、实体任务级联打断、virtio-fs 路径、网络边界、XFS 块与 inode 配额、四个执行域的凭证哨兵。
 - [x] 真实免费模型逐请求核对 token，验证触限、加额、进程清理和重启持久性。美元计费可选。
-- [ ] L2 冷启动与恢复时延、500k PPS 满载控制面、故障窗口控制域内存波动。含真实 Pi 的端到端恢复及本轮云端 KVM、PVE 原始现场读数见[本轮验收](verification/STAGE-3.md)。
+- [ ] L2 冷启动与恢复时延、500k PPS 满载控制面、故障窗口控制域内存波动与重复流式帧率。含真实 Pi 的端到端恢复及本轮云端 KVM、PVE 原始现场读数见[本轮验收](verification/STAGE-3.md)。
 - [ ] 流式 UI 稳定达到 ≥60 FPS、零长任务、CLS 0。此前 PVE 三次达标；本轮云端 Chromium 保留每次帧率、长任务和位移。
 - [ ] 物理 GPU 长时间端到端实测，当前 Chromium 使用软件 WebGL。
 - [x] 原生 Pi 会话树按父 ID 和游标分页浏览。Pi 成功结束后在全 L2 拓扑空闲时自动保存恢复点。恢复建立独立原生会话，真实 Pi 验证归档叶、分叉内容、独立追加和重新打开。

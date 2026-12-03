@@ -88,6 +88,14 @@ func TestColdTerminalFailurePreservesPeerAndModelQuota(t *testing.T) {
 	}
 	if err := db.Update(task.ID, "task.state", func(current *state.Task) error {
 		current.State = "IDLE"
+		current.UsedTokens = current.TokenLimit
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checkFailure(authorization, http.StatusConflict)
+	if err := db.Update(task.ID, "task.state", func(current *state.Task) error {
+		current.UsedTokens = 0
 		return nil
 	}); err != nil {
 		t.Fatal(err)

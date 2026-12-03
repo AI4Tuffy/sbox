@@ -86,12 +86,15 @@ The hosted qualification used disposable Ubuntu runners with a working KVM devic
 | `204b917` | 299.076 ms | 273.968 ms | 44,476,416 / 46,656,512 bytes | [Hosted job](https://github.com/AI4Tuffy/sbox/actions/runs/47190802572/job/144555449895) |
 | `dc288bc` | 363.100 ms | 336.511 ms | 44,465,152 / 46,582,784 bytes | [Hosted job](https://github.com/AI4Tuffy/sbox/actions/runs/47191825585/job/144559111094) |
 | `02737390` | 348.967 ms | 319.831 ms | 44,533,760 / 46,585,856 bytes | [Hosted job](https://github.com/AI4Tuffy/sbox/actions/runs/47198316596/job/144582569490) |
+| `707c1395` | 223.630 ms | 196.518 ms | 44,581,888 / 46,711,808 bytes | [Hosted job](https://github.com/AI4Tuffy/sbox/actions/runs/47199432491/job/144586603081) |
 
 In `204b917`, ordinary guest execution reported KASLR enabled on both compressed kernels and disabled on the legacy PVH ELF. The default gzip image measured 236.356 ms P95 outside the paired comparison. The guest reported `Vulnerable: Safe RET, no microcode` on this runner. Safe RET was active, and the guest reported that IBPB-extending microcode was missing. [Hosted job](https://github.com/AI4Tuffy/sbox/actions/runs/47190802572/job/144555449895)
 
 The early Rust trace failed with PID 1 SIGSEGV after the EROFS mount. The `dc288bc` runner completed the kernel-initcall-only diagnostic and isolated the failure to the Guest diagnostic path. The boot report now runs a separate collector process on a host request after an ordinary Guest heartbeat. The current x86-64 guest passed the local static ELF and inherited-socket checks at 619,304 bytes. [Hosted diagnostic split](https://github.com/AI4Tuffy/sbox/actions/runs/47191825585/job/144559111094)
 
 In `02737390`, the post-heartbeat reports completed on real KVM for the protected gzip and LZ4 images and the legacy ELF. Each combined report returned eight named initcalls and the actual KASLR state. The separately sampled steady PSS after 2.5 s was 44,431,360 bytes for gzip and 46,630,912 bytes for LZ4. The ordinary default gzip image reached 273.386 ms cold P95. [Hosted diagnostic and idle-memory measurements](https://github.com/AI4Tuffy/sbox/actions/runs/47198316596/job/144582569490)
+
+In `707c1395`, the protected compressed kernels again completed the reports. The default gzip image measured 235.381 ms cold P95. With free-page reporting enabled, steady PSS after 2.5 s was 37,511,168 bytes for gzip and 37,528,576 bytes for LZ4. The immediate LZ4 peak exceeded 45,000,000 bytes. The native runtime restore measured 79.764 ms P95 with post-restore cgroup PSS at 40,033,280 bytes. [Hosted boot, memory and runtime-restore measurements](https://github.com/AI4Tuffy/sbox/actions/runs/47199432491/job/144586603081)
 
 ## Restore failure and cleanup regression checks
 
@@ -105,3 +108,7 @@ In `02737390`, the post-heartbeat reports completed on real KVM for the protecte
 - A policy change on a retired network link returns an availability error.
 
 The physical L2 suite also injects a rejected session commit after workspace reattachment. It checks guest workspace availability at the commit callback and original file contents after rollback. That test requires a real CHV guest and remains unavailable in this executor. If physical cleanup cannot remove a sandbox bundle, the verifier retains its runtime state, XFS quota and workspace for recovery.
+
+In hosted KVM run `6a793118`, `MixedDiskRestore` reattached both legacy unplugged/anonymous and native protocol/file-backed checkpoints in both directions. For each direction, a rejected callback preserved the prior workspace and random tmpfs pages, and the committed branch supported guest-to-host and host-to-guest workspace I/O and a renewed checkpoint. `NativeParkedGroup` resumed the same two original VMs after rejection, preserving both RAM payloads and their distinct read-only and writable source policies. A later commit restored both nodes. [Hosted mixed-format and parked-group results](https://github.com/AI4Tuffy/sbox/actions/runs/47201020923/job/144592364771)
+
+The same runner verified that L3 GDB is disabled by default. With debugging enabled, GDB 15 attached to the private Unix socket and detached in batch mode, after which the Guest answered its heartbeat. The exercised workspace could not see the socket. The runner also completed 20 L3 boots using the runtime EROFS image, and five concurrent L2 readers of its 1 GiB fixture reduced host `MemAvailable` by 17,723,392 bytes at peak. [Hosted L3 debug and shared image results](https://github.com/AI4Tuffy/sbox/actions/runs/47201020923/job/144592364771)

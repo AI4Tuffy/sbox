@@ -19,9 +19,13 @@ token = secrets.token_hex(24)
 env = {**os.environ, "SBOX_ADMIN_TOKEN": token}
 # No billable model is necessary for the cold control-plane checks.
 env.pop("SBOX_MODEL_KEY", None)
+env.pop("CREDENTIALS_DIRECTORY", None)
 with tempfile.TemporaryDirectory() as folder:
     data = Path(folder) / "state"
     env["SBOX_RUNTIME_STATE"] = str(Path(folder) / "runtime")
+    if not args.api_only:
+        # Exercise the real capability checks with a deterministic missing runtime.
+        env.update(SBOX_CRUN=str(Path(folder) / "missing-crun"), SBOX_NETWORK_ENABLED="0")
     p = subprocess.Popen([ROOT / "bin/sboxd", "-data", data, "-listen", "127.0.0.1:0"],
                          stderr=subprocess.PIPE, text=True, env=env)
     try:

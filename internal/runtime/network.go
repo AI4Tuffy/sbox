@@ -135,11 +135,11 @@ func (t *taskNetwork) nft(ctx context.Context, rules string) error {
 // with a single concatenated-set lookup, independent of task size.
 const bridgePolicy = `table bridge sbox {
  counter mesh_forward { }
- map members_v4 { type ifname . ether_addr . ipv4_addr : verdict; }
- map members_arp { type ifname . ether_addr . ipv4_addr . ether_addr : verdict; }
- set mesh_ports { type ifname; }
- set proxy_ports { type ifname; }
- set proxy_tcp { type ifname . inet_service; }
+ map members_v4 { type iface_index . ether_addr . ipv4_addr : verdict; }
+ map members_arp { type iface_index . ether_addr . ipv4_addr . ether_addr : verdict; }
+ set mesh_ports { type iface_index; }
+ set proxy_ports { type iface_index; }
+ set proxy_tcp { type iface_index . inet_service; }
  chain audit_rate {
   meter audited_packets size 512 { iifname limit rate over 2000/second burst 64 packets } drop
   meter audited_bytes size 512 { iifname limit rate over 2 mbytes/second } drop
@@ -148,15 +148,15 @@ const bridgePolicy = `table bridge sbox {
  chain audit_ipv4 { jump audit_rate; notrack accept; }
  chain audit_arp { jump audit_rate; accept; }
  chain raw { type filter hook prerouting priority -310; policy drop;
-  ether type ip iifname . ether saddr . ip saddr vmap @members_v4
-  ether type arp iifname . ether saddr . arp saddr ip . arp saddr ether vmap @members_arp
+  ether type ip meta iif . ether saddr . ip saddr vmap @members_v4
+  ether type arp meta iif . ether saddr . arp saddr ip . arp saddr ether vmap @members_arp
  }
  chain forward { type filter hook forward priority -210; policy drop;
-  iifname @mesh_ports oifname @mesh_ports counter name mesh_forward accept
+  meta iif @mesh_ports meta oif @mesh_ports counter name mesh_forward accept
  }
  chain input { type filter hook input priority -210; policy drop;
-  iifname @proxy_ports ether type arp arp daddr ip 10.82.0.1 accept
-  ip daddr 10.82.0.1 meta l4proto tcp iifname . tcp dport @proxy_tcp accept
+  meta iif @proxy_ports ether type arp arp daddr ip 10.82.0.1 accept
+  ip daddr 10.82.0.1 meta l4proto tcp meta iif . tcp dport @proxy_tcp accept
  }
 }
 table inet sboxraw {
@@ -181,6 +181,8 @@ func membershipRules(links []*link, replace bool) string {
 		if policy == "offline" {
 			continue
 		}
+		// nft resolves this managed name to its kernel ifindex inside
+		// the task namespace while applying this transaction.
 		name := strconv.Quote(l.dev)
 		identity := name + " . " + l.mac + " . " + l.addr
 		ipVerdict, arpVerdict := "goto allow_ipv4", "accept"
@@ -431,6 +433,13 @@ func (l *link) close(ctx context.Context, taskID string) error {
 		}
 		l.gateway = nil
 	}
+	// Revoke the interface index while the port is still owned. A later
+	// kernel interface cannot inherit permissions even if an index is reused.
+	if l.task.bridged && len(l.task.links) > 1 {
+		if err := l.task.nft(ctx, l.task.rules()); err != nil {
+			return err
+		}
+	}
 	if l.hasPeer {
 		if err := l.task.removeNamespace(ctx, l.peerNS); err != nil {
 			return err
@@ -458,11 +467,7 @@ func (l *link) close(ctx context.Context, taskID string) error {
 			}
 			l.hasDev = false
 		}
-		if l.task.bridged {
-			if err := l.task.nft(ctx, l.task.rules()); err != nil {
-				return err
-			}
-		}
+
 	}
 	delete(l.task.links, l.dev)
 	return nil
