@@ -80,10 +80,20 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 	}
 	n.vm = vm
 	n.diagnostics.onPanic = func() { n.fail(errors.New("guest kernel panicked")) }
-	if err := m.startFilesystem(ctx, vm, false); err != nil {
+	// The filesystem server only needs the prepared workspace and cgroup.
+	// It can enter its private namespaces while the host provisions the TAP.
+	if err := runParallel(2, func(i int) error {
+		if i == 0 {
+			err := m.attachNetwork(ctx, n)
+			n.bootPhase("network ready")
+			return err
+		}
+		err := m.startFilesystem(ctx, vm, false)
+		n.bootPhase("virtiofsd ready")
+		return err
+	}); err != nil {
 		return err
 	}
-	n.bootPhase("virtiofsd ready")
 	c := m.cfg
 	for _, path := range []string{c.BaseImage, c.RuntimesImage, c.Kernel, c.L3Kernel, n.spec.Kernel} {
 		if strings.ContainsAny(path, ",\n\r") {

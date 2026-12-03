@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronRight, Command, Folder, Plus, Server, X } from 'lucide-react'
+import { ChevronDown, ChevronRight, Command, Folder, LockKeyhole, Plus, Server, X } from 'lucide-react'
 import { createContext, memo, useContext, useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { useStore } from 'zustand'
@@ -30,7 +30,7 @@ export function Status({ state }: { state: string }) {
 const NodeRow = memo(function NodeRow({ item, selected, feed, select }: { item: Node; selected: boolean; feed: Feed; select: (name: string) => void }) {
   const pss = useStore(feed, (state) => Object.hasOwn(state.telemetry.node_pss_bytes, item.name) ? state.telemetry.node_pss_bytes[item.name] : item.pss_bytes)
   return <button className={`tree-row node-row ${selected ? 'selected' : ''}`} onClick={() => select(item.name)} aria-pressed={selected}>
-    <div><div className="tree-title">{item.name}</div><div className="tree-meta"><span className="level">{item.level}</span><span className="numeric">{bytes(pss)}</span></div></div><Status state={item.state} />
+    <div><div className="tree-title">{item.name}</div><div className="tree-meta"><span className="level">{item.level}</span>{item.source_read_only && <span title="Read-only /workspace/src" aria-label="Read-only source"><LockKeyhole size={11} /></span>}<span className="numeric">{bytes(pss)}</span></div></div><Status state={item.state} />
   </button>
 })
 

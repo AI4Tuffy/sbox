@@ -143,9 +143,15 @@ def daemon(data, work, env):
                 print(transcript, file=sys.stderr, flush=True)
             raise
         finally:
-            if proc.poll() is None:
-                subprocess.run(["systemctl", "stop", unit], stdout=subprocess.DEVNULL, check=True, timeout=30)
-            proc.wait(timeout=30)
+            try:
+                if proc.poll() is None:
+                    subprocess.run(["systemctl", "stop", unit], stdout=subprocess.DEVNULL, check=True, timeout=30)
+                proc.wait(timeout=30)
+            finally:
+                if proc.poll() is None:
+                    subprocess.run(["systemctl", "kill", "--signal=SIGKILL", unit], stdout=subprocess.DEVNULL, check=False, timeout=5)
+                    proc.kill()
+                    proc.wait(timeout=10)
 
 
 def run_turn(api, route, server, turn):
@@ -240,8 +246,10 @@ def exercise(data, work, server):
         expect_file(api, route, "changed")
         used = api(route)["used_tokens"]
     with daemon(data, work, env) as api:
-        if api(route)["state"] != "FAILED":
+        restarted = api(route)
+        if restarted["state"] != "FAILED" or restarted["used_tokens"] != used:
             raise RuntimeError("restarted daemon did not reap the previous execution domains")
+        expect_file(api, route, "changed")
         check_tree(api, route, original)
         restart_ms = restore(api, route, original)
         expect_file(api, route, "original")

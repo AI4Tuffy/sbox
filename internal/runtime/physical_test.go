@@ -314,6 +314,17 @@ func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
 		}
 	}
 	measured(t, "L2 reflink, VM-memory restore and virtiofs reattachment", samples, 80*time.Millisecond)
+	t.Run("RestorePhases", func(t *testing.T) {
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		ctx = context.WithValue(ctx, restoreTraceKey{}, func(phase string) {
+			t.Logf("SBOX restore profile +%s %s", time.Since(start), phase)
+		})
+		if err := m.Restore(ctx, []*Node{n}, path); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func memAvailable() (int64, error) {

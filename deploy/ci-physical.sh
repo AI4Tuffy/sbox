@@ -348,7 +348,7 @@ run_workloads() {
         else
             run_hosted_gate "$label" sudo -n env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 \
                 "${runtime[@]}" "SBOX_QUALIFY_CONTROL_SLICE=$agent_slice" \
-                timeout --signal=INT --kill-after=30s 8m "$repo/scripts/verify-task-workloads.py" --gate "$label"
+                timeout --signal=INT --kill-after=30s 8m python3 "$repo/scripts/verify-task-workloads.py" --gate "$label"
         fi
     done
 }
@@ -419,21 +419,31 @@ full() {
     mkdir -p "$stage/bin" "$stage/tmp"
     mounts=$(sudo -n mktemp --directory --tmpdir=/run sbox-qualification.XXXXXXXX)
     sudo -n chmod 0755 "$mounts"
-    sudo -n install -d -m 0755 "$mounts/bin" "$mounts/root" "$mounts/agent" "$mounts/data"
+    sudo -n install -d -m 0755 "$mounts/root" "$mounts/agent" "$mounts/data"
     cd -- "$repo"
     make guest
     CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags '-s -w' -o "$stage/bin/sbx" ./cmd/sbx
-    sudo -n install -m 0755 "$repo/bin/sbox-guest" "$stage/bin/sbx" "$mounts/bin/"
     go test -tags sbox_hardware -c -o "$stage/runtime.test" ./internal/runtime
     sudo -n debootstrap --arch=amd64 --variant=minbase --include=curl,iputils-ping,python3,util-linux,libstdc++6 \
         noble "$stage/root-source" https://archive.ubuntu.com/ubuntu
     sudo -n chroot "$stage/root-source" dpkg-query -W | tee "$evidence/rootfs-packages.txt" >/dev/null
     sudo -n env TMPDIR="$stage/tmp" deploy/build-image.sh base "$stage/root-source" "$stage/base.erofs" "$repo/bin/sbox-guest"
     prepare_pi "$stage" "$stage/root-source" |& tee "$evidence/pi-build.log" || pi_status=$?
+    sudo -n install -D -m 0755 "$stage/bin/sbx" "$stage/root-source/usr/local/bin/sbx"
     sudo -n env TMPDIR="$stage/tmp" deploy/build-image.sh agent "$stage/root-source" "$stage/agent.erofs" "$repo/bin/sbox-guest"
     sudo -n rm -rf -- "$stage/root-source"
-    sudo -n mount -t erofs -o loop,ro "$stage/base.erofs" "$mounts/root"
-    sudo -n mount -t erofs -o loop,ro "$stage/agent.erofs" "$mounts/agent"
+    sudo -n mount -t erofs -o loop,ro,exec "$stage/base.erofs" "$mounts/root"
+    sudo -n mount -t erofs -o loop,ro,exec "$stage/agent.erofs" "$mounts/agent"
+    local guest="$mounts/root/sbin/sbox-guest" sbx="$mounts/agent/usr/local/bin/sbx" binary
+    for binary in "$guest" "$sbx"; do
+        namei -l "$binary"
+        findmnt -n -o TARGET,SOURCE,FSTYPE,OPTIONS -T "$binary"
+        if ! sudo -n test -x "$binary"; then
+            printf 'Asset is unavailable for execution: %s\n' "$binary" >&2
+            exit 1
+        fi
+    done
+    sudo -n "$guest" --capabilities
     truncate -s 7G "$stage/xfs.img"
     loop=$(sudo -n losetup --find --show "$stage/xfs.img")
     [[ $(loop_for "$stage/xfs.img") == "$loop" ]] || { printf 'Temporary XFS loop association changed\n' >&2; exit 1; }
@@ -449,7 +459,7 @@ full() {
     make_slice "$agent_slice" "${cpus% *}"
     make_slice "$target_slice" "${cpus#* }"
     runtime=("SBOX_HARDWARE_DIR=$mounts/data" "SBOX_ROOTFS=$mounts/root" "SBOX_AGENT_ROOTFS=$mounts/agent"
-        "SBOX_GUEST=$mounts/bin/sbox-guest" "SBOX_SBX=$mounts/bin/sbx" "SBOX_BASE_IMAGE=$stage/base.erofs"
+        "SBOX_GUEST=$guest" "SBOX_SBX=$sbx" "SBOX_BASE_IMAGE=$stage/base.erofs"
         "SBOX_TARGETS_CGROUP=/sys/fs/cgroup/$target_slice" "SBOX_AGENT_CGROUP=/sys/fs/cgroup/$agent_slice"
         "SBOX_CLOUD_HYPERVISOR=$stage/bin/cloud-hypervisor" "SBOX_VIRTIOFSD=$stage/bin/virtiofsd"
         "SBOX_KERNEL=$stage/vmlinux" "SBOX_L3_KERNEL=$stage/bzImage" SBOX_NETWORK_ENABLED=1)
@@ -479,7 +489,7 @@ full() {
         record_status VM 'UNAVAILABLE (KVM_CREATE_VM failed in the preflight)'
         unavailable=true
     fi
-    run_suite L1 '^(TestPhysical|TestPhysicalNetworkBoundaries|TestPhysicalInodeQuota|TestPhysicalCredentialCanary)$/^L1$'
+    run_suite L1 '^(TestPhysical|TestPhysicalNetworkBoundaries|TestPhysicalInodeQuota|TestPhysicalRestoreQuotaAccounting|TestPhysicalCredentialCanary)$/^L1$'
     run_workloads
     if [[ $failed == true ]]; then terminal_ret=1; elif [[ $unavailable == true ]]; then terminal_ret=2; fi
     exit "$terminal_ret"
