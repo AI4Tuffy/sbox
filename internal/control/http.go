@@ -215,6 +215,19 @@ func (c *Core) task(w http.ResponseWriter, r *http.Request) {
 		ctx, end := context.WithTimeout(c.ctx, 15*time.Second)
 		defer end()
 		e = c.interrupt(ctx, id, false)
+	case "GET session-tree":
+		offset, err := integer(r, "offset", 0, 0, 1<<62)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		page, err := paginateTimeline(filepath.Join(filepath.Dir(c.workspace(id)), "agent-sessions"), r.URL.Query().Get("file"), offset)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		jsonOut(w, 200, page)
+		return
 	case "GET snapshots":
 		ss, err := c.Store.Snapshots(id)
 		if err != nil {
@@ -476,7 +489,7 @@ func (c *Core) checkpoint(ctx context.Context, id, tag, snapID string) error {
 			return e
 		}
 		switched = true
-		return nil
+		return s.Clone(ctx)
 	})
 	if e != nil {
 		if switched {

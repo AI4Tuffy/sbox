@@ -105,6 +105,7 @@ export async function serveFixture(dist) {
         setTimeout(() => { if (task.state === 'INTERRUPTING') state('IDLE') }, 300)
         return
       }
+      if (resource === '/session-tree') { json(response, 200, { entries: [] }); return }
       if (resource === '/snapshots') {
         if (request.method === 'POST') {
           const { tag } = await body(request)

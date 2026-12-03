@@ -66,7 +66,7 @@ Chrome 的布局偏移归因定位到日志从 500 行滚动切换时新插入�
 
 ## 发布前整体验收
 
-在完整的 daemon、Guest、代理、浏览器验收流程中，用相同的流量再次测出了 56.725055 FPS、最长 80 ms 的长任务和 CLS 0。命令预览仍会提交大量不可见文本。保留 500 行数据，按可见行数和少量预渲染行切片提交到 DOM，并复用已解析的 Markdown 段落。复验发出 1,420 行日志、568 token 和 8 次遥测，持续 7.004 秒，录得 60.002606 FPS、最长帧间距 16.8 ms、0 次长任务和 CLS 0。两次运行均使用软件 WebGL。八张状态截图和实际 daemon 截图已经更新为这轮结果。[优化前](evidence/measurements-before-windowing.json) · [优化后](evidence/measurements.json)
+在完整的 daemon、Guest、代理、浏览器验收流程中，用相同的流量再次测出了 56.725055 FPS、最长 80 ms 的长任务和 CLS 0。命令预览仍会提交大量不可见文本。保留 500 行数据，按可见行数和少量预渲染行切片提交到 DOM，并复用已解析的 Markdown 段落。复验发出 1,420 行日志、568 token 和 8 次遥测，持续 7.004 秒，录得 60.002606 FPS、最长帧间距 16.8 ms、0 次长任务和 CLS 0。两次运行均使用软件 WebGL。随后两次整体验收分别测得 60.002280 和 60.003187 FPS，均为 0 次长任务、CLS 0。八张状态截图和实际 daemon 截图取自最后一轮。真实 daemon 还通过 Chromium 浏览了 129 条 Pi 格式会话测试记录，跨两页保持父子联系。[优化前](evidence/measurements-before-windowing.json) · [首次复验](evidence/measurements-run-2.json) · [第二次复验](evidence/measurements-run-3.json) · [发布版本](evidence/measurements.json)
 
 ## 未实测范围
 

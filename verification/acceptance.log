@@ -1,7 +1,7 @@
 npm --prefix web ci
 npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options.
 
-added 102 packages in 6s
+added 102 packages in 5s
 npm warn install-scripts 1 package has install scripts not yet covered by allowScripts:
 npm warn install-scripts   esbuild@0.25.12 (postinstall: node install.js)
 npm warn install-scripts
@@ -38,9 +38,9 @@ dist/assets/inter-latin-wght-normal-Dx4kXJAl.woff2                 48.26 kB
 dist/assets/inter-latin-ext-wght-normal-DO1Apj_S.woff2             85.07 kB
 dist/assets/Terminal-LZoznX6r.css                                   4.08 kB │ gzip:   1.67 kB
 dist/assets/index-6T-tFBrw.css                                     35.20 kB │ gzip:   9.88 kB
-dist/assets/index-t2IB5DE5.js                                     428.69 kB │ gzip: 137.53 kB
-dist/assets/Terminal-DwThT7BE.js                                  490.24 kB │ gzip: 123.05 kB
-✓ built in 3.58s
+dist/assets/index-CevpYePZ.js                                     429.32 kB │ gzip: 137.73 kB
+dist/assets/Terminal-CFttrkbO.js                                  490.24 kB │ gzip: 123.05 kB
+✓ built in 3.92s
 mkdir -p bin
 cc -std=gnu11 -O2 -Wall -Wextra -Werror -pthread -static -s cmd/sbox-guest/main.c -o bin/sbox-guest
 mkdir -p bin
@@ -52,12 +52,12 @@ $ go test -race -count=1 ./...
 ?   	sbox/cmd/sbox-mcp	[no test files]
 ?   	sbox/cmd/sboxd	[no test files]
 ?   	sbox/cmd/sbx	[no test files]
-ok  	sbox/internal/agent	1.049s
-ok  	sbox/internal/control	1.041s
-ok  	sbox/internal/egress	1.021s
-ok  	sbox/internal/proxy	1.049s
-ok  	sbox/internal/runtime	1.026s
-ok  	sbox/internal/state	1.028s
+ok  	sbox/internal/agent	1.042s
+ok  	sbox/internal/control	1.056s
+ok  	sbox/internal/egress	1.020s
+ok  	sbox/internal/proxy	1.059s
+ok  	sbox/internal/runtime	1.021s
+ok  	sbox/internal/state	1.026s
 ?   	sbox/web	[no test files]
 
 $ go vet ./...
@@ -68,8 +68,8 @@ $ go test -v -count=1 -run TestStreamBudgetPrefixAndCredentialBoundary ./interna
 --- PASS: TestStreamBudgetPrefixAndCredentialBoundary (0.01s)
 PASS
 ok  	sbox/internal/proxy	0.015s
-sboxd 11410656 bytes
-bin/sboxd: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, BuildID[sha1]=4eed72e158e20521a0d1fd7b668cbbb2c513fb12, for GNU/Linux 3.2.0, stripped
+sboxd 11439328 bytes
+bin/sboxd: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, BuildID[sha1]=7c33c0086167985afe5bb89817614d15d0d799ab, for GNU/Linux 3.2.0, stripped
 	not a dynamic executable
 sbox-guest 823800 bytes
 bin/sbox-guest: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, BuildID[sha1]=5d3ff4aa61f7ae56c9aeb9be3aa8d46751961495, for GNU/Linux 3.2.0, stripped
@@ -84,7 +84,7 @@ bin/sbox-mcp: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically li
 $ python3 cmd/sbox-guest/testdata/verify.py
 PASS inherited Unix socket pairs (socket() restricted) framing and Unicode arguments
 PASS 130000-byte full log and 8192/24576-byte preview
-PASS timeout and descendant cancellation, guest-only p95 0.79 ms (24 samples)
+PASS timeout and descendant cancellation, guest-only p95 1.75 ms (24 samples)
 PASS cancel-before-exec race
 PASS binary PTY input and output
 PASS symlink target stayed outside the log sink
@@ -94,15 +94,17 @@ PASS Pi 0.73.1 get_state
 PASS Pi 0.73.1 get_fork_messages
 PASS Pi 0.73.1 abort
 PASS Pi 0.73.1 abort_bash
+PASS Pi 0.73.1 restored JSONL, independent clone, fork and parent conversation
 
 $ scripts/verify-claude.py
 PASS 2.1.335 (Claude Code) stream-json initialize
 PASS 2.1.335 (Claude Code) stream-json interrupt
 
 $ python3 scripts/verify-daemon.py
-PASS unloaded sboxd RSS=10014720 bytes
-MEASURE unloaded task-list API P99=0.860 ms (100 calls)
+PASS unloaded sboxd RSS=9912320 bytes
+MEASURE unloaded task-list API P99=2.629 ms (100 calls)
 PASS eight-tool MCP discovery and task creation via running daemon
+PASS real daemon and Chromium traversed 129 persisted Pi-format entries across two pages
 PASS embedded workbench, HttpOnly login/logout, task creation, persisted selection, live replay, and fail-closed terminal
 
 $ npm --prefix web run verify
@@ -123,53 +125,53 @@ PASS Chromium 1440×900 visual states 8/8, cold-start, keyboard, log byte ranges
     "logLines": 1420,
     "tokens": 568,
     "telemetry": 8,
-    "elapsedMs": 7003.864735000001
+    "elapsedMs": 7001.708355000001
   },
-  "frames": 421,
-  "fps": 60.00260582745308,
-  "frameP95Ms": 16.799999999999272,
+  "frames": 422,
+  "fps": 60.00318686759705,
+  "frameP95Ms": 16.700000000000728,
   "maxFrameMs": 16.80000000000109,
   "interruptedFrames": [],
   "interactions": [
     {
-      "atMs": 741.796000000093,
+      "atMs": 786.4940000000006,
       "type": "click"
     },
     {
-      "atMs": 804.8960000001862,
+      "atMs": 838.4940000000006,
       "type": "wheel"
     },
     {
-      "atMs": 963.796000000093,
+      "atMs": 956.0939999996281,
       "type": "click"
     },
     {
-      "atMs": 981.9960000002793,
+      "atMs": 960.9940000000006,
       "type": "keydown",
       "key": "Alt"
     },
     {
-      "atMs": 983.8960000001862,
+      "atMs": 961.8940000003731,
       "type": "keydown",
       "key": "2"
     },
     {
-      "atMs": 1346.796000000093,
+      "atMs": 1321.093999999628,
       "type": "keydown",
       "key": "Alt"
     },
     {
-      "atMs": 1347.696,
+      "atMs": 1321.593999999628,
       "type": "keydown",
       "key": "3"
     },
     {
-      "atMs": 1713.796000000093,
+      "atMs": 1683.9940000000006,
       "type": "keydown",
       "key": "Alt"
     },
     {
-      "atMs": 1714.4960000002793,
+      "atMs": 1684.4940000000006,
       "type": "keydown",
       "key": "1"
     }
@@ -180,9 +182,9 @@ PASS Chromium 1440×900 visual states 8/8, cold-start, keyboard, log byte ranges
   "shiftSources": [],
   "slowRendering": [],
   "observedRates": {
-    "logLinesPerSecond": 202.74520621506545,
-    "tokensPerSecond": 81.09808248602619,
-    "telemetryPerSecond": 1.1422265138876928
+    "logLinesPerSecond": 202.8076475059064,
+    "tokensPerSecond": 81.12305900236257,
+    "telemetryPerSecond": 1.1425782958079234
   },
   "gates": {
     "fps": true,

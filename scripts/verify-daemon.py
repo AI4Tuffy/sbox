@@ -49,8 +49,15 @@ with tempfile.TemporaryDirectory() as folder:
         actual = json.loads(messages[2]["content"][0]["text"])
         assert actual["name"] == "mcp-smoke" and actual["network"] == "offline"
         print("PASS eight-tool MCP discovery and task creation via running daemon", flush=True)
+        sessions = data / "tasks" / actual["id"] / "agent-sessions"
+        sessions.mkdir(parents=True, exist_ok=True)
+        with (sessions / "fixture.jsonl").open("w") as output:
+            for index in range(129):
+                row = {"id": f"native-{index}", "parentId": f"native-{index-1}" if index else None,
+                       "type": "message", "message": {"role": "user", "content": f"Browser entry {index}"}}
+                output.write(json.dumps(row) + "\n")
         subprocess.run(["node", "web/scripts/daemon-smoke.mjs"], cwd=ROOT,
-            env={**env, "SBOX_URL":base, "SBOX_TOKEN":token}, check=True, timeout=90)
+            env={**env, "SBOX_URL":base, "SBOX_TOKEN":token, "SBOX_TIMELINE_FIXTURE":"mcp-smoke"}, check=True, timeout=90)
     finally:
         p.terminate()
         try:

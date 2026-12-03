@@ -276,7 +276,13 @@ func (s *Session) SessionPath(ctx context.Context) (string, error) {
 	return v.SessionFile, nil
 }
 func (s *Session) Switch(ctx context.Context, path string) error {
-	data, e := s.rpc(ctx, "switch_session", map[string]string{"sessionPath": path})
+	return s.moveSession(ctx, "switch_session", map[string]string{"sessionPath": path})
+}
+func (s *Session) Clone(ctx context.Context) error {
+	return s.moveSession(ctx, "clone", nil)
+}
+func (s *Session) moveSession(ctx context.Context, command string, fields map[string]string) error {
+	data, e := s.rpc(ctx, command, fields)
 	if e != nil {
 		return e
 	}
@@ -285,7 +291,7 @@ func (s *Session) Switch(ctx context.Context, path string) error {
 		return e
 	}
 	if result.Cancelled {
-		return errors.New("Pi cancelled session switch")
+		return fmt.Errorf("Pi cancelled %s", command)
 	}
 	return nil
 }

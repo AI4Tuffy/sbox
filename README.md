@@ -15,6 +15,8 @@ make build
 
 访问 `http://127.0.0.1:8173`。首次启动会在私有数据目录生成 `admin-token`，终端只显示文件位置。也可以从进程环境传入至少 16 字节的 `SBOX_ADMIN_TOKEN`。在左栏创建任务。首次发送提示词时启动所选隔离后端。缺少 crun、KVM 或配额时，工作台显示具体错误。
 
+Timeline 按父子关系浏览 Pi 原生会话历史。选择保存过快照的节点可恢复工作区、会话和 L2 节点，随后在独立 Pi 分支上继续。
+
 ## 运行计算节点
 
 按宿主机部署文档准备只读系统镜像、Linux 内核、Agent 工具链和 XFS 数据卷。运行时默认离线。为计算节点指定 `source_read_only: true` 可将 `/workspace/src` 设为只读，另有共享的 `/workspace/out`。运行代码的调用只进入所选节点。详情见 [宿主机部署](deploy/README.md)。

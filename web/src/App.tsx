@@ -286,7 +286,7 @@ function TaskView({ task, view, dialog, close, node, selectNode, onUpdate, onLog
         {visitedTerminal && <Suspense fallback={<div className="empty-state">Loading terminal…</div>}><Terminal task={taskId} nodes={task.nodes} node={node} onSelect={selectNode} /></Suspense>}
       </div>
       <div className={`view-layer ${view === 'Timeline' ? 'active' : ''}`} role="tabpanel" aria-labelledby="tab-Timeline" id="view-Timeline" inert={view !== 'Timeline'}>
-        <Timeline snapshots={snapshots} feed={feed} error={snapshotError} pending={!!pending} restore={restore} />
+        {view === 'Timeline' && <Timeline taskId={taskId} snapshots={snapshots} feed={feed} error={snapshotError} pending={!!pending} restore={restore} />}
       </div>
     </div>
     <form className="composer" onSubmit={(event) => { event.preventDefault(); send() }}>
@@ -315,15 +315,32 @@ const ConnectionStatus = memo(function ConnectionStatus({ feed }: { feed: Feed }
   return <span className="connection"><span className={`status-dot ${status === 'live' ? 'ok' : 'warn'}`} />{status === 'live' ? 'Live' : status === 'reconnecting' ? 'Reconnecting…' : status === 'unauthorized' ? 'Sign-in required' : 'Connecting…'}{error && <span className="connection-error" title={error}>{error}</span>}</span>
 })
 
-function Timeline({ snapshots, feed, error, pending, restore }: {
+function Timeline({ taskId, snapshots, feed, error, pending, restore }: {
+  taskId: string
   snapshots: readonly Snapshot[]
   feed: Feed
   error: string
   pending: boolean
   restore: (snapshot: Snapshot) => void
 }) {
-  const branches = useStore(feed, (state) => state.branches)
-  const branchById = new Map<string, Branch>(branches.map((item) => [item.id, item]))
+  const events = useStore(feed, (state) => state.branches)
+  const [native, setNative] = useState<Branch[]>([])
+  const [cursor, setCursor] = useState('')
+  const [next, setNext] = useState('')
+  const [readError, setReadError] = useState('')
+  useEffect(() => {
+    const abort = new AbortController()
+    void json<{ entries: Branch[]; next?: string }>(taskPath(taskId, 'session-tree' + (cursor ? '?' + cursor : '')), { signal: abort.signal }).then((page) => {
+      if (abort.signal.aborted) return
+      setNative((previous) => cursor ? [...previous, ...page.entries] : page.entries)
+      setReadError('')
+      setNext(page.next ?? '')
+    }, (err: unknown) => { if (!abort.signal.aborted) setReadError(errorMessage(err)) })
+    return () => abort.abort()
+  }, [taskId, cursor])
+  const branchById = new Map<string, Branch>(native.map((item) => [item.id, item]))
+  for (const branch of events) branchById.set(branch.id, branch)
+  const branches = [...branchById.values()]
   const snapshotById = new Map(snapshots.map((item) => [item.id, item]))
   const visited = new Set<string>()
   const depthOf = (parent?: string): number => {
@@ -339,15 +356,16 @@ function Timeline({ snapshots, feed, error, pending, restore }: {
     }
     return depth
   }
+  const snapshotByLeaf = new Map(snapshots.filter((item) => item.session_node_id).map((item) => [item.session_node_id, item]))
   const matched = new Set<string>()
   const rows = [...branches.map((branch) => {
-    const snapshot = (branch.snapshot && snapshotById.get(branch.snapshot)) || snapshots.find((item) => item.session_node_id === branch.id)
+    const snapshot = (branch.snapshot && snapshotById.get(branch.snapshot)) || snapshotByLeaf.get(branch.id)
     if (snapshot) matched.add(snapshot.id)
     return { id: `branch:${branch.id}`, label: branch.label, at: branch.at, depth: depthOf(branch.parent), snapshot: snapshot || undefined }
   }), ...snapshots.filter((item) => !matched.has(item.id)).map((item) => ({ id: `snapshot:${item.id}`, label: item.tag, at: item.at ?? item.created_at, depth: depthOf(item.parent_id), snapshot: item }))]
   rows.sort((left, right) => (left.at ?? '').localeCompare(right.at ?? ''))
   return <div className="timeline-scroll" aria-label="Snapshot timeline">
-    {error && <div role="alert" className="timeline-error form-error">{error}</div>}
+    {(error || readError) && <div role="alert" className="timeline-error form-error">{error || readError}</div>}
     {rows.length ? <div className="timeline-list">{rows.map((row) => {
       const style = { '--depth': row.depth } as React.CSSProperties
       const details = <><span className="timeline-thread" /><span className="timeline-name">{row.label}</span><time className="numeric">{clock(row.at)}</time></>
@@ -356,5 +374,6 @@ function Timeline({ snapshots, feed, error, pending, restore }: {
         {details}<span className="timeline-action"><RotateCcw size={13} /> Restore</span>
       </button> : <div className="timeline-row" key={row.id} style={style}>{details}</div>
     })}</div> : <div className="empty-state"><Copy size={25} /><h2>No snapshots</h2></div>}
+    {next && <button className="button" disabled={next === cursor} onClick={() => setCursor(next)}>Load more entries</button>}
   </div>
 }

@@ -32,6 +32,15 @@ try {
   }
   await page.getByRole('tab', { name: 'Terminal' }).click()
   await expect(page.locator('.terminal-status')).toHaveText(/unavailable|not ready|not running|not active|unprovisioned|not configured|cannot/i)
+  if (process.env.SBOX_TIMELINE_FIXTURE) {
+    await page.getByRole('navigation').getByRole('button', { name: new RegExp(process.env.SBOX_TIMELINE_FIXTURE) }).click()
+    await page.getByRole('tab', { name: 'Timeline' }).click()
+    await expect(page.getByText('user · Browser entry 0', { exact: true })).toBeVisible()
+    await page.getByRole('button', { name: 'Load more entries' }).click()
+    await expect(page.getByText('user · Browser entry 128', { exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Load more entries' })).toHaveCount(0)
+    console.log('PASS real daemon and Chromium traversed 129 persisted Pi-format entries across two pages')
+  }
   await page.getByRole('button', { name: 'Sign out' }).click()
   await expect(page.getByRole('heading', { name: 'Connect to SBOX' })).toBeVisible()
   await page.reload()
