@@ -57,3 +57,19 @@ Use `SBOX_NETWORK_ENABLED=1` for the network physical tests. The guest qualifica
 For a loaded API run, point `SBOX_LOAD_NETNS`, `SBOX_LOAD_IFACE` and `SBOX_LOAD_CGROUP` at the actual task network and compute cgroup. Set `SBOX_URL` and `SBOX_ADMIN_TOKEN` for the running service, then run `scripts/verify-loaded-api.py` while the designated CPU and RX packet workload runs. It validates measured CPU usage and PPS before grading latency.
 
 For a target limit event, set `SBOX_OBSERVE_TARGET`, `SBOX_OBSERVE_AGENT` and `SBOX_OBSERVE_CONTROL` to their cgroup paths. Run `scripts/verify-isolation-window.py` during a bounded, operator-controlled exercise. It reads `memory.events`, `pids.events`, `cpu.stat` and `memory.current`, verifies control process survival, and reports a missing event as unavailable. Device-accurate traffic generation, external-interface packet capture and vendor invoicing are separate host operations.
+
+## Run the full qualification on an installed host
+
+Build the optional iperf3 qualification binary once as the checkout owner with `deploy/build-qualification-iperf.sh`. Install ethtool on the host. The load test uses 32 fixed pairs of task-local endpoints, a bounded 17-second workload, and independent Linux receiver and nftables counters. It validates the bridge and namespaces, records capture on every default uplink, and charges every sender and receiver to its node cgroup. A packaged iperf2 also works.
+
+Use the same resolved runtime paths and systemd slices as the running daemon. Supply only the environment variables required by the deployment. The XFS quota, CPU, network and memory thresholds are enforced by the verifier.
+
+```sh
+set -a
+. /etc/sbox/runtime.env
+set +a
+export SBOX_HARDWARE_DIR=/var/lib/sbox SBOX_QUALIFY_TASK_WORKLOADS=1
+export SBOX_HARDWARE_DAX_IMAGE=/opt/sbox/runtimes.erofs
+export SBOX_HARDWARE_DAX_FILE=/opt/runtimes/benchmark-1g.bin
+scripts/verify_acceptance.sh --all
+```

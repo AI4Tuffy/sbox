@@ -158,11 +158,21 @@ func stageGuestMemory(config map[string]json.RawMessage, source, dir string) (st
 	return path, nil
 }
 
+// A linked XFS zone supplies its own RAM. Only anonymous checkpoint pages
+// need a CHV memory restore mode. Disk rollback of the previous VM stays eager.
+func restoreMemoryOptions(stage, ramFile string, demand bool) map[string]any {
+	options := map[string]any{"source_url": fileURL(stage)}
+	if demand && ramFile == "" {
+		options["memory_restore_mode"] = "OnDemand"
+	}
+	return options
+}
+
 // Version 54 cannot install page-fault handling for a vhost-user device.
 // Check both ends before using demand-paged shared guest RAM, including when
 // virtio-fs will be hotplugged after vm.restore on the new VMM.
 func (m *Manager) checkDemandPaging() error {
-	if !m.cfg.DemandPaging {
+	if !m.cfg.demandPaging {
 		return nil
 	}
 	m.pagingCheck.Do(func() {

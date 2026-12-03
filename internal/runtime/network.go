@@ -67,6 +67,7 @@ type link struct {
 	manager                *Manager
 	task                   *taskNetwork
 	dev, peerNS, addr, mac string
+	spareTap               string // Unbridged peer kept for the next restore under the node transition lock.
 	slot                   int
 	policy                 atomic.Value
 	gateway                *gateway
@@ -134,17 +135,21 @@ func (t *taskNetwork) nft(ctx context.Context, rules string) error {
 // with a single concatenated-set lookup, independent of task size.
 const bridgePolicy = `table bridge sbox {
  counter mesh_forward { }
- set members_v4 { type ifname . ether_addr . ipv4_addr; }
- set members_arp { type ifname . ether_addr . ipv4_addr . ether_addr; }
+ map members_v4 { type ifname . ether_addr . ipv4_addr : verdict; }
+ map members_arp { type ifname . ether_addr . ipv4_addr . ether_addr : verdict; }
  set mesh_ports { type ifname; }
  set proxy_ports { type ifname; }
  set proxy_tcp { type ifname . inet_service; }
- set audit_ports { type ifname; }
+ chain audit_rate {
+  meter audited_packets size 512 { iifname limit rate over 2000/second burst 64 packets } drop
+  meter audited_bytes size 512 { iifname limit rate over 2 mbytes/second } drop
+ }
+ chain allow_ipv4 { notrack accept; }
+ chain audit_ipv4 { jump audit_rate; notrack accept; }
+ chain audit_arp { jump audit_rate; accept; }
  chain raw { type filter hook prerouting priority -310; policy drop;
-  iifname @audit_ports meter audited_packets size 512 { iifname limit rate over 2000/second burst 64 packets } drop
-  iifname @audit_ports meter audited_bytes size 512 { iifname limit rate over 2 mbytes/second } drop
-  ether type ip iifname . ether saddr . ip saddr @members_v4 notrack accept
-  ether type arp iifname . ether saddr . arp saddr ip . arp saddr ether @members_arp accept
+  ether type ip iifname . ether saddr . ip saddr vmap @members_v4
+  ether type arp iifname . ether saddr . arp saddr ip . arp saddr ether vmap @members_arp
  }
  chain forward { type filter hook forward priority -210; policy drop;
   iifname @mesh_ports oifname @mesh_ports counter name mesh_forward accept
@@ -170,7 +175,7 @@ func (t *taskNetwork) rules() string {
 }
 
 func membershipRules(links []*link, replace bool) string {
-	var ipv4, arp, mesh, proxies, tcp, audited []string
+	var ipv4, arp, mesh, proxies, tcp []string
 	for _, l := range links {
 		policy := l.policy.Load().(string)
 		if policy == "offline" {
@@ -178,25 +183,26 @@ func membershipRules(links []*link, replace bool) string {
 		}
 		name := strconv.Quote(l.dev)
 		identity := name + " . " + l.mac + " . " + l.addr
-		ipv4 = append(ipv4, identity)
-		arp = append(arp, identity+" . "+l.mac)
+		ipVerdict, arpVerdict := "goto allow_ipv4", "accept"
+		if policy == "audited" {
+			ipVerdict, arpVerdict = "goto audit_ipv4", "goto audit_arp"
+		}
+		ipv4 = append(ipv4, identity+" : "+ipVerdict)
+		arp = append(arp, identity+" . "+l.mac+" : "+arpVerdict)
 		if policy == "lab-mesh" {
 			mesh = append(mesh, name)
 		} else {
 			proxies = append(proxies, name)
 			tcp = append(tcp, name+" . "+l.port())
-			if policy == "audited" {
-				audited = append(audited, name)
-			}
 		}
 	}
 	var b strings.Builder
 	for _, set := range []struct {
-		name     string
-		elements []string
-	}{{"members_v4", ipv4}, {"members_arp", arp}, {"mesh_ports", mesh}, {"proxy_ports", proxies}, {"proxy_tcp", tcp}, {"audit_ports", audited}} {
+		kind, name string
+		elements   []string
+	}{{"map", "members_v4", ipv4}, {"map", "members_arp", arp}, {"set", "mesh_ports", mesh}, {"set", "proxy_ports", proxies}, {"set", "proxy_tcp", tcp}} {
 		if replace {
-			fmt.Fprintf(&b, "flush set bridge sbox %s\n", set.name)
+			fmt.Fprintf(&b, "flush %s bridge sbox %s\n", set.kind, set.name)
 		}
 		if len(set.elements) != 0 {
 			fmt.Fprintf(&b, "add element bridge sbox %s { %s }\n", set.name, strings.Join(set.elements, ", "))
@@ -440,6 +446,12 @@ func (l *link) close(ctx context.Context, taskID string) error {
 		}
 		slot.network = nil
 	} else {
+		if l.spareTap != "" {
+			if err := l.task.removeLink(ctx, l.spareTap); err != nil {
+				return err
+			}
+			l.spareTap = ""
+		}
 		if l.hasDev {
 			if err := l.task.removeLink(ctx, l.dev); err != nil {
 				return err

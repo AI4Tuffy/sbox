@@ -487,18 +487,23 @@ func (s *Store) Reserve(id string, worst Usage) error {
 		if worst.NUSD < 0 || worst.Tokens < 0 {
 			return errors.New("invalid reservation")
 		}
+		if t.State == "PAUSED" {
+			return ErrBudget
+		}
 		if t.State != "RUNNING" {
 			return ErrTaskInactive
 		}
+		// The supervisor may still be cancelling the turn. Once admission
+		// fails, keep its original shortfall and reject even smaller requests
+		// until the user resumes the task.
+		if t.Blocked != nil {
+			return ErrBudget
+		}
 		if !t.canReserve(worst) {
 			need := Reservation{Tokens: worst.Tokens, USD: dollars(worst.NUSD)}
-			if t.Blocked != nil && *t.Blocked == need {
-				return ErrBudget
-			}
 			t.Blocked, denied = &need, true
 			return nil
 		}
-		t.Blocked = nil
 		t.Held = dollars(units(t.Held) + worst.NUSD)
 		t.HeldTokens += worst.Tokens
 		return nil
@@ -660,7 +665,7 @@ func (s *Store) Recover() error {
 		return e
 	}
 	for _, t := range ts {
-		dirty := t.State == "RUNNING" || t.State == "INTERRUPTING" || t.Held > 0 || t.HeldTokens > 0
+		dirty := t.State == "RUNNING" || t.State == "INTERRUPTING" || t.Held > 0 || t.HeldTokens > 0 || (t.State == "FAILED" && t.Blocked != nil)
 		for _, n := range t.Nodes {
 			dirty = dirty || n.State == "READY"
 		}
@@ -672,7 +677,11 @@ func (s *Store) Recover() error {
 			v.Held = 0
 			v.EstimatedTokens += v.HeldTokens
 			v.HeldTokens = 0
-			v.State = "FAILED"
+			if v.Blocked != nil || v.State == "PAUSED" {
+				v.State = "PAUSED"
+			} else {
+				v.State = "FAILED"
+			}
 			for i := range v.Nodes {
 				v.Nodes[i].State = "STOPPED"
 				v.Nodes[i].PSS = nil

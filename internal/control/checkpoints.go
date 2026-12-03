@@ -60,6 +60,10 @@ func checkpointPiPath(ctx context.Context, s *agent.Session, assistant int64) (s
 }
 
 func (c *Core) saveCheckpoint(ctx context.Context, b *live, t state.Task, nodes []*rt.Node, path, tag string, assistant int64) error {
+	session, ok := checkpointSessionName(path)
+	if !ok {
+		return errors.New("unexpected Pi session location")
+	}
 	root := filepath.Join(c.Data, "snapshots", t.ID)
 	if !b.snapshotQuota {
 		if err := c.Runtime.PrepareCheckpointQuota(ctx, t.ID, root); err != nil {
@@ -69,7 +73,7 @@ func (c *Core) saveCheckpoint(ctx context.Context, b *live, t state.Task, nodes 
 	}
 	sn := state.Snapshot{ID: state.ID(), Parent: t.Branch, Session: path, Tag: tag, At: state.Now()}
 	target := filepath.Join(root, sn.ID)
-	if err := c.Runtime.Snapshot(ctx, nodes, target); err != nil {
+	if err := c.Runtime.SnapshotWithPiSession(ctx, nodes, target, session); err != nil {
 		return err
 	}
 	var err error

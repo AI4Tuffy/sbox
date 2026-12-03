@@ -17,12 +17,12 @@ func TestNetworkRulesRestrictEachPort(t *testing.T) {
 		net.links[dev] = l
 	}
 	rules := net.rules()
-	for _, required := range []string{`iifname . ether saddr . ip saddr @members_v4 notrack accept`, `arp saddr ip . arp saddr ether @members_arp accept`, `iifname @mesh_ports oifname @mesh_ports counter name mesh_forward accept`, `tcp dport @proxy_tcp accept`, `limit rate over 2000/second`, `limit rate over 2 mbytes/second`} {
+	for _, required := range []string{`iifname . ether saddr . ip saddr vmap @members_v4`, `arp saddr ip . arp saddr ether vmap @members_arp`, `iifname @mesh_ports oifname @mesh_ports counter name mesh_forward accept`, `tcp dport @proxy_tcp accept`, `limit rate over 2000/second`, `limit rate over 2 mbytes/second`} {
 		if !strings.Contains(bridgePolicy, required) {
 			t.Fatal("missing rule", required)
 		}
 	}
-	for _, required := range []string{`mesh_ports { "port3" }`, `proxy_ports { "port4", "port5" }`, `proxy_tcp { "port4" . 8104, "port5" . 8105 }`, `audit_ports { "port5" }`, `"port3" . 02:82:00:00:00:05 . 10.82.0.5 . 02:82:00:00:00:05`} {
+	for _, required := range []string{`mesh_ports { "port3" }`, `proxy_ports { "port4", "port5" }`, `proxy_tcp { "port4" . 8104, "port5" . 8105 }`, `"port5" . 02:82:00:00:00:05 . 10.82.0.5 : goto audit_ipv4`, `"port5" . 02:82:00:00:00:05 . 10.82.0.5 . 02:82:00:00:00:05 : goto audit_arp`, `"port3" . 02:82:00:00:00:05 . 10.82.0.5 . 02:82:00:00:00:05`} {
 		if !strings.Contains(rules, required) {
 			t.Fatal("missing set member", required)
 		}

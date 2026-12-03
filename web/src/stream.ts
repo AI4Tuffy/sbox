@@ -310,7 +310,7 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
 
   function open() {
     if (closed) return
-    const channel = webSocket(taskPath(taskId, `stream?since_seq=${seq}`))
+    const channel = webSocket(taskPath(taskId, `stream?format=batch-v1&since_seq=${seq}`))
     socket = channel
     let saturated = false
     const stopAtPrefix = () => {
@@ -328,7 +328,13 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
         if (typeof message.data !== 'string') throw new Error('Invalid event frame type.')
         const size = utf8Bytes(message.data)
         if (queue.length && queueBytes + size > maximumPendingBytes) { stopAtPrefix(); return }
-        push(JSON.parse(message.data) as WireEvent, size)
+        const value = JSON.parse(message.data) as WireEvent | WireEvent[]
+        if (Array.isArray(value)) {
+          if (!value.length || value.length > 128) throw new Error('Invalid event batch length.')
+          if (queue.length + value.length > maximumPending) { stopAtPrefix(); return }
+          for (const event of value) push(event)
+          queueBytes += size
+        } else push(value, size)
         if (queue.length >= maximumPending || queueBytes >= maximumPendingBytes) stopAtPrefix()
       } catch (error) {
         saturated = true

@@ -559,21 +559,35 @@ func (c *Core) stream(w http.ResponseWriter, r *http.Request, id string, after i
 	ctx := watchPeer(r.Context(), ws, nil)
 	keep := time.NewTicker(20 * time.Second)
 	defer keep.Stop()
+	batchFrames := r.URL.Query().Get("format") == "batch-v1"
 	for {
 		wake := c.Store.Wait(id)
 		events, more, e := c.Store.EventPage(id, after)
 		if e != nil {
 			return
 		}
-		for _, ev := range events {
-			buf, e := json.Marshal(ev)
-			if e != nil {
-				panic(e)
+		// Preserve the one-event wire format by default. The browser can
+		// accept a whole already-committed page without a callback per token.
+		if batchFrames && len(events) > 1 {
+			buf, err := json.Marshal(events)
+			if err != nil {
+				panic(err)
 			}
 			if cwrite(ws, websocket.TextMessage, buf) != nil {
 				return
 			}
-			after = ev.Seq
+			after = events[len(events)-1].Seq
+		} else {
+			for _, ev := range events {
+				buf, e := json.Marshal(ev)
+				if e != nil {
+					panic(e)
+				}
+				if cwrite(ws, websocket.TextMessage, buf) != nil {
+					return
+				}
+				after = ev.Seq
+			}
 		}
 		if more {
 			continue

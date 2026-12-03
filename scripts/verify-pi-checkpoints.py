@@ -249,18 +249,22 @@ def restore(api, route, point, profile=False):
     return elapsed
 
 
-def reject_restore_without_archive(data, api, route, task_id, point):
+def archived_pi_file(data, task_id, point):
     name = Path(point["session_path"]).name
     if not re.fullmatch(r"[a-zA-Z0-9_.-]+\.jsonl", name):
         raise RuntimeError("unexpected archived Pi session name")
-    archive = data / "snapshots" / task_id / point["id"] / "sessions" / name
+    return data / "snapshots" / task_id / point["id"] / "sessions" / name
+
+
+def reject_restore_without_archive(data, api, route, task_id, point):
+    archive = archived_pi_file(data, task_id, point)
     withheld = archive.with_suffix(".withheld")
     archive.rename(withheld)
     try:
         try:
             restore(api, route, point)
         except RuntimeError as error:
-            if "HTTP 404" not in str(error) or name not in str(error):
+            if "HTTP 404" not in str(error) or archive.name not in str(error):
                 raise
         else:
             raise RuntimeError("restore unexpectedly committed without the archived Pi conversation")
@@ -298,8 +302,12 @@ def exercise(data, work, server):
         run_turn(api, route, server, MUTATION_TURN)
         profile_ms = restore(api, route, original, profile=True)
         expect_file(api, route, "original")
-        run_turn(api, route, server, PROBE_TURN)
+        profiled_branch = run_turn(api, route, server, PROBE_TURN)
+        archived = archived_pi_file(data, task["id"], profiled_branch)
+        if list(archived.parent.iterdir()) != [archived] or not archived.is_file():
+            raise RuntimeError("checkpoint did not archive the exact active Pi transcript")
         print(f"MEASURE separate profiled REST restore: {profile_ms:.3f} ms", flush=True)
+        print("PASS checkpoint reflinked the selected native transcript as the task's branch count grew", flush=True)
         run_turn(api, route, server, MUTATION_TURN)
         expect_file(api, route, "changed")
         before = api(route)["used_tokens"]

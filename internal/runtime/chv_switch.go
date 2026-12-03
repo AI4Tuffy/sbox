@@ -240,12 +240,16 @@ func (s *chvSwitch) prepare(ctx context.Context, m *Manager, source, stage strin
 		// Only this transition may use the alternate name in this task namespace.
 		// Leave it disconnected from the bridge until the old machine is paused.
 		s.tapCreated = true
-		commands := "tuntap add dev " + s.nextTap + " mode tap\n"
-		if s.offline {
-			commands += "link set " + s.nextTap + " up\n"
-		}
-		if err := l.task.batch(ctx, l.task.ns, commands); err != nil {
-			return err
+		if l.spareTap == s.nextTap {
+			l.spareTap = ""
+		} else {
+			commands := "tuntap add dev " + s.nextTap + " mode tap\n"
+			if s.offline {
+				commands += "link set " + s.nextTap + " up\n"
+			}
+			if err := l.task.batch(ctx, l.task.ns, commands); err != nil {
+				return err
+			}
 		}
 		args = append([]string{"netns", "exec", l.task.ns, m.cfg.CloudHypervisor}, args...)
 		cmd = trustedCommand("ip", args...)
@@ -259,7 +263,7 @@ func (s *chvSwitch) prepare(ctx context.Context, m *Manager, source, stage strin
 			s.next.client.CloseIdleConnections()
 		default:
 			restorePhase(ctx, "empty VMM reused")
-			return s.restoreRAM(ctx, stage, m.cfg.DemandPaging)
+			return s.restoreRAM(ctx, stage, m.cfg.demandPaging)
 		}
 	}
 	for _, path := range []string{s.next.socket, s.next.vsock} {
@@ -277,15 +281,11 @@ func (s *chvSwitch) prepare(ctx context.Context, m *Manager, source, stage strin
 		return err
 	}
 	restorePhase(ctx, "replacement VMM listening")
-	return s.restoreRAM(ctx, stage, m.cfg.DemandPaging)
+	return s.restoreRAM(ctx, stage, m.cfg.demandPaging)
 }
 
 func (s *chvSwitch) restoreRAM(ctx context.Context, stage string, demand bool) error {
-	options := map[string]any{"source_url": fileURL(stage)}
-	if demand && s.next.ramFile == "" {
-		options["memory_restore_mode"] = "OnDemand"
-	}
-	err := chvAPI(ctx, s.next.client, "vm.restore", options)
+	err := chvAPI(ctx, s.next.client, "vm.restore", restoreMemoryOptions(stage, s.next.ramFile, demand))
 	restorePhase(ctx, "replacement RAM restored")
 	return err
 }
@@ -509,11 +509,18 @@ func (s *chvSwitch) retireOld(ctx context.Context) error {
 		}
 	}
 	if !recycled {
-		if err := s.stopInstance(ctx, s.old); err != nil {
-			return err
-		}
+		// Both the old VMM and its namespace filesystem server live under
+		// this generation. Signal them together and join both Wait calls.
+		s.old.client.CloseIdleConnections()
 		if err := killGroup(ctx, s.old.group); err != nil {
 			return err
+		}
+		for _, process := range []*sandboxProcess{s.old.state, s.oldFS.fsState} {
+			select {
+			case <-process.done:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
 	}
 	if err := retireRAM(s.old.ramFile); err != nil {
@@ -524,11 +531,15 @@ func (s *chvSwitch) retireOld(ctx context.Context) error {
 		return err
 	}
 	if l := s.node.network; l != nil {
-		if !s.offline {
-			if err := l.task.in(ctx, "link", "set", s.nextTap, "up"); err != nil {
-				s.node.fail(err)
-				return err
-			}
+		if s.offline {
+			// Neither TAP has ever joined the bridge. Slot ownership lasts
+			// until Node.Stop and the idle port has no attached VMM.
+			l.spareTap = s.oldTap
+			return nil
+		}
+		if err := l.task.in(ctx, "link", "set", s.nextTap, "up"); err != nil {
+			s.node.fail(err)
+			return err
 		}
 		return l.task.removeLink(ctx, s.oldTap)
 	}

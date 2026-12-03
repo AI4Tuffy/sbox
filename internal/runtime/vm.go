@@ -126,7 +126,8 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 	}
 	cmdline := "console=ttyS0 quiet devtmpfs.mount=0 root=/dev/pmem0 rootfstype=erofs rootflags=dax=always rootwait ro init=/sbin/sbox-guest panic=-1 pci=realloc"
 	if n.spec.traceBoot || n.spec.traceInitcalls {
-		cmdline += " loglevel=5 printk.time=1"
+		// x86 reports user-mode general-protection traps at KERN_INFO.
+		cmdline += " loglevel=7 printk.time=1"
 	}
 	if n.spec.traceInitcalls {
 		cmdline += " initcall_debug"

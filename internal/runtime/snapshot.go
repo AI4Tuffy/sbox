@@ -248,7 +248,20 @@ func (m *Manager) reattach(ctx context.Context, nodes []*Node) error {
 	})
 }
 
-func (m *Manager) Snapshot(ctx context.Context, nodes []*Node, destination string) (err error) {
+func (m *Manager) Snapshot(ctx context.Context, nodes []*Node, destination string) error {
+	return m.snapshot(ctx, nodes, destination, "")
+}
+
+// SnapshotWithPiSession captures the quiescent active transcript. The
+// session's entire native tree, including parent links and labels, is kept.
+func (m *Manager) SnapshotWithPiSession(ctx context.Context, nodes []*Node, destination, session string) error {
+	if !filepath.IsLocal(session) || filepath.Base(session) != session || !strings.HasSuffix(session, ".jsonl") {
+		return errors.New("invalid active Pi session for snapshot")
+	}
+	return m.snapshot(ctx, nodes, destination, session)
+}
+
+func (m *Manager) snapshot(ctx context.Context, nodes []*Node, destination, session string) (err error) {
 	if !filepath.IsAbs(destination) {
 		return errors.New("snapshot destination must be absolute")
 	}
@@ -307,6 +320,10 @@ func (m *Manager) Snapshot(ctx context.Context, nodes []*Node, destination strin
 			}
 			if i == 1 {
 				sessions := filepath.Join(filepath.Dir(nodes[0].spec.Workspace), "agent-sessions")
+				archive := filepath.Join(staging, "sessions")
+				if session != "" {
+					return snapshotPiSession(ctx, sessions, archive, session)
+				}
 				info, e := os.Lstat(sessions)
 				if errors.Is(e, os.ErrNotExist) {
 					return nil
@@ -317,7 +334,7 @@ func (m *Manager) Snapshot(ctx context.Context, nodes []*Node, destination strin
 				if !info.IsDir() {
 					return errors.New("invalid agent session directory")
 				}
-				return cloneWorkspace(ctx, sessions, filepath.Join(staging, "sessions"))
+				return cloneWorkspace(ctx, sessions, archive)
 			}
 			n := nodes[i-2]
 			return captureVM(ctx, n, filepath.Join(staging, n.id))
@@ -346,10 +363,23 @@ func (m *Manager) Snapshot(ctx context.Context, nodes []*Node, destination strin
 		return err
 	}
 	thaw = nil
-	return os.Rename(staging, destination)
+	// CHV wrote multiple files and XFS cloned a private immutable tree.
+	// Flush their filesystem after guests are online, before SQLite can
+	// advertise this generation. No traversal of guest-defined paths.
+	if _, err := outputCommand(ctx, "sync", "-f", "--", staging); err != nil {
+		return err
+	}
+	if err := os.Rename(staging, destination); err != nil {
+		return err
+	}
+	if err := syncDirectories(filepath.Dir(destination)); err != nil {
+		return errors.Join(err, os.RemoveAll(destination))
+	}
+	return nil
 }
 
-func loadCheckpoint(ctx context.Context, n *Node, source, stage string) error {
+func loadCheckpoint(ctx context.Context, n *Node, source, stage string, demand bool) error {
+	var ram string
 	if cur := n.vm.current.Load(); cur != nil {
 		tap := ""
 		if n.network != nil {
@@ -359,18 +389,15 @@ func loadCheckpoint(ctx context.Context, n *Node, source, stage string) error {
 			return err
 		}
 		cur.ramFile = ""
-		ram, err := stageCHV(source, stage, cur.vsock, tap, n.ramDir)
+		var err error
+		ram, err = stageCHV(source, stage, cur.vsock, tap, n.ramDir)
 		if err != nil {
 			return err
 		}
 		cur.ramFile = ram
 		source = stage
 	}
-	return loadVM(ctx, n, source)
-}
-
-func loadVM(ctx context.Context, n *Node, path string) error {
-	if err := n.vm.api(ctx, "vm.restore", map[string]any{"source_url": fileURL(path)}); err != nil {
+	if err := n.vm.api(ctx, "vm.restore", restoreMemoryOptions(source, ram, demand)); err != nil {
 		return err
 	}
 	if err := n.vm.api(ctx, "vm.resume", nil); err != nil {
@@ -569,7 +596,7 @@ func (m *Manager) restoreWithJournal(ctx context.Context, nodes []*Node, source,
 		if err := n.vm.delete(ctx); err != nil {
 			return err
 		}
-		if err := loadCheckpoint(ctx, n, image, filepath.Join(rollback, "target-"+n.id)); err != nil {
+		if err := loadCheckpoint(ctx, n, image, filepath.Join(rollback, "target-"+n.id), m.cfg.demandPaging); err != nil {
 			return err
 		}
 	}
@@ -663,7 +690,7 @@ func (m *Manager) rollbackRestore(ctx context.Context, detached, modified []*Nod
 	var reattach []*Node
 	for _, n := range detached {
 		if slices.Contains(modified, n) {
-			if err := loadCheckpoint(ctx, n, filepath.Join(checkpoint, n.id), filepath.Join(checkpoint, "undo-"+n.id)); err != nil {
+			if err := loadCheckpoint(ctx, n, filepath.Join(checkpoint, n.id), filepath.Join(checkpoint, "undo-"+n.id), false); err != nil {
 				result = errors.Join(result, err)
 				continue
 			}

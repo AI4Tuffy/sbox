@@ -323,6 +323,32 @@ cat /sys/devices/system/cpu/vulnerabilities/spec_rstack_overflow
 	}
 }
 
+func physicalSteadyL2PSS(t *testing.T, m *Manager, spec NodeSpec) {
+	t.Helper()
+	node, _ := startPhysical(t, m, spec)
+	defer stopPhysical(t, node)
+	initial := node.PSS()
+	// Linux 6.8 delays the first virtio free-page report by two seconds.
+	// Sample a separate idle VM after that interval. The cold VM readings
+	// remain independent and keep their original gate.
+	age := time.Now()
+	timer := time.NewTimer(2500 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-t.Context().Done():
+		t.Fatal(t.Context().Err())
+	}
+	steady := node.PSS()
+	if initial == nil || steady == nil {
+		t.Skip("UNAVAILABLE: missing immediate or steady L2 VMM and filesystem PSS")
+	}
+	t.Logf("L2 idle VMM and filesystem PSS (bytes): immediate=%d, steady at %s=%d", *initial, time.Since(age), *steady)
+	if *initial > 45_000_000 || *steady > 45_000_000 {
+		t.Error("L2 idle PSS threshold exceeded")
+	}
+}
+
 func comparePhysicalL2Compression(t *testing.T, gzip *Manager, gzipSpec NodeSpec, lz4Path string) {
 	t.Helper()
 	t.Setenv("SBOX_KERNEL", lz4Path)
@@ -367,6 +393,7 @@ func comparePhysicalL2Compression(t *testing.T, gzip *Manager, gzipSpec NodeSpec
 			} else if peak := slices.Max(v.pss); peak > 45_000_000 {
 				t.Errorf("L2 %s peak idle VMM and filesystem PSS=%d bytes exceeds limit=45000000", v.name, peak)
 			}
+			t.Run("SteadyIdlePSS", func(t *testing.T) { physicalSteadyL2PSS(t, v.m, v.spec) })
 			physicalBootPhases(t, v.m, v.spec, "true", true)
 		})
 	}
@@ -407,6 +434,7 @@ func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
 			comparePhysicalL2Compression(t, m, spec, alternate)
 		})
 	}
+	t.Run("SteadyIdlePSS", func(t *testing.T) { physicalSteadyL2PSS(t, m, spec) })
 	n, _ := startPhysical(t, m, spec)
 	t.Run("IdlePSS", func(t *testing.T) {
 		pss := n.PSS()
@@ -505,9 +533,9 @@ func TestPhysicalL2RAMFormats(t *testing.T) {
 	m, stage := requirePhysical(t)
 	m.cfg.DiskRollback = true
 	if os.Getenv("SBOX_HARDWARE_COMPARE_PAGING") == "1" {
-		m.cfg.DemandPaging = true
+		m.cfg.demandPaging = true
 	}
-	t.Logf("mixed checkpoint format qualification: demand paging=%t", m.cfg.DemandPaging)
+	t.Logf("mixed checkpoint format qualification: demand paging=%t", m.cfg.demandPaging)
 	spec := physicalSpec(t, stage, "L2", "format")
 	var paths []string
 	var digests [][sha256.Size]byte

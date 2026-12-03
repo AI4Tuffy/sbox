@@ -57,21 +57,6 @@ const Markdown = memo(function Markdown({ text, live }: { text: string; live: bo
     }
     // A live fenced code block stays plain until its closing fence arrives.
     const tokens = markdown.lexer(tail)
-    // Preserve Marked's tokenization. A literal paragraph can update the
-    // existing DOM text node directly, without reparsing an HTML fragment
-    // or replacing every glyph node on each streamed word.
-    const paragraphs: string[] = []
-    let literal = true
-    for (const token of tokens) {
-      if (token.type === 'space') continue
-      if (token.type !== 'paragraph' || token.text.includes('&') ||
-          !token.tokens?.every((part) => part.type === 'text' && !('tokens' in part) && part.text === part.raw)) {
-        literal = false
-        break
-      }
-      paragraphs.push(token.text)
-    }
-    if (literal) return { parts: cache.parts, paragraphs }
     const last = tokens.at(-1)
     if (last?.type === 'code' && /^\s*[`~]{3}/.test(last.raw) && !/[\r\n]\s*[`~]{3,}\s*$/.test(last.raw)) {
       const plain = last.text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
@@ -79,9 +64,7 @@ const Markdown = memo(function Markdown({ text, live }: { text: string; live: bo
     }
     return { parts: cache.parts, tail: safeHtml(markdown.parser(tokens)) }
   }, [text, live])
-  return <div className="markdown">{parsed.parts.map((html, index) => <HtmlPart key={index} html={html} />)}{parsed.paragraphs
-    ? <div className="markdown-part">{parsed.paragraphs.map((text, index) => <p key={index}>{text}</p>)}</div>
-    : <HtmlPart key="tail" html={parsed.tail} />}</div>
+  return <div className="markdown">{parsed.parts.map((html, index) => <HtmlPart key={index} html={html} />)}<HtmlPart key="tail" html={parsed.tail} /></div>
 })
 
 const logPageBytes = 8192
@@ -169,8 +152,10 @@ function ByteLog({ task, exec, truncated }: { task: string; exec: string; trunca
   </>
 }
 
-const BlockRow = memo(function BlockRow({ feed, id, task }: { feed: Feed; id: string; task: string }) {
-  const block = useStore(feed, (state) => state.blocks.get(id))
+const BlockRow = memo(function BlockRow({ feed, id, task, visible }: { feed: Feed; id: string; task: string; visible: boolean }) {
+  const displayed = useRef<Block | undefined>(undefined)
+  const block = useStore(feed, (state) => visible ? state.blocks.get(id) : displayed.current)
+  useLayoutEffect(() => { if (visible) displayed.current = block }, [visible, block])
   const [expanded, setExpanded] = useState(false)
   const [bodyMounted, mountBody] = useState(false)
   if (!block) return null
@@ -224,8 +209,10 @@ export function Session({ feed, task, visible }: { feed: Feed; task: string; vis
   const scrollBottom = useCallback(() => {
     const element = parent.current
     if (!element) return
-    element.scrollTop = element.scrollHeight
-    position.current = { top: element.scrollTop, height: element.scrollHeight }
+    const height = element.scrollHeight
+    const top = Math.max(0, height - element.clientHeight)
+    if (Math.abs(top - element.scrollTop) > 0.5) element.scrollTop = top
+    position.current = { top, height }
   }, [])
   // Feed IDs only append, so the virtualizer can retain measured history as the tail grows.
   const getKey = useCallback((index: number) => feed.getState().ids[index] ?? index, [feed])
@@ -236,7 +223,6 @@ export function Session({ feed, task, visible }: { feed: Feed; task: string; vis
     estimateSize: () => 48,
     overscan: 10,
     useAnimationFrameWithResizeObserver: true,
-    onChange: (_instance, sync) => { if (visible && !sync && pinned.current) scrollBottom() },
   })
   virtual.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => !pinned.current && item.start < (instance.scrollOffset ?? 0)
   const total = virtual.getTotalSize()
@@ -264,7 +250,7 @@ export function Session({ feed, task, visible }: { feed: Feed; task: string; vis
       {ids.length ? <div className="event-track" style={{ height: total }}>
         {virtual.getVirtualItems().map((item) => {
           const id = ids[item.index]
-          return id && <div className="event-slot" data-index={item.index} ref={virtual.measureElement} key={item.key} style={{ transform: `translateY(${item.start}px)` }}><BlockRow feed={feed} id={id} task={task} /></div>
+          return id && <div className="event-slot" data-index={item.index} ref={virtual.measureElement} key={item.key} style={{ transform: `translateY(${item.start}px)` }}><BlockRow feed={feed} id={id} task={task} visible={visible} /></div>
         })}
       </div> : <div className="empty-state"><TerminalIcon size={25} /><h2>Session ready</h2><p>Send a prompt to start.</p></div>}
     </div>

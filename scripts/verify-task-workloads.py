@@ -148,7 +148,9 @@ def observe_mesh_uplinks(bridge):
 
 
 def aggregate_load(api, prompt, execute, env, base):
-    iperf = shutil.which(os.environ.get("SBOX_QUALIFY_IPERF", "iperf"))
+    bundled = repo / "bin/sbox-qualify-iperf3"
+    default_iperf = str(bundled) if os.access(bundled, os.X_OK) else "iperf"
+    iperf = shutil.which(os.environ.get("SBOX_QUALIFY_IPERF", default_iperf))
     if not iperf:
         print("UNAVAILABLE install iperf 2 or iperf3 for the isolated task workload", flush=True)
         return 2
@@ -159,7 +161,7 @@ def aggregate_load(api, prompt, execute, env, base):
     iperf3 = (version.stdout + version.stderr).lstrip().startswith("iperf 3.")
     # Only a qualification build with bounded UDP_SEGMENT batches can use
     # 64-byte datagrams on Linux. Distribution builds remain usable without GSO.
-    gsro = iperf3 and "--gsro" in options and os.environ.get("SBOX_QUALIFY_GSRO") == "1"
+    gsro = iperf3 and "--gsro" in options and (Path(iperf).resolve() == bundled or os.environ.get("SBOX_QUALIFY_GSRO") == "1")
     batching = {"--sendmmsg", "--recvmmsg"} <= options
     sender_batch = ("--gsro",) if gsro else (("--sendmmsg=64",) if batching else ())
     receiver_batch = ("--recvmmsg=64",) if batching else ()
