@@ -1,0 +1,27 @@
+name: Kernel network policy
+on:
+  push:
+    branches: [main, qualification]
+    paths:
+      - 'internal/runtime/network*.go'
+      - '.github/workflows/network-policy.yml'
+  pull_request:
+    paths:
+      - 'internal/runtime/network*.go'
+      - '.github/workflows/network-policy.yml'
+permissions:
+  contents: read
+jobs:
+  nftables:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: sudo apt-get install -y nftables
+      - run: go test -c -tags sbox_hardware -o "$RUNNER_TEMP/network.test" ./internal/runtime
+      - run: sudo env SBOX_CHECK_NFT=1 "$RUNNER_TEMP/network.test" -test.v -test.run '^TestKernelBridgePolicy$'

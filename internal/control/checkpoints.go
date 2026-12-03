@@ -1,0 +1,280 @@
+package control
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"sbox/internal/agent"
+	rt "sbox/internal/runtime"
+	"sbox/internal/state"
+)
+
+func l2CheckpointTask(t state.Task) bool {
+	return t.Engine == "pi" && len(t.Nodes) > 0 && !slices.ContainsFunc(t.Nodes, func(n state.Node) bool { return n.Level != "L2" })
+}
+
+func activeNodes(b *live) []*rt.Node {
+	nodes := make([]*rt.Node, 0, len(b.nodes))
+	for _, n := range b.nodes {
+		nodes = append(nodes, n)
+	}
+	return nodes
+}
+
+func checkpointSessionName(path string) (string, bool) {
+	name, ok := strings.CutPrefix(path, sessionPrefix)
+	return name, ok && filepath.IsLocal(name) && filepath.Base(name) == name && strings.HasSuffix(name, ".jsonl")
+}
+
+func (c *Core) saveCheckpoint(ctx context.Context, b *live, t state.Task, s *agent.Session, nodes []*rt.Node, tag string, assistant int64) error {
+	path, err := s.CheckpointPath(ctx)
+	if errors.Is(err, agent.ErrSessionBusy) && assistant != 0 {
+		// Pi's agent_end can precede the completion of automatic compaction.
+		// Keep the turn admitted for its model request until Pi is quiescent.
+		wait := time.NewTicker(50 * time.Millisecond)
+		defer wait.Stop()
+		for errors.Is(err, agent.ErrSessionBusy) {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-wait.C:
+				path, err = s.CheckpointPath(ctx)
+			}
+		}
+	}
+	if errors.Is(err, agent.ErrSessionBusy) {
+		return conflict(err.Error())
+	}
+	if err != nil {
+		return err
+	}
+	if _, ok := checkpointSessionName(path); !ok {
+		return errors.New("unexpected Pi session location")
+	}
+	root := filepath.Join(c.Data, "snapshots", t.ID)
+	if !b.snapshotQuota {
+		if err = c.Runtime.PrepareCheckpointQuota(ctx, t.ID, root); err != nil {
+			return err
+		}
+		b.snapshotQuota = true
+	}
+	sn := state.Snapshot{ID: state.ID(), Parent: t.Branch, Session: path, Tag: tag, At: state.Now()}
+	target := filepath.Join(root, sn.ID)
+	if err = c.Runtime.Snapshot(ctx, nodes, target); err != nil {
+		return err
+	}
+	sn.Leaf, err = sessionLeaf(target, sn.Session, assistant)
+	if err != nil {
+		return errors.Join(err, os.RemoveAll(target))
+	}
+	if err = ctx.Err(); err != nil {
+		return errors.Join(err, os.RemoveAll(target))
+	}
+	if err = c.Store.RecordSnapshot(t.ID, sn, false); err != nil {
+		return errors.Join(err, os.RemoveAll(target))
+	}
+	return nil
+}
+
+// consume reserves checkpointing before it reopens task admission. Run the work
+// in a separate goroutine so the RPC reader continues draining Pi's events.
+func (c *Core) saveCompletedTurn(id string, b *live, s *agent.Session, assistant int64) {
+	b.op.Lock()
+	defer b.op.Unlock()
+	b.mu.Lock()
+	defer func() {
+		b.opCancel = nil
+		b.checkpointing = false
+		if b.agent == s && b.stopping == nil && !b.running && len(b.jobs) == 0 {
+			c.idleAfterTurn(id)
+		}
+		b.mu.Unlock()
+	}()
+	if b.agent != s || b.stopping != nil || c.ctx.Err() != nil {
+		return
+	}
+	t, err := c.Store.Get(id)
+	if err != nil {
+		panic(err)
+	}
+	if t.State != "RUNNING" || !l2CheckpointTask(t) {
+		return
+	}
+	nodes := activeNodes(b)
+	if len(b.jobs) != 0 || len(nodes) != len(t.Nodes) {
+		c.event(id, "snapshot.error", textData("Pi turn checkpoint unavailable while a shell is open or a node is unavailable"))
+		return
+	}
+	ctx, end := context.WithTimeout(c.ctx, 2*time.Minute)
+	defer end()
+	b.opCancel = end
+	b.mu.Unlock()
+	err = c.saveCheckpoint(ctx, b, t, s, nodes, "Pi turn", assistant)
+	b.mu.Lock()
+	if err != nil && !(errors.Is(err, context.Canceled) && (b.stopping != nil || c.ctx.Err() != nil)) {
+		c.event(id, "snapshot.error", textData("Pi turn checkpoint failed: "+err.Error()))
+	}
+}
+
+func (c *Core) checkpoint(ctx context.Context, id, tag, snapID string) error {
+	if snapID == "" && (strings.TrimSpace(tag) == "" || len(tag) > 100) {
+		return invalid("snapshot tag is required")
+	}
+	b := c.box(id)
+	b.op.Lock()
+	defer b.op.Unlock()
+	b.mu.Lock()
+	s := b.agent
+	nodes := activeNodes(b)
+	if b.stopping != nil || len(b.jobs) > 0 || b.running || b.checkpointing {
+		b.mu.Unlock()
+		return conflict("checkpoint requires an idle Pi session and ready L2 nodes")
+	}
+	ctx, end := context.WithTimeout(ctx, 2*time.Minute)
+	defer end()
+	onShutdown := context.AfterFunc(c.ctx, end)
+	defer onShutdown()
+	b.opCancel = end
+	b.checkpointing = true
+	defer func() { b.mu.Lock(); b.opCancel = nil; b.checkpointing = false; b.mu.Unlock() }()
+	b.mu.Unlock()
+	t, e := c.Store.Get(id)
+	if e != nil {
+		return e
+	}
+	if !l2CheckpointTask(t) {
+		return conflict("checkpoint requires an idle Pi session and ready L2 nodes")
+	}
+	root := filepath.Join(c.Data, "snapshots", id)
+	if snapID == "" {
+		if s == nil || len(nodes) != len(t.Nodes) || t.State != "IDLE" {
+			return conflict("checkpoint requires an idle Pi session and ready L2 nodes")
+		}
+		return c.saveCheckpoint(ctx, b, t, s, nodes, tag, 0)
+	}
+	cold := s == nil && len(nodes) == 0 && (t.State == "IDLE" || t.State == "FAILED")
+	if !cold && (s == nil || len(nodes) != len(t.Nodes) || t.State != "IDLE") {
+		return conflict("restore requires an idle task or a stopped Pi task")
+	}
+	ss, e := c.Store.Snapshots(id)
+	if e != nil {
+		return e
+	}
+	i := slices.IndexFunc(ss, func(sn state.Snapshot) bool { return sn.ID == snapID })
+	if i < 0 {
+		return sql.ErrNoRows
+	}
+	sn := ss[i]
+	checkpoint := filepath.Join(root, sn.ID)
+	if cold {
+		// Check the archive before booting a new compute topology after a restart.
+		file, err := archivedSession(checkpoint, sn.Session)
+		if err != nil {
+			return err
+		}
+		if err = file.Close(); err != nil {
+			return err
+		}
+		if err = c.start(ctx, t, b); err != nil {
+			return errors.Join(err, c.release(id, b, true), c.set(id, "FAILED"))
+		}
+		b.mu.Lock()
+		s, nodes = b.agent, activeNodes(b)
+		b.mu.Unlock()
+	}
+	e = c.restoreCheckpoint(ctx, id, b, s, nodes, sn, checkpoint, cold)
+	if cold && e != nil && !rt.RestoreCommitted(e) {
+		e = errors.Join(e, c.release(id, b, true), c.set(id, "FAILED"))
+	}
+	return e
+}
+
+func (c *Core) restoreCheckpoint(ctx context.Context, id string, b *live, s *agent.Session, nodes []*rt.Node, sn state.Snapshot, checkpoint string, cold bool) error {
+	previous, err := s.CheckpointPath(ctx)
+	if errors.Is(err, agent.ErrSessionBusy) {
+		return conflict(err.Error())
+	}
+	if err != nil {
+		return err
+	}
+	restored, e := copySession(checkpoint, filepath.Dir(c.workspace(id)), sn.Session)
+	if e != nil {
+		return e
+	}
+	newPath := sessionPrefix + restored
+	switchAttempted, cloneAttempted := false, false
+	var cloneName string
+	nameOfClone := func(path string) (string, error) {
+		if path == previous || path == newPath {
+			return "", errors.New("Pi clone did not create an independent session")
+		}
+		name, ok := checkpointSessionName(path)
+		if !ok {
+			return "", errors.New("unexpected Pi clone location")
+		}
+		return name, nil
+	}
+
+	e = c.Runtime.RestoreWithSession(ctx, nodes, checkpoint, func() error {
+		switchAttempted = true
+		if e := s.Switch(ctx, newPath); e != nil {
+			return e
+		}
+		cloneAttempted = true
+		if e := s.Clone(ctx); e != nil {
+			return e
+		}
+		path, e := s.SessionPath(ctx)
+		if e != nil {
+			return e
+		}
+		cloneName, e = nameOfClone(path)
+		if e != nil {
+			return e
+		}
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if e = ctx.Err(); e != nil {
+			return e
+		}
+		if b.agent != s || b.stopping != nil || len(b.nodes) != len(nodes) {
+			return conflict("task changed during restore")
+		}
+		return c.Store.RecordSnapshot(id, sn, true)
+	})
+	if e != nil {
+		if rt.RestoreCommitted(e) {
+			c.event(id, "runtime.error", textData("restore committed with a cleanup error: "+e.Error()))
+			return e
+		}
+		sessions := filepath.Join(filepath.Dir(c.workspace(id)), "agent-sessions")
+		if switchAttempted {
+			recoverCtx, end := context.WithTimeout(context.Background(), 3*time.Second)
+			defer end()
+			if cloneAttempted && cloneName == "" {
+				// Pi may have processed the clone before the HTTP/RPC deadline.
+				path, err := s.SessionPath(recoverCtx)
+				if err == nil && path != previous && path != newPath {
+					cloneName, err = nameOfClone(path)
+				}
+				e = errors.Join(e, err)
+			}
+			if !cold {
+				if err := s.Switch(recoverCtx, previous); err != nil {
+					e = errors.Join(e, err, c.release(id, b, true), c.set(id, "FAILED"))
+				}
+			}
+			if cloneName != "" {
+				e = errors.Join(e, os.Remove(filepath.Join(sessions, cloneName)))
+			}
+		}
+		return errors.Join(e, os.Remove(filepath.Join(sessions, restored)))
+	}
+	return nil
+}

@@ -94,7 +94,7 @@ func TestSnapshotResumesAfterLostPauseAcknowledgement(t *testing.T) {
 		}
 		return statusVMM(http.StatusNoContent), nil
 	})}}
-	if err := New(Config{}).snapshotVM(t.Context(), n, filepath.Join(t.TempDir(), "vm")); !errors.Is(err, io.ErrUnexpectedEOF) {
+	if err := whilePaused(t.Context(), []*Node{n}, func() error { t.Fatal("captured after ambiguous pause"); return nil }); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("unexpected snapshot result: %v", err)
 	}
 	if !slices.Equal(calls, []string{"vm.pause", "vm.resume"}) {

@@ -1,0 +1,157 @@
+package control
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"sbox/internal/agent"
+	"sbox/internal/state"
+)
+
+func TestArchivedPiLeafCannotBindToAnEarlierTurn(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "sessions")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	name := "real-pi.jsonl"
+	archive := "{\"type\":\"session\",\"id\":\"archive\"}\n" +
+		"{\"type\":\"message\",\"id\":\"first\",\"message\":{\"role\":\"assistant\",\"timestamp\":7}}\n" +
+		"{\"type\":\"message\",\"id\":\"second\",\"parentId\":\"first\",\"message\":{\"role\":\"assistant\",\"timestamp\":9}}\n" +
+		"{\"type\":\"compaction\",\"id\":\"compacted\",\"parentId\":\"second\"}\n"
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(archive), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, stamp := range []int64{0, 9} {
+		if leaf, err := sessionLeaf(root, sessionPrefix+name, stamp); err != nil || leaf != "compacted" {
+			t.Fatalf("archive leaf = %q, err = %v", leaf, err)
+		}
+	}
+	if _, err := sessionLeaf(root, sessionPrefix+name, 7); err == nil {
+		t.Fatal("a stale turn was bound to newer archived state")
+	}
+	if err := os.WriteFile(path, []byte(archive+"{\"type\":"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sessionLeaf(root, sessionPrefix+name, 9); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("partial archive was accepted: %v", err)
+	}
+}
+
+func TestColdPiRestoreKeepsAccounting(t *testing.T) {
+	db, err := state.Open(filepath.Join(t.TempDir(), "sbox.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, tc := range []struct {
+		id, want string
+		limit    int64
+	}{{"funded", "IDLE", 1000}, {"exhausted", "PAUSED", 47}} {
+		t.Run(tc.id, func(t *testing.T) {
+			task := state.Task{ID: tc.id, Engine: "pi", State: "IDLE", Nodes: []state.Node{{Name: "worker", Level: "L2", State: "READY"}}, TokenLimit: tc.limit, UsedTokens: 35, EstimatedTokens: 12, Budget: 0.05, Spent: 0.02}
+			if err := db.Create(task); err != nil {
+				t.Fatal(err)
+			}
+			checkpoint := state.Snapshot{ID: "checkpoint-" + tc.id, Leaf: "pi-leaf", Tag: "Saved"}
+			if err := db.RecordSnapshot(task.ID, checkpoint, false); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Recover(); err != nil {
+				t.Fatal(err)
+			}
+			recovered, err := db.Get(task.ID)
+			if err != nil || recovered.State != "FAILED" {
+				t.Fatalf("recovered task = %+v, error = %v", recovered, err)
+			}
+			if err := db.RecordSnapshot(task.ID, checkpoint, true); err != nil {
+				t.Fatal(err)
+			}
+			actual, err := db.Get(task.ID)
+			if err != nil || actual.State != tc.want || actual.Branch != checkpoint.ID || actual.TokenLimit != task.TokenLimit || actual.UsedTokens != task.UsedTokens || actual.EstimatedTokens != task.EstimatedTokens || actual.Budget != task.Budget || actual.Spent != task.Spent {
+				t.Fatalf("restored task = %+v, error = %v", actual, err)
+			}
+		})
+	}
+}
+
+func TestRealPiCompletedTurnMatchesArchivedLeaf(t *testing.T) {
+	pi := os.Getenv("SBOX_PI_BIN")
+	if pi == "" {
+		t.Skip("SBOX_PI_BIN is required for the real Pi protocol check")
+	}
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/messages" || r.Header.Get("x-api-key") != "test-task-token" {
+			t.Error("unexpected request from Pi")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"fixture\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"fixture\",\"content\":[],\"usage\":{\"input_tokens\":17,\"output_tokens\":0}}}\n\n",
+			"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+			"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Saved turn.\"}}\n\n",
+			"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+			"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n",
+			"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+	}))
+	defer model.Close()
+	root := t.TempDir()
+	sessions := filepath.Join(root, "sessions")
+	config := fmt.Sprintf("{\"providers\":{\"sbox\":{\"baseUrl\":%q,\"api\":\"anthropic-messages\",\"apiKey\":\"SBOX_TASK_TOKEN\",\"models\":[{\"id\":\"fixture\",\"contextWindow\":32768,\"maxTokens\":256}]}}}", model.URL)
+	if err := os.WriteFile(filepath.Join(root, "models.json"), []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, pi, "--mode", "rpc", "--no-tools", "--no-extensions", "--no-skills", "--provider", "sbox", "--model", "fixture", "--session-dir", sessions)
+	cmd.Dir = root
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + root, "PI_CODING_AGENT_DIR=" + root, "PI_OFFLINE=1", "SBOX_TASK_TOKEN=test-task-token"}
+	s := agent.New(cmd, "pi")
+	if err := s.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cancel()
+		for range s.Events() {
+		}
+	}()
+	if err := s.Prompt("Return a short confirmation."); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		select {
+		case event, ok := <-s.Events():
+			if !ok || event.TurnFailed {
+				t.Fatalf("Pi exited or rejected the turn: %s", event.Data)
+			}
+			if !event.TurnEnded {
+				continue
+			}
+			if event.CheckpointTimestamp <= 0 {
+				t.Fatalf("successful turn has no checkpoint timestamp: %s", event.Data)
+			}
+			path, err := s.SessionPath(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			archive, err := sessionLeaf(root, sessionPrefix+filepath.Base(path), event.CheckpointTimestamp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("real Pi turn %d matches persisted entry %s", event.CheckpointTimestamp, archive)
+			return
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+}

@@ -2,7 +2,7 @@ import { ArrowUp, Box, ChevronRight, Command, Copy, LogOut, PanelLeft, PanelRigh
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { useStore } from 'zustand'
-import { ApiError, errorMessage, json, taskPath, write } from './api'
+import { ApiError, errorMessage, json, maxTokenLimit, maxUsdLimit, money, taskPath, write } from './api'
 import type { Snapshot, Task } from './api'
 import { AppCommands, Inspector, Modal, NewTaskForm, Segments, Shortcut, Sidebar } from './Controls'
 import type { CreateTask } from './Controls'
@@ -232,10 +232,12 @@ function TaskView({ task, view, linkedSnapshot, navigate, dialog, close, complet
   const state = useStore(feed, (item) => item.state) ?? task.state
   const spend = useStore(feed, (item) => item.spent)
   const budgetHit = useStore(feed, (item) => item.budgetHit)
+  const checkpointError = useStore(feed, (item) => item.checkpointError)
   const [snapshots, setSnapshots] = useState<Snapshot[]>([])
   const [snapshotError, setSnapshotError] = useState('')
   const [snapshotsLoaded, setSnapshotsLoaded] = useState(false)
   const [draft, setDraft] = useState('')
+  const lastSubmitted = useRef('')
   const [mode, setMode] = useState<ComposeMode>('steer')
   const [visitedTerminal, setVisitedTerminal] = useState(view === 'Terminal')
   const [visitedTimeline, setVisitedTimeline] = useState(view === 'Timeline')
@@ -246,6 +248,15 @@ function TaskView({ task, view, linkedSnapshot, navigate, dialog, close, complet
   const taskId = task.id
   const version = useStore(feed, (item) => item.snapshotsVersion)
   const needsSnapshots = visitedTimeline || view === 'Timeline' || dialog === 'restore'
+  const tokenLimit = task.token_limit ?? 0
+  const usdLimit = task.budget_usd ?? 0
+  const tokensReached = tokenLimit > 0 && (task.used_tokens ?? 0) + (task.estimated_tokens ?? 0) >= tokenLimit
+  const costReached = usdLimit > 0 && (spend ?? task.spent_usd ?? 0) >= usdLimit
+  const reached = budgetHit || state === 'PAUSED' || costReached || tokensReached
+  const tokenIncrement = Math.min(100000, maxTokenLimit - tokenLimit)
+  const usdIncrement = Math.min(1, Math.round((maxUsdLimit - usdLimit) * 100) / 100)
+  const canAddTokens = reached && tokenLimit > 0 && tokenIncrement > 0 && (!costReached || tokensReached)
+  const canAddUsd = reached && usdLimit > 0 && usdIncrement > 0 && (!tokensReached || costReached)
   useLayoutEffect(() => {
     mounted.current = true
     return () => { mounted.current = false }
@@ -283,9 +294,11 @@ function TaskView({ task, view, linkedSnapshot, navigate, dialog, close, complet
   const send = () => {
     const text = draft.trim()
     if (!text) { composer.current?.focus(); return }
-    const route = state === 'RUNNING' ? mode : mode === 'follow-up' ? 'follow-up' : 'prompt'
+    if (reached || state === 'INTERRUPTING') return
+    const route = state === 'RUNNING' ? mode : 'prompt'
     void action('message', async () => {
       await write(taskPath(taskId, route), { text })
+      lastSubmitted.current = text
       if (mounted.current) setDraft((current) => current === draft ? '' : current)
     })
   }
@@ -302,8 +315,16 @@ function TaskView({ task, view, linkedSnapshot, navigate, dialog, close, complet
       const response = await write(taskPath(taskId), body, 'PATCH')
       const updated = response.status === 204 ? await json<Task>(taskPath(taskId)) : await response.json() as Task
       onUpdate(updated)
-      if ((body.budget_usd !== undefined || body.token_limit !== undefined) && updated.state !== 'PAUSED') feed.setState({ budgetHit: false, spent: updated.spent_usd ?? 0, state: updated.state })
-      if (mounted.current) notify('Configuration updated')
+      const changedLimit = body.budget_usd !== undefined || body.token_limit !== undefined
+      const replenished = changedLimit && reached && updated.state === 'IDLE'
+      if (changedLimit && updated.state !== 'PAUSED') feed.setState({ budgetHit: false, spent: updated.spent_usd ?? 0, state: updated.state })
+      if (!mounted.current) return
+      if (replenished) {
+        const previous = lastSubmitted.current
+        setDraft((current) => current || previous)
+        composer.current?.focus()
+      }
+      notify(replenished ? 'Quota updated. Ready to retry.' : 'Configuration updated')
     })
   }
   const restore = (snapshot: Snapshot, fromPicker = false) => {
@@ -314,8 +335,6 @@ function TaskView({ task, view, linkedSnapshot, navigate, dialog, close, complet
       notify(`Restored ${snapshot.tag}`)
     })
   }
-  const costReached = !!task.budget_usd && (spend ?? task.spent_usd ?? 0) >= task.budget_usd
-  const reached = budgetHit || state === 'PAUSED' || costReached || (!!task.token_limit && (task.used_tokens ?? 0) + (task.estimated_tokens ?? 0) >= task.token_limit)
   return <>
     <div className="view-area">
       <div className={`view-layer ${view === 'Session' ? 'active' : ''}`} role="tabpanel" aria-labelledby="tab-Session" id="view-Session" inert={view !== 'Session'}>
@@ -325,15 +344,16 @@ function TaskView({ task, view, linkedSnapshot, navigate, dialog, close, complet
         {visitedTerminal && <Suspense fallback={<div className="empty-state">Loading terminal…</div>}><Terminal task={taskId} nodes={task.nodes} node={node} onSelect={selectNode} /></Suspense>}
       </div>
       <div className={`view-layer ${view === 'Timeline' ? 'active' : ''}`} role="tabpanel" aria-labelledby="tab-Timeline" id="view-Timeline" inert={view !== 'Timeline'}>
-        {(visitedTimeline || view === 'Timeline') && <Timeline taskId={taskId} visible={view === 'Timeline'} snapshots={snapshots} loaded={snapshotsLoaded} feed={feed} error={snapshotError} pending={!!pending} linkedSnapshot={linkedSnapshot} restore={restore} navigate={navigate} />}
+        {(visitedTimeline || view === 'Timeline') && <Timeline taskId={taskId} visible={view === 'Timeline'} snapshots={snapshots} loaded={snapshotsLoaded} feed={feed} error={snapshotError || checkpointError} pending={!!pending || state === 'RUNNING' || state === 'INTERRUPTING' || state === 'PAUSED'} linkedSnapshot={linkedSnapshot} restore={restore} navigate={navigate} />}
       </div>
     </div>
     <form className="composer" onSubmit={(event) => { event.preventDefault(); send() }}>
       <div className="composer-toolbar"><Segments label="Message mode" options={composeModes} value={mode} onChange={setMode} /><ConnectionStatus feed={feed} /></div>
       <div className="input-shell">
         <textarea ref={composer} aria-label="Message agent" placeholder="Message agent…" rows={1} value={draft} onChange={(event) => setDraft(event.target.value)} />
-        <button className="icon-button send" aria-label="Send message" title="Send message (Ctrl+Enter)" type="submit" disabled={!draft.trim() || !!pending}><ArrowUp size={16} /></button>
-        {reached && <button type="button" className="button replenish numeric" disabled={!!pending} onClick={() => costReached || !task.token_limit ? config({ budget_usd: Math.round(((task.budget_usd ?? 0) + 1) * 100) / 100 }) : config({ token_limit: task.token_limit + 100000 })}>{costReached || !task.token_limit ? '+$1.00' : '+100,000 tokens'}</button>}
+        <button className="icon-button send" aria-label="Send message" title="Send message (Ctrl+Enter)" type="submit" disabled={!draft.trim() || !!pending || reached || state === 'INTERRUPTING'}><ArrowUp size={16} /></button>
+        {canAddTokens && <button type="button" className="button replenish numeric" disabled={!!pending} onClick={() => config({ token_limit: tokenLimit + tokenIncrement })}>+{tokenIncrement.toLocaleString()} tokens</button>}
+        {canAddUsd && <button type="button" className="button replenish numeric" disabled={!!pending} onClick={() => config({ budget_usd: Math.round((usdLimit + usdIncrement) * 100) / 100 })}>+{money(usdIncrement)}</button>}
         <button type="button" className="button danger interrupt" disabled={state !== 'RUNNING' || pending === 'interrupt'} onClick={interrupt}><Square size={11} /> {pending === 'interrupt' || state === 'INTERRUPTING' ? 'Interrupting…' : 'Interrupt'} <Shortcut>Esc</Shortcut></button>
       </div>
     </form>

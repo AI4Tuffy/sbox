@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"time"
 )
@@ -41,6 +42,27 @@ type Result struct {
 	Tail       string `json:"tail"`
 }
 
+// Most control replies fit in one small read. A noisy command can still return
+// its full bounded preview without charging every heartbeat for that capacity.
+func guestLine(conn io.Reader) ([]byte, error) {
+	r := bufio.NewReaderSize(conn, 512)
+	line, err := r.ReadSlice('\n')
+	if err != bufio.ErrBufferFull {
+		return line, err
+	}
+	out := make([]byte, 0, len(line)*2)
+	for {
+		if len(out)+len(line) > maxGuestResponse {
+			return nil, bufio.ErrBufferFull
+		}
+		out = append(out, line...)
+		if err != bufio.ErrBufferFull {
+			return out, err
+		}
+		line, err = r.ReadSlice('\n')
+	}
+}
+
 func (n *Node) request(ctx context.Context, message request) (Result, error) {
 	var result Result
 	body, err := json.Marshal(message)
@@ -65,7 +87,7 @@ func (n *Node) request(ctx context.Context, message request) (Result, error) {
 	if _, err := conn.Write(append(body, '\n')); err != nil {
 		return result, err
 	}
-	line, err := bufio.NewReaderSize(conn, maxGuestResponse).ReadSlice('\n')
+	line, err := guestLine(conn)
 	if err != nil {
 		return result, err
 	}

@@ -6,6 +6,7 @@ package runtime
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -15,7 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	goruntime "runtime"
+	"sbox/internal/launch"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,6 +40,7 @@ type Config struct {
 	HostUID, HostGID                                    int
 	BootTimeout                                         time.Duration
 	L3Debug                                             bool
+	DiskRollback                                        bool
 }
 
 func ConfigFromEnv() Config {
@@ -54,7 +56,7 @@ func ConfigFromEnv() Config {
 		TargetsCgroup: setting("SBOX_TARGETS_CGROUP", "/sys/fs/cgroup/sbox.slice/sbox-targets.slice"),
 		AgentCgroup:   setting("SBOX_AGENT_CGROUP", "/sys/fs/cgroup/sbox.slice/sbox-control.slice"),
 		XFSQuota:      setting("SBOX_XFS_QUOTA", "xfs_quota"), QuotaRegistry: setting("SBOX_QUOTA_REGISTRY", "/var/lib/sbox/project-ids"),
-		HostUID: 166000, HostGID: 166000, BootTimeout: 10 * time.Second, L3Debug: os.Getenv("SBOX_L3_GDB") == "1",
+		HostUID: 166000, HostGID: 166000, BootTimeout: 10 * time.Second, L3Debug: os.Getenv("SBOX_L3_GDB") == "1", DiskRollback: os.Getenv("SBOX_DISK_ROLLBACK") == "1",
 	}
 }
 
@@ -336,7 +338,13 @@ func (m *Manager) Start(ctx context.Context, spec NodeSpec) (*Node, error) {
 	}
 	boot, cancel := context.WithTimeout(ctx, m.cfg.BootTimeout)
 	defer cancel()
-	if err = m.attachNetwork(boot, n); err == nil {
+	if spec.Level == "L2" {
+		err = n.initVMMemoryDomain()
+	}
+	if err == nil {
+		err = m.attachNetwork(boot, n)
+	}
+	if err == nil {
 		if spec.Level == "L1" {
 			err = m.startOCI(n)
 		} else {
@@ -431,7 +439,7 @@ func processStart(group string, cmd *exec.Cmd) error {
 	}
 	defer fd.Close()
 	cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(fd.Fd()), Pdeathsig: syscall.SIGKILL}
-	return cmd.Start()
+	return launch.Start(cmd)
 }
 
 type sandboxProcess struct {
@@ -440,24 +448,22 @@ type sandboxProcess struct {
 }
 
 func (n *Node) start(cmd *exec.Cmd) (*sandboxProcess, error) {
-	return n.startInGroup(cmd, n.group, false)
+	group := n.group
+	if n.spec.Level == "L2" {
+		group = filepath.Join(group, "services")
+	}
+	return n.startInGroup(cmd, group, false)
 }
 
 func (n *Node) startInGroup(cmd *exec.Cmd, group string, expectedExit bool) (*sandboxProcess, error) {
-	started := make(chan error, 1)
 	p := &sandboxProcess{done: make(chan struct{}), expected: expectedExit}
+	if err := processStart(group, cmd); err != nil {
+		return nil, err
+	}
+	n.stateMu.Lock()
+	n.processes[cmd] = p
+	n.stateMu.Unlock()
 	go func() {
-		// Linux parent-death signals follow the creating OS thread.
-		goruntime.LockOSThread()
-		defer goruntime.UnlockOSThread()
-		if err := processStart(group, cmd); err != nil {
-			started <- err
-			return
-		}
-		n.stateMu.Lock()
-		n.processes[cmd] = p
-		n.stateMu.Unlock()
-		started <- nil
 		err := cmd.Wait()
 		n.stateMu.Lock()
 		delete(n.processes, cmd)
@@ -471,9 +477,6 @@ func (n *Node) startInGroup(cmd *exec.Cmd, group string, expectedExit bool) (*sa
 			n.fail(fmt.Errorf("%s: %w", filepath.Base(cmd.Path), err))
 		}
 	}()
-	if err := <-started; err != nil {
-		return nil, err
-	}
 	return p, nil
 }
 
@@ -603,18 +606,24 @@ func (l *lines) Write(p []byte) (int, error) {
 			}
 		}
 	}
-	for _, b := range p {
-		if b == '\n' {
-			line := strings.TrimSuffix(string(l.pending), "\r")
-			l.ring[l.count%uint64(len(l.ring))] = line
-			if l.onPanic != nil && strings.Contains(line, "Kernel panic - not syncing") {
-				l.panicOnce.Do(func() { go l.onPanic() })
-			}
-			l.count++
-			l.pending = l.pending[:0]
-		} else if len(l.pending) < 4096 {
-			l.pending = append(l.pending, b)
+	for rest := p; len(rest) > 0; {
+		end := bytes.IndexByte(rest, '\n')
+		part := rest
+		if end >= 0 {
+			part = rest[:end]
 		}
+		l.pending = append(l.pending, part[:min(len(part), 4096-len(l.pending))]...)
+		if end < 0 {
+			break
+		}
+		line := strings.TrimSuffix(string(l.pending), "\r")
+		l.ring[l.count%uint64(len(l.ring))] = line
+		if l.onPanic != nil && strings.Contains(line, "Kernel panic - not syncing") {
+			l.panicOnce.Do(func() { go l.onPanic() })
+		}
+		l.count++
+		l.pending = l.pending[:0]
+		rest = rest[end+1:]
 	}
 	return len(p), nil
 }
@@ -683,10 +692,51 @@ func outputCommand(ctx context.Context, program string, args ...string) ([]byte,
 }
 
 func waitSocket(ctx context.Context, path string, done <-chan struct{}) error {
-	ticker := time.NewTicker(5 * time.Millisecond)
+	ready := func() bool { info, err := os.Stat(path); return err == nil && info.Mode()&os.ModeSocket != 0 }
+	if ready() {
+		return nil
+	}
+	// inotify wakes on socket creation without paying a fixed polling interval.
+	// The second probe closes the initial stat/watch race.
+	fd, err := syscall.InotifyInit1(syscall.IN_NONBLOCK | syscall.IN_CLOEXEC)
+	if err == nil {
+		watch := os.NewFile(uintptr(fd), "socket-ready")
+		defer watch.Close()
+		_, err = syscall.InotifyAddWatch(fd, filepath.Dir(path), syscall.IN_CREATE|syscall.IN_MOVED_TO)
+		if err == nil {
+			if ready() {
+				return nil
+			}
+			events := make(chan error, 1)
+			go func() {
+				var buf [4096]byte
+				for {
+					if _, e := watch.Read(buf[:]); e != nil {
+						events <- e
+						return
+					}
+					if ready() {
+						events <- nil
+						return
+					}
+				}
+			}()
+			select {
+			case err = <-events:
+				if err == nil {
+					return nil
+				}
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-done:
+				return fmt.Errorf("process exited before opening %s", filepath.Base(path))
+			}
+		}
+	}
+	ticker := time.NewTicker(2 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if info, err := os.Stat(path); err == nil && info.Mode()&os.ModeSocket != 0 {
+		if ready() {
 			return nil
 		}
 		select {

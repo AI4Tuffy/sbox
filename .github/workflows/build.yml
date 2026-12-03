@@ -10,6 +10,9 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.1'
+      CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -20,6 +23,18 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: web/package-lock.json
+      - name: Install Rust musl toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target x86_64-unknown-linux-musl
+      - name: Fetch locked guest dependencies
+        run: |
+          cargo fetch --locked --manifest-path cmd/sbox-guest/Cargo.toml --target x86_64-unknown-linux-musl
+          echo 'CARGO_NET_OFFLINE=true' >> "$GITHUB_ENV"
       - run: make build
+      - name: Check the guest release binary and tests
+        run: |
+          test "$(stat -c %s bin/sbox-guest)" -lt 2500000
+          elf=$(readelf -l -d bin/sbox-guest)
+          if grep -Eq 'INTERP|NEEDED' <<< "$elf"; then exit 1; fi
+          cargo test --locked --release --manifest-path cmd/sbox-guest/Cargo.toml --target x86_64-unknown-linux-musl
       - run: go test -race -count=1 ./...
       - run: go vet ./...

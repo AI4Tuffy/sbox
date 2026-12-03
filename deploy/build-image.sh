@@ -34,7 +34,13 @@ else
 fi
 
 # DAX needs an uncompressed image. Rounded backing-file size suits virtio-pmem.
-mkfs.erofs "$staged_image" "$stage"
+mkfs_args=()
+# Put the guest ABI in the image itself so a copied or atomically replaced
+# image and its boot arguments cannot fall out of step. Old images remain valid.
+if [[ $kind == base ]] && features=$(timeout 2 "$guest" --capabilities 2>/dev/null) && grep -Fxq static-ipv4 <<<"$features"; then
+    mkfs_args+=(-L SBOX-GUEST-IP1)
+fi
+mkfs.erofs "${mkfs_args[@]}" "$staged_image" "$stage"
 size=$(stat -c %s "$staged_image")
 aligned=$(( (size + 2097151) / 2097152 * 2097152 ))
 truncate -s "$aligned" "$staged_image"

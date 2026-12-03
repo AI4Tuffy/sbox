@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"sbox/internal/egress"
@@ -24,9 +25,9 @@ import (
 // A task has its own network namespace, bridge, ARP domain and no uplink.
 // A trusted Unix socket is the only interface between its proxy and the host.
 type taskNetwork struct {
-	ns      string
-	links   map[string]*link
-	bridged bool
+	ns, group string
+	links     map[string]*link
+	bridged   bool
 }
 type link struct {
 	manager                *Manager
@@ -53,73 +54,117 @@ func networkReady() error {
 func policyValid(p string) bool {
 	return p == "offline" || p == "lab-mesh" || p == "pull-only" || p == "audited"
 }
-func ip(ctx context.Context, args ...string) error {
-	_, e := outputCommand(ctx, "ip", args...)
+
+// Run network administration in the task's compute-side infrastructure cgroup.
+// Kernel allocation charges follow the helper at creation, including netns,
+// veth, bridge and qdisc objects. The group survives individual node failures.
+func (t *taskNetwork) command(ctx context.Context, input string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "ip", args...)
+	cmd.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "HOME=/"}
+	if t.group != "" {
+		fd, err := os.Open(t.group)
+		if err != nil {
+			return nil, err
+		}
+		defer fd.Close()
+		cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(fd.Fd())}
+	}
+	if input != "" {
+		cmd.Stdin = strings.NewReader(input)
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("ip %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return out, nil
+}
+func (t *taskNetwork) ip(ctx context.Context, args ...string) error {
+	_, e := t.command(ctx, "", args...)
 	return e
 }
 func (t *taskNetwork) in(ctx context.Context, args ...string) error {
-	return ip(ctx, append([]string{"-n", t.ns}, args...)...)
+	return t.ip(ctx, append([]string{"-n", t.ns}, args...)...)
 }
-func ipBatch(ctx context.Context, ns, commands string) error {
-	cmd := exec.CommandContext(ctx, "ip", "-n", ns, "-batch", "-")
-	cmd.Stdin = strings.NewReader(commands)
-	if output, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("configure network namespace %s: %w: %s", ns, err, output)
-	}
-	return nil
+func (t *taskNetwork) batch(ctx context.Context, ns, commands string) error {
+	_, e := t.command(ctx, commands, "-n", ns, "-batch", "-")
+	return e
 }
 func (t *taskNetwork) nft(ctx context.Context, rules string) error {
-	cmd := exec.CommandContext(ctx, "ip", "netns", "exec", t.ns, "nft", "-f", "-")
-	cmd.Stdin = strings.NewReader(rules)
-	b, e := cmd.CombinedOutput()
-	if e != nil {
-		return fmt.Errorf("install network rules: %w: %s", e, b)
-	}
-	return nil
+	_, e := t.command(ctx, rules, "netns", "exec", t.ns, "nft", "-f", "-")
+	return e
 }
+
+// The chains and per-port meters live for the lifetime of the bridge. A policy
+// change replaces the membership sets atomically without resetting the traffic
+// limits on other ports. Each packet validates its complete ingress identity
+// with a single concatenated-set lookup, independent of task size.
+const bridgePolicy = `table bridge sbox {
+ set members_v4 { type ifname . ether_addr . ipv4_addr; }
+ set members_arp { type ifname . ether_addr . ipv4_addr . ether_addr; }
+ set mesh_ports { type ifname; }
+ set proxy_ports { type ifname; }
+ set proxy_tcp { type ifname . inet_service; }
+ set audit_ports { type ifname; }
+ chain raw { type filter hook prerouting priority -310; policy drop;
+  iifname @audit_ports meter audited_packets size 512 { iifname limit rate over 2000/second burst 64 packets } drop
+  iifname @audit_ports meter audited_bytes size 512 { iifname limit rate over 2 mbytes/second } drop
+  ether type ip iifname . ether saddr . ip saddr @members_v4 notrack accept
+  ether type arp iifname . ether saddr . arp saddr ip . arp saddr ether @members_arp accept
+ }
+ chain forward { type filter hook forward priority -210; policy drop;
+  iifname @mesh_ports oifname @mesh_ports accept
+ }
+ chain input { type filter hook input priority -210; policy drop;
+  iifname @proxy_ports ether type arp arp daddr ip 10.82.0.1 accept
+  ip daddr 10.82.0.1 meta l4proto tcp iifname . tcp dport @proxy_tcp accept
+ }
+}
+table inet sboxraw {
+ chain raw { type filter hook prerouting priority raw; iifname "br-lab" notrack; }
+ chain out { type filter hook output priority raw; oifname "br-lab" notrack; }
+}
+`
+
 func (t *taskNetwork) rules() string {
-	var b strings.Builder
-	b.WriteString("flush table bridge sbox\ntable bridge sbox {\n chain raw { type filter hook prerouting priority -310; policy drop;\n")
-	var devs []string
-	for d := range t.links {
-		devs = append(devs, d)
+	var ipv4, arp, mesh, proxies, tcp, audited []string
+	devs := make([]string, 0, len(t.links))
+	for dev := range t.links {
+		devs = append(devs, dev)
 	}
 	sort.Strings(devs)
-	var mesh []string
-	var gatewayRules []string
-	for _, d := range devs {
-		l := t.links[d]
-		p := l.policy.Load().(string)
-		if p == "offline" {
+	for _, dev := range devs {
+		l := t.links[dev]
+		policy := l.policy.Load().(string)
+		if policy == "offline" {
 			continue
 		}
-		// Validate source identity across every protocol allowed on the link. Drop
-		// VLAN/IPv6 and unsolicited ARP claims before bridging or routing.
-		prefix := fmt.Sprintf("iifname \"%s\" ether saddr %s ", d, l.mac)
-		if p == "audited" {
-			fmt.Fprintf(&b, "%slimit rate over 2000/second burst 64 packets drop\n", prefix)
-			fmt.Fprintf(&b, "%slimit rate over 2 mbytes/second drop\n", prefix)
-		}
-		fmt.Fprintf(&b, "%sether type ip ip saddr %s notrack accept\n", prefix, l.addr)
-		fmt.Fprintf(&b, "%sether type arp arp saddr ip %s arp saddr ether %s accept\n", prefix, l.addr, l.mac)
-		if p == "lab-mesh" {
-			mesh = append(mesh, "\""+d+"\"")
+		name := strconv.Quote(dev)
+		identity := name + " . " + l.mac + " . " + l.addr
+		ipv4 = append(ipv4, identity)
+		arp = append(arp, identity+" . "+l.mac)
+		if policy == "lab-mesh" {
+			mesh = append(mesh, name)
 		} else {
-			gatewayRules = append(gatewayRules, fmt.Sprintf("iifname \"%s\" ether type arp arp daddr ip 10.82.0.1 accept\niifname \"%s\" ip daddr 10.82.0.1 tcp dport %s accept\n", d, d, l.port()))
+			proxies = append(proxies, name)
+			tcp = append(tcp, name+" . "+l.port())
+			if policy == "audited" {
+				audited = append(audited, name)
+			}
 		}
 	}
-	b.WriteString("}\n chain forward { type filter hook forward priority -210; policy drop;\n")
-	if len(mesh) > 0 {
-		set := "{ " + strings.Join(mesh, ", ") + " }"
-		fmt.Fprintf(&b, "iifname %s oifname %s accept\n", set, set)
+	var b strings.Builder
+	for _, set := range []struct {
+		name     string
+		elements []string
+	}{{"members_v4", ipv4}, {"members_arp", arp}, {"mesh_ports", mesh}, {"proxy_ports", proxies}, {"proxy_tcp", tcp}, {"audit_ports", audited}} {
+		fmt.Fprintf(&b, "flush set bridge sbox %s\n", set.name)
+		if len(set.elements) != 0 {
+			fmt.Fprintf(&b, "add element bridge sbox %s { %s }\n", set.name, strings.Join(set.elements, ", "))
+		}
 	}
-	b.WriteString("}\n chain input { type filter hook input priority -210; policy drop;\n")
-	for _, s := range gatewayRules {
-		b.WriteString(s)
-	}
-	b.WriteString("}\n}\n")
 	return b.String()
 }
+
 func (m *Manager) attachNetwork(ctx context.Context, n *Node) error {
 	if os.Getenv("SBOX_NETWORK_ENABLED") != "1" {
 		if n.spec.Network == "offline" || n.spec.Network == "" {
@@ -160,7 +205,11 @@ func (m *Manager) attachNetwork(ctx context.Context, n *Node) error {
 	t := m.networks[n.spec.TaskID]
 	fresh := t == nil
 	if fresh {
-		t = &taskNetwork{ns: taskNS, links: map[string]*link{}}
+		group, err := createGroup(m.cfg.TargetsCgroup, taskNS, false)
+		if err != nil {
+			return err
+		}
+		t = &taskNetwork{ns: taskNS, group: group, links: map[string]*link{}}
 		m.networks[n.spec.TaskID] = t
 	}
 	used := map[int]bool{}
@@ -185,21 +234,21 @@ func (m *Manager) attachNetwork(ctx context.Context, n *Node) error {
 	// Reserve ownership before starting each operation. A command can create
 	// the object and lose its acknowledgement if its context expires.
 	if fresh {
-		if e := ip(ctx, "netns", "add", t.ns); e != nil {
+		if e := t.ip(ctx, "netns", "add", t.ns); e != nil {
 			return e
 		}
 	}
 	if n.spec.Level == "L1" {
 		l.peerNS = peerNS
 		l.hasPeer = true
-		if e := ip(ctx, "netns", "add", l.peerNS); e != nil {
+		if e := t.ip(ctx, "netns", "add", l.peerNS); e != nil {
 			return e
 		}
 		l.hasDev = true
 		if e := t.in(ctx, "link", "add", l.dev, "type", "veth", "peer", "name", "eth0", "netns", l.peerNS); e != nil {
 			return e
 		}
-		if e := ipBatch(ctx, l.peerNS, fmt.Sprintf("link set eth0 address %s up\naddr add %s/24 dev eth0\nlink set lo up\n", l.mac, l.addr)); e != nil {
+		if e := t.batch(ctx, l.peerNS, fmt.Sprintf("link set eth0 address %s up\naddr add %s/24 dev eth0\nlink set lo up\n", l.mac, l.addr)); e != nil {
 			return e
 		}
 	} else {
@@ -208,8 +257,12 @@ func (m *Manager) attachNetwork(ctx context.Context, n *Node) error {
 			return e
 		}
 	}
-	if n.spec.Level == "L1" && p == "offline" {
-		// The guest keeps its private address and a disconnected veth until a policy permits traffic.
+	if p == "offline" {
+		// Keep the veth or TAP separate from every bridge. Legacy VM guests can
+		// configure their static address at boot while the TAP has no peer network.
+		if n.spec.Level != "L1" {
+			return t.in(ctx, "link", "set", l.dev, "up")
+		}
 		return nil
 	}
 	if e := l.preparePort(ctx); e != nil {
@@ -230,14 +283,9 @@ func (l *link) preparePort(ctx context.Context) error {
 	}
 	t := l.task
 	if !t.bridged {
-		err := ipBatch(ctx, t.ns, "link add br-lab type bridge\naddr add 10.82.0.1/24 dev br-lab\nlink set br-lab up\nlink set lo up\n")
+		err := t.batch(ctx, t.ns, "link add br-lab type bridge\naddr add 10.82.0.1/24 dev br-lab\nlink set br-lab up\nlink set lo up\n")
 		if err == nil {
-			err = t.nft(ctx, `add table bridge sbox
-table inet sboxraw {
- chain raw { type filter hook prerouting priority raw; iifname "br-lab" notrack; }
- chain out { type filter hook output priority raw; oifname "br-lab" notrack; }
-}
-`)
+			err = t.nft(ctx, bridgePolicy)
 		}
 		if err != nil {
 			cleanup, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -249,7 +297,7 @@ table inet sboxraw {
 	if err := t.in(ctx, "link", "set", l.dev, "master", "br-lab"); err != nil {
 		return err
 	}
-	if err := ip(ctx, "netns", "exec", t.ns, "tc", "qdisc", "replace", "dev", l.dev, "root", "tbf", "rate", "16mbit", "burst", "32kb", "latency", "40ms"); err != nil {
+	if err := t.ip(ctx, "netns", "exec", t.ns, "tc", "qdisc", "replace", "dev", l.dev, "root", "tbf", "rate", "16mbit", "burst", "32kb", "latency", "40ms"); err != nil {
 		return err
 	}
 	l.attached = true
@@ -281,7 +329,7 @@ func (l *link) ensureGateway(ctx context.Context, n *Node, policy string) error 
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		listeners, err := outputCommand(ctx, "ip", "netns", "exec", l.task.ns, "ss", "-H", "-ltn", "sport", "=", ":"+l.port())
+		listeners, err := l.task.command(ctx, "", "netns", "exec", l.task.ns, "ss", "-H", "-ltn", "sport", "=", ":"+l.port())
 		if err == nil && len(strings.TrimSpace(string(listeners))) > 0 {
 			break
 		}
@@ -314,13 +362,16 @@ func (l *link) close(ctx context.Context, taskID string) error {
 		l.gateway = nil
 	}
 	if l.hasPeer {
-		if err := removeNetworkNamespace(ctx, l.peerNS); err != nil {
+		if err := l.task.removeNamespace(ctx, l.peerNS); err != nil {
 			return err
 		}
 		l.hasPeer = false
 	}
 	if len(l.task.links) == 1 {
-		if err := removeNetworkNamespace(ctx, l.task.ns); err != nil {
+		if err := l.task.removeNamespace(ctx, l.task.ns); err != nil {
+			return err
+		}
+		if err := killGroup(ctx, l.task.group); err != nil {
 			return err
 		}
 		delete(m.networks, taskID)
@@ -341,7 +392,7 @@ func (l *link) close(ctx context.Context, taskID string) error {
 	return nil
 }
 
-func removeNetworkNamespace(ctx context.Context, name string) error {
+func (t *taskNetwork) removeNamespace(ctx context.Context, name string) error {
 	path := filepath.Join("/run/netns", name)
 	if _, err := os.Lstat(path); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -349,7 +400,7 @@ func removeNetworkNamespace(ctx context.Context, name string) error {
 		}
 		return err
 	}
-	err := ip(ctx, "netns", "del", name)
+	err := t.ip(ctx, "netns", "del", name)
 	if err != nil {
 		if _, check := os.Lstat(path); errors.Is(check, os.ErrNotExist) {
 			return nil
@@ -365,7 +416,7 @@ func (t *taskNetwork) removeLink(ctx context.Context, device string) error {
 	}
 	// Deleting the peer namespace may already have removed a veth. Query the
 	// current namespace before treating a failed deletion as incomplete.
-	data, probeErr := outputCommand(ctx, "ip", "-n", t.ns, "-j", "link", "show")
+	data, probeErr := t.command(ctx, "", "-n", t.ns, "-j", "link", "show")
 	if probeErr != nil {
 		return errors.Join(err, probeErr)
 	}
@@ -384,6 +435,10 @@ func (t *taskNetwork) removeLink(ctx context.Context, device string) error {
 }
 
 func (n *Node) SetNetwork(ctx context.Context, p string) error {
+	if !n.transition.TryRLock() {
+		return errors.New("node is changing its snapshot state")
+	}
+	defer n.transition.RUnlock()
 	if !policyValid(p) {
 		return errors.New("invalid network policy")
 	}
@@ -479,7 +534,7 @@ func newGateway(path string, h http.Handler) (*gateway, error) {
 	return g, nil
 }
 
-func recoverNamespaces(ctx context.Context, dir string) error {
+func (m *Manager) recoverNamespaces(ctx context.Context, dir string) error {
 	raw, e := os.ReadFile(filepath.Join(dir, "namespaces.json"))
 	if errors.Is(e, os.ErrNotExist) {
 		return nil
@@ -502,9 +557,26 @@ func recoverNamespaces(ctx context.Context, dir string) error {
 		if _, e = hex.DecodeString(hexID); e != nil {
 			return e
 		}
-		if e = removeNetworkNamespace(ctx, name); e != nil {
-			return e
+	}
+	if len(names) != 2 || names[1] == "" {
+		return errors.New("invalid saved task network")
+	}
+	t := &taskNetwork{ns: names[1], group: filepath.Join(m.cfg.TargetsCgroup, names[1])}
+	// An older bundle, or a previous recovery pass, may have no helper cgroup.
+	if _, err := os.Stat(t.group); errors.Is(err, os.ErrNotExist) {
+		t.group = ""
+	} else if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if name != "" {
+			if err := t.removeNamespace(ctx, name); err != nil {
+				return err
+			}
 		}
+	}
+	if t.group != "" {
+		return killGroup(ctx, t.group)
 	}
 	return nil
 }

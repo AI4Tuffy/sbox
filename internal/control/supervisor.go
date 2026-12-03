@@ -48,6 +48,7 @@ type live struct {
 	turnDone      chan struct{}
 	stopping      *interruption
 	checkpointing bool
+	snapshotQuota bool // guarded by op
 	servers       []*http.Server
 }
 type Core struct {
@@ -496,13 +497,18 @@ func (c *Core) consume(id string, b *live, s *agent.Session) {
 			}
 			b.running = false
 			b.finishTurn()
-			t, e := c.Store.Get(id)
-			if e != nil {
-				panic(e)
-			}
-			if t.State == "RUNNING" && len(b.jobs) == 0 {
-				if e = c.set(id, "IDLE"); e != nil {
+			if b.stopping == nil && !b.checkpointing {
+				t, e := c.Store.Get(id)
+				if e != nil {
 					panic(e)
+				}
+				if t.State == "RUNNING" && ev.CheckpointTimestamp != 0 && l2CheckpointTask(t) {
+					b.checkpointing = true
+					c.workers.Go(func() { c.saveCompletedTurn(id, b, s, ev.CheckpointTimestamp) })
+				} else if t.State == "RUNNING" && len(b.jobs) == 0 {
+					if e = c.set(id, "IDLE"); e != nil {
+						panic(e)
+					}
 				}
 			}
 		}
@@ -539,11 +545,11 @@ func (c *Core) message(ctx context.Context, id, kind, msg string) error {
 		b.mu.Unlock()
 		return e
 	}
-	if t.State == "PAUSED" || t.State == "INTERRUPTING" || b.stopping != nil {
+	if t.State == "INTERRUPTING" || b.stopping != nil || b.checkpointing {
 		b.mu.Unlock()
-		return conflict("task is paused or interrupting")
+		return conflict("task is interrupting or saving a checkpoint")
 	}
-	if t.Exhausted() {
+	if t.State == "PAUSED" || t.Exhausted() {
 		b.mu.Unlock()
 		return state.ErrBudget
 	}
@@ -782,15 +788,19 @@ func (c *Core) finishJob(id string, b *live, jid string, j *job) {
 	defer b.mu.Unlock()
 	delete(b.jobs, jid)
 	close(j.done)
-	if len(b.jobs) == 0 && !b.running && b.stopping == nil {
-		t, e := c.Store.Get(id)
-		if e != nil {
-			panic(e)
-		}
-		if t.State == "RUNNING" {
-			if e = c.set(id, "IDLE"); e != nil {
-				panic(e)
-			}
+	if len(b.jobs) == 0 && !b.running && b.stopping == nil && !b.checkpointing {
+		c.idleAfterTurn(id)
+	}
+}
+
+func (c *Core) idleAfterTurn(id string) {
+	t, err := c.Store.Get(id)
+	if err != nil {
+		panic(err)
+	}
+	if t.State == "RUNNING" {
+		if err = c.set(id, "IDLE"); err != nil {
+			panic(err)
 		}
 	}
 }

@@ -14,6 +14,9 @@ jobs:
   qualification:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
     env:
       RUSTUP_TOOLCHAIN: '1.100.1'
       CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
@@ -36,6 +39,11 @@ jobs:
         if: github.ref == 'refs/heads/qualification-full' && steps.preflight.outputs.base == 'true'
         run: |
           deploy/ci-physical.sh --full '${{ steps.preflight.outputs.kvm }}' '${{ steps.preflight.outputs.vsock }}' |& tee "$SBOX_QUALIFY_EVIDENCE/qualification.log"
+      - name: Record unavailable full provisioning
+        if: github.ref == 'refs/heads/qualification-full' && steps.preflight.outputs.base == 'false'
+        run: |
+          echo 'UNAVAILABLE prerequisites blocked the full runtime qualification' | tee "$SBOX_QUALIFY_EVIDENCE/physical-status.txt"
+          exit 2
       - name: Preserve original output and gate statuses
         if: always()
         uses: actions/upload-artifact@v4

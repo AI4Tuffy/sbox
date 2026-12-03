@@ -82,7 +82,7 @@ func (m *Manager) reapStale(ctx context.Context) error {
 	// Several bundles can refer to the same task namespace. Reap every
 	// recorded process group before removing shared namespace handles.
 	for _, dir := range stale {
-		if err := recoverNamespaces(ctx, dir); err != nil {
+		if err := m.recoverNamespaces(ctx, dir); err != nil {
 			return err
 		}
 		if err := os.RemoveAll(dir); err != nil {

@@ -14,6 +14,26 @@ runner_temp=$(realpath -- "$RUNNER_TEMP")
 evidence=$(realpath -m -- "${SBOX_QUALIFY_EVIDENCE:-$runner_temp/sbox-qualification-evidence}")
 [[ $evidence == "$runner_temp/"* ]] || { printf 'Evidence directory must be inside RUNNER_TEMP\n' >&2; exit 1; }
 
+loop_for() {
+    sudo -n losetup --associated "$1" --list --noheadings --output NAME
+}
+
+detach_loop() {
+    local backing=$1 expected=$2 current
+    for _ in 1 2 3 4 5; do
+        current=$(loop_for "$backing") || return 1
+        [[ -n $current ]] || return 0
+        if [[ $current != "$expected" ]]; then
+            printf 'Refusing to detach unexpected loop association for %s: %s\n' "$backing" "$current" >&2
+            return 1
+        fi
+        sudo -n losetup --detach "$expected" || true
+        sudo -n udevadm settle --timeout=2 || true
+        sleep .1
+    done
+    current=$(loop_for "$backing") && [[ -z $current ]]
+}
+
 preflight() {
     local base=true kvm=false vsock=false loop probe cpu fs
     printf 'Runner architecture: %s\nKernel: %s\n' "$(uname -m)" "$(uname -sr)"
@@ -51,9 +71,15 @@ preflight() {
     if [[ ! -c /dev/loop-control ]]; then sudo -n modprobe loop || true; fi
     probe=$(mktemp --tmpdir="$runner_temp" sbox-loop-probe.XXXXXXXX)
     truncate -s 4M "$probe"
-    if loop=$(sudo -n losetup --find --show -- "$probe"); then
-        if sudo -n losetup --detach -- "$loop"; then
-            printf 'AVAILABLE temporary loop backing file (%s)\n' "$loop"
+    if loop=$(sudo -n losetup --find --show "$probe"); then
+        if [[ $(loop_for "$probe") == "$loop" ]]; then
+            printf 'AVAILABLE verified loop association (%s -> %s)\n' "$loop" "$probe"
+        else
+            printf 'UNAVAILABLE cannot verify temporary loop association (%s)\n' "$loop"
+            base=false
+        fi
+        if detach_loop "$probe" "$loop"; then
+            printf 'AVAILABLE detachment verified against the temporary backing file\n'
             rm -f -- "$probe"
         else
             printf 'UNAVAILABLE temporary loop detachment (%s)\n' "$loop"
@@ -113,8 +139,254 @@ PY
     if [[ -n ${GITHUB_OUTPUT:-} ]]; then cat "$evidence/preflight-status.txt" >> "$GITHUB_OUTPUT"; fi
 }
 
+verified_download() {
+    local url=$1 file=$2 digest=$3
+    curl --fail --location --silent --show-error --retry 3 --connect-timeout 15 --max-time 300 "$url" -o "$file" &&
+        printf '%s  %s\n' "$digest" "$file" | sha256sum --check --strict
+}
+
+make_slice() {
+    local name=$1 cpus=$2
+    sudo -n tee "/run/systemd/system/$name" >/dev/null <<EOF_SLICE
+[Slice]
+CPUAccounting=yes
+MemoryAccounting=yes
+TasksAccounting=yes
+AllowedCPUs=$cpus
+EOF_SLICE
+    sudo -n systemctl daemon-reload
+    sudo -n systemctl start "$name"
+    local cgroup
+    cgroup=$(sudo -n systemctl show -p ControlGroup --value "$name")
+    [[ $cgroup == "/$name" ]] || { printf 'Unexpected cgroup for %s: %s\n' "$name" "$cgroup" >&2; return 1; }
+    printf '+cpu +memory +pids\n' | sudo -n tee "/sys/fs/cgroup$cgroup/cgroup.subtree_control" >/dev/null
+}
+
+prepare_vms() {
+    local work=$1 vsock=$2
+    local source="$work/linux-6.8.12" profile="$work/l2-kernel" baseline="$work/l3-kernel"
+    local free
+    free=$(df --output=avail -B1 "$work" | tail -n 1) || return 1
+    if (( free < 3 * 1024 * 1024 * 1024 )); then
+        printf 'UNAVAILABLE less than 3 GiB free for the guest kernel build\n'
+        return 2
+    fi
+    verified_download 'https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v54.1/cloud-hypervisor-static' \
+        "$work/bin/cloud-hypervisor" f9ffb9646783233d1f0fb09e77db1fca66499d1041e63bc011b90683c0d49933 || return 1
+    chmod 0755 "$work/bin/cloud-hypervisor" || return 1
+    "$work/bin/cloud-hypervisor" --version || return 1
+    verified_download 'https://static.crates.io/crates/virtiofsd/virtiofsd-1.15.0.crate' \
+        "$work/virtiofsd.crate" aeac41b813d490bb11941595b0ba09e49b8884dbe0d47f5df2fd891c8e0ecace || return 1
+    tar -xzf "$work/virtiofsd.crate" -C "$work" || return 1
+    cargo install --locked --path "$work/virtiofsd-1.15.0" --root "$work" --target-dir "$work/virtiofs-build" || return 1
+    "$work/bin/virtiofsd" --version || return 1
+    "$work/bin/virtiofsd" --help > "$work/virtiofs-help.txt" || return 1
+    grep -Fq -- '--translate-uid' "$work/virtiofs-help.txt" || return 1
+    rm -rf -- "$work/virtiofs-build" "$work/virtiofsd-1.15.0" "$work/virtiofsd.crate"
+    verified_download 'https://www.kernel.org/pub/linux/kernel/v6.x/linux-6.8.12.tar.xz' \
+        "$work/linux.tar.xz" 19b31956d229b5b9ca5671fa1c74320179682a3d8d00fc86794114b21da86039 || return 1
+    tar -xJf "$work/linux.tar.xz" -C "$work" || return 1
+    rm -f -- "$work/linux.tar.xz"
+    SBOX_KERNEL_JOBS=$(nproc) "$repo/deploy/build-l2-kernel.sh" "$source" "$profile" |& tee "$evidence/l2-kernel.log" || return 1
+    cp -- "$profile/vmlinux" "$work/vmlinux" || return 1
+    cp -- "$profile/.config" "$evidence/l2-kernel.config" || return 1
+    rm -rf -- "$profile"
+    if [[ $vsock == true ]] && ! prepare_l3_kernel "$work" "$source" "$baseline"; then
+        record_status 'L3 kernel' 'FAIL (baseline kernel provisioning)'
+        failed=true
+    fi
+    rm -rf -- "$source"
+}
+
+prepare_l3_kernel() {
+    local work=$1 source=$2 baseline=$3
+    mkdir -p "$baseline" || return 1
+    cp -- "$repo/deploy/guest-x86_64.defconfig" "$baseline/.config" || return 1
+    make -C "$source" O="$baseline" olddefconfig |& tee "$evidence/l3-kernel.log" || return 1
+    make -C "$source" O="$baseline" -j"$(nproc)" CFLAGS_security.o=-Wno-error=missing-prototypes \
+        CFLAGS_cpufreq.o=-Wno-error=address bzImage |& tee -a "$evidence/l3-kernel.log" || return 1
+    cp -- "$baseline/arch/x86/boot/bzImage" "$work/bzImage" || return 1
+    cp -- "$baseline/.config" "$evidence/l3-kernel.config" || return 1
+    rm -rf -- "$baseline"
+}
+
+build_dax_fixture() {
+    local work=$1 free
+    free=$(df --output=avail -B1 "$work" | tail -n 1) || return 1
+    if (( free < 3 * 1024 * 1024 * 1024 )); then
+        printf 'UNAVAILABLE less than 3 GiB free for a physically backed 1 GiB DAX fixture\n'
+        return 2
+    fi
+    mkdir "$work/runtime-source" || return 1
+    dd if=/dev/urandom of="$work/runtime-source/benchmark-1g.bin" bs=1M count=1024 status=progress || return 1
+    mkfs.erofs "$work/runtimes.erofs" "$work/runtime-source" || return 1
+    local size
+    size=$(stat -c %s "$work/runtimes.erofs") || return 1
+    truncate -s "$(( (size + 2097151) / 2097152 * 2097152 ))" "$work/runtimes.erofs" || return 1
+    chmod 0444 "$work/runtimes.erofs" || return 1
+    rm -rf -- "$work/runtime-source"
+}
+
+record_status() {
+    printf '%s: %s\n' "$1" "$2" | tee -a "$evidence/physical-status.txt"
+    if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then printf -- '- %s: %s\n' "$1" "$2" >> "$GITHUB_STEP_SUMMARY"; fi
+}
+
+run_suite() {
+    local label=$1 tests=$2; shift 2
+    local logfile="$evidence/$label.log" status=0
+    (
+        cd -- "$repo/internal/runtime"
+        sudo -n env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 \
+            "${runtime[@]}" "$@" "$stage/runtime.test" -test.v -test.count=1 -test.timeout=10m "-test.run=$tests"
+    ) |& tee "$logfile" || status=$?
+    if (( status != 0 )); then
+        record_status "$label" "FAIL (test process status $status)"
+        failed=true
+    elif grep -Eq 'UNAVAILABLE|--- SKIP:' "$logfile"; then
+        record_status "$label" 'UNAVAILABLE (one or more gates skipped; see raw output)'
+        unavailable=true
+    elif ! grep -q '^=== RUN' "$logfile"; then
+        record_status "$label" 'FAIL (no matching hardware tests)'
+        failed=true
+    else
+        record_status "$label" 'PASS'
+    fi
+}
+
+cleanup_full() {
+    local status=$? path slice can_remove=true
+    trap - EXIT TERM INT
+    # The unique work paths remain available if errexit unwinds full.
+    for slice in "$target_slice" "$agent_slice"; do
+        if [[ -f /run/systemd/system/$slice ]]; then
+            sudo -n systemctl stop "$slice" || status=1
+            sudo -n rm -f -- "/run/systemd/system/$slice" || status=1
+        fi
+    done
+    sudo -n systemctl daemon-reload || status=1
+    if [[ $mounts == /run/sbox-qualification.* ]]; then
+        for path in "$mounts/root" "$mounts/agent" "$mounts/data"; do
+            if mountpoint -q "$path" && ! sudo -n umount "$path"; then
+                printf 'FAIL could not unmount %s; preserving its backing files\n' "$path" >&2
+                can_remove=false
+                status=1
+            fi
+        done
+    fi
+    if [[ $can_remove == true && -n $loop ]] && ! detach_loop "$stage/xfs.img" "$loop"; then
+        printf 'FAIL could not detach %s from its temporary backing file\n' "$loop" >&2
+        can_remove=false
+        status=1
+    fi
+    if [[ $can_remove == true ]]; then
+        sudo -n rm -rf -- "$stage" || status=1
+        if [[ $mounts == /run/sbox-qualification.* ]]; then sudo -n rm -rf -- "$mounts" || status=1; fi
+    fi
+    exit "$status"
+}
+
+full() {
+    local kvm=$1 vsock=$2
+    if [[ ${GITHUB_REF:-} != refs/heads/qualification-full || ! ${GITHUB_RUN_ID:-} =~ ^[0-9]+$ ||
+        ! ${GITHUB_RUN_ATTEMPT:-} =~ ^[0-9]+$ ]]; then
+        printf 'UNAVAILABLE full provisioning is reserved for the hosted qualification-full branch\n' >&2
+        return 2
+    fi
+    local failed=false unavailable=false cpus
+    loop=''
+    mounts=''
+    local terminal_ret=0
+    target_slice="sboxqualification${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}targets.slice"
+    agent_slice="sboxqualification${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}agent.slice"
+    local runtime=() packages=(crun debootstrap erofs-utils xfsprogs iproute2 nftables socat)
+    stage=$(mktemp -d --tmpdir="$runner_temp" sbox-physical.XXXXXXXX)
+    trap cleanup_full EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    printf 'Qualification commit: %s\n' "$(git -C "$repo" rev-parse HEAD)"
+    if [[ $kvm == true ]]; then
+        packages+=(bc bison flex libelf-dev libssl-dev libseccomp-dev libcap-ng-dev pkg-config)
+        if [[ $vsock == true ]]; then packages+=(qemu-system-x86); fi
+    fi
+    sudo -n apt-get update
+    sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
+    rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target x86_64-unknown-linux-musl
+    rustc --version
+    go version
+    mkdir -p "$stage/bin" "$stage/tmp"
+    mounts=$(sudo -n mktemp --directory --tmpdir=/run sbox-qualification.XXXXXXXX)
+    sudo -n chmod 0755 "$mounts"
+    sudo -n install -d -m 0755 "$mounts/bin" "$mounts/root" "$mounts/agent" "$mounts/data"
+    cd -- "$repo"
+    make guest
+    CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags '-s -w' -o "$stage/bin/sbx" ./cmd/sbx
+    sudo -n install -m 0755 "$repo/bin/sbox-guest" "$stage/bin/sbx" "$mounts/bin/"
+    go test -tags sbox_hardware -c -o "$stage/runtime.test" ./internal/runtime
+    sudo -n debootstrap --arch=amd64 --variant=minbase --include=curl,iputils-ping,python3,util-linux \
+        noble "$stage/root-source" https://archive.ubuntu.com/ubuntu
+    sudo -n chroot "$stage/root-source" dpkg-query -W | tee "$evidence/rootfs-packages.txt" >/dev/null
+    sudo -n env TMPDIR="$stage/tmp" deploy/build-image.sh base "$stage/root-source" "$stage/base.erofs" "$repo/bin/sbox-guest"
+    sudo -n env TMPDIR="$stage/tmp" deploy/build-image.sh agent "$stage/root-source" "$stage/agent.erofs" "$repo/bin/sbox-guest"
+    sudo -n rm -rf -- "$stage/root-source"
+    sudo -n mount -t erofs -o loop,ro "$stage/base.erofs" "$mounts/root"
+    sudo -n mount -t erofs -o loop,ro "$stage/agent.erofs" "$mounts/agent"
+    truncate -s 7G "$stage/xfs.img"
+    loop=$(sudo -n losetup --find --show "$stage/xfs.img")
+    [[ $(loop_for "$stage/xfs.img") == "$loop" ]] || { printf 'Temporary XFS loop association changed\n' >&2; exit 1; }
+    sudo -n mkfs.xfs -m reflink=1 "$loop"
+    sudo -n mount -t xfs -o prjquota "$loop" "$mounts/data"
+    sudo -n dd if=/dev/zero "of=$mounts/data/ref-source" bs=4096 count=1 status=none
+    sudo -n cp --reflink=always "$mounts/data/ref-source" "$mounts/data/ref-copy"
+    sudo -n rm -f -- "$mounts/data/ref-source" "$mounts/data/ref-copy"
+    sudo -n xfs_info "$mounts/data"
+    findmnt -n -o SOURCE,FSTYPE,OPTIONS -T "$mounts/data"
+    cpus=$(python3 -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
+    if [[ $cpus != *' '* ]]; then printf 'UNAVAILABLE two eligible cores are required\n' >&2; exit 2; fi
+    make_slice "$agent_slice" "${cpus% *}"
+    make_slice "$target_slice" "${cpus#* }"
+    runtime=("SBOX_HARDWARE_DIR=$mounts/data" "SBOX_ROOTFS=$mounts/root" "SBOX_AGENT_ROOTFS=$mounts/agent"
+        "SBOX_GUEST=$mounts/bin/sbox-guest" "SBOX_SBX=$mounts/bin/sbx" "SBOX_BASE_IMAGE=$stage/base.erofs"
+        "SBOX_TARGETS_CGROUP=/sys/fs/cgroup/$target_slice" "SBOX_AGENT_CGROUP=/sys/fs/cgroup/$agent_slice"
+        "SBOX_CLOUD_HYPERVISOR=$stage/bin/cloud-hypervisor" "SBOX_VIRTIOFSD=$stage/bin/virtiofsd"
+        "SBOX_KERNEL=$stage/vmlinux" "SBOX_L3_KERNEL=$stage/bzImage" SBOX_NETWORK_ENABLED=1)
+    if [[ $kvm == true ]]; then
+        local vm_status=0 dax_status=0 dax_env=()
+        prepare_vms "$stage" "$vsock" || vm_status=$?
+        if (( vm_status == 0 )); then
+            build_dax_fixture "$stage" || dax_status=$?
+            if (( dax_status == 0 )); then
+                dax_env=("SBOX_HARDWARE_DAX_IMAGE=$stage/runtimes.erofs" SBOX_HARDWARE_DAX_FILE=/opt/runtimes/benchmark-1g.bin)
+            else
+                record_status 'Shared DAX image' "UNAVAILABLE (fixture status $dax_status)"
+                unavailable=true
+            fi
+            run_suite VM '^(TestPhysical|TestPhysicalVirtiofsWorkspace|TestPhysicalCredentialCanary)$/^(L2|L3|DAX|L3RuntimeImage)$' "${dax_env[@]}"
+        elif (( vm_status == 2 )); then
+            record_status VM 'UNAVAILABLE (kernel provisioning prerequisites)'
+            unavailable=true
+        else
+            record_status VM "FAIL (VM asset provisioning status $vm_status)"
+            failed=true
+        fi
+    else
+        record_status VM 'UNAVAILABLE (KVM_CREATE_VM failed in the preflight)'
+        unavailable=true
+    fi
+    run_suite L1 '^(TestPhysical|TestPhysicalNetworkBoundaries|TestPhysicalInodeQuota|TestPhysicalCredentialCanary)$/^L1$'
+    if [[ $failed == true ]]; then terminal_ret=1; elif [[ $unavailable == true ]]; then terminal_ret=2; fi
+    exit "$terminal_ret"
+}
+
 mkdir -p -- "$evidence"
 case ${1:-} in
     --preflight) preflight ;;
-    *) printf 'Usage: %s --preflight\n' "$0" >&2; exit 2 ;;
+    --full)
+        if [[ $# != 3 || ! $2 =~ ^(true|false)$ || ! $3 =~ ^(true|false)$ ]]; then
+            printf 'Usage: %s --full KVM_AVAILABLE VSOCK_AVAILABLE\n' "$0" >&2
+            exit 2
+        fi
+        full "$2" "$3"
+        ;;
+    *) printf 'Usage: %s --preflight | --full KVM_AVAILABLE VSOCK_AVAILABLE\n' "$0" >&2; exit 2 ;;
 esac

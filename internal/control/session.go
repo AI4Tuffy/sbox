@@ -24,7 +24,7 @@ func archivedSession(checkpoint, path string) (*os.File, error) {
 		return nil, e
 	}
 	defer root.Close()
-	file, e := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	file, e := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 	if e != nil {
 		return nil, e
 	}
@@ -35,7 +35,7 @@ func archivedSession(checkpoint, path string) (*os.File, error) {
 	}
 	return file, nil
 }
-func sessionLeaf(checkpoint, path string) (string, error) {
+func sessionLeaf(checkpoint, path string, expectedAssistant int64) (string, error) {
 	f, e := archivedSession(checkpoint, path)
 	if e != nil {
 		return "", e
@@ -43,14 +43,31 @@ func sessionLeaf(checkpoint, path string) (string, error) {
 	defer f.Close()
 	scan := bufio.NewScanner(f)
 	scan.Buffer(make([]byte, 32<<10), 16<<20)
+	scan.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		advance, line, err := completePiLine(data, atEOF)
+		if atEOF && advance == 0 && len(data) != 0 {
+			return 0, nil, io.ErrUnexpectedEOF
+		}
+		return advance, line, err
+	})
 	var leaf string
+	var assistant int64
 	for scan.Scan() {
-		var row struct{ Type, ID string }
+		var row struct {
+			Type, ID string
+			Message  struct {
+				Role      string
+				Timestamp int64
+			}
+		}
 		if e = json.Unmarshal(scan.Bytes(), &row); e != nil {
 			return "", e
 		}
 		if row.Type != "session" && row.ID != "" {
 			leaf = row.ID
+		}
+		if row.Type == "message" && row.Message.Role == "assistant" {
+			assistant = row.Message.Timestamp
 		}
 	}
 	if e = scan.Err(); e != nil {
@@ -58,6 +75,9 @@ func sessionLeaf(checkpoint, path string) (string, error) {
 	}
 	if leaf == "" {
 		return "", errors.New("no persisted Pi conversation entry")
+	}
+	if expectedAssistant != 0 && assistant != expectedAssistant {
+		return "", errors.New("archived Pi session does not match the completed turn")
 	}
 	return leaf, nil
 }

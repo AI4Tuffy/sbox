@@ -68,6 +68,7 @@ export function createFeed() {
     spent: undefined as number | undefined,
     taskUpdate: undefined as Task | undefined,
     snapshotsVersion: 0,
+    checkpointError: '',
     budgetHit: false,
   }))
 }
@@ -124,6 +125,7 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
     const changed: Partial<ReturnType<Feed['getState']>> = {}
     const newIds: string[] = []
     const newBranches: Branch[] = []
+    const previewsToClip = new Set<string>()
     const setBlock = (block: Block) => {
       if (!blocks.has(block.id)) newIds.push(block.id)
       blocks.set(block.id, block)
@@ -160,7 +162,10 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
       if (kind.startsWith('task_') && typeof data.id === 'string' && Array.isArray(data.nodes)) {
         changed.taskUpdate = data as unknown as Task
       }
-      if (kind.includes('snapshot')) {
+      if (kind === 'snapshot_error') {
+        changed.checkpointError = textValue(data.text) ?? 'Checkpoint unavailable'
+      } else if (kind.includes('snapshot')) {
+        changed.checkpointError = ''
         changed.snapshotsVersion = (changed.snapshotsVersion ?? feed.getState().snapshotsVersion) + 1
       }
       if (kind.includes('branch') || type === 'session_fork' || type === 'session_switch') {
@@ -189,11 +194,12 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
         const failed = kind.includes('error') || data.isError === true
         const append = kind.includes('output') || kind.includes('log') || type === 'tool_execution_update'
         const output = append ? (previous?.text ?? '') + (chunk ?? '') : (chunk ?? previous?.text ?? '')
+        if (output.length > maxPreview) previewsToClip.add(id)
         setBlock({
           id, kind: 'exec', at: previous?.at ?? event.at, execId: textValue(data.exec_id) ?? previous?.execId,
           label: command ?? previous?.label ?? textValue(data.toolName) ?? `sbx exec ${textValue(data.node) ?? execId}`,
           live: !failed && exit === undefined && !kind.includes('exit') && !kind.includes('finish') && !type.includes('_end'),
-          text: output.slice(-maxPreview), exit, elapsed, serial, failed,
+          text: output, exit, elapsed, serial, failed,
           truncated: data.truncated === true || previous?.truncated || output.length > maxPreview,
         })
         continue
@@ -237,8 +243,12 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
         continue
       }
       if (chunk || kind.includes('error') || kind.includes('interrupt') || kind.includes('budget') || kind.includes('snapshot')) {
-        setBlock({ id: `event:${event.seq}`, kind: 'notice', at: event.at, label: kind.replaceAll('_', ' '), text: chunk ?? textValue(data.reason) ?? textValue(data.error) ?? textValue(data.tag) ?? '', live: false })
+        setBlock({ id: `event:${event.seq}`, kind: 'notice', at: event.at, label: kind.replaceAll('_', ' '), text: chunk ?? textValue(data.reason) ?? textValue(data.error) ?? textValue(data.tag) ?? '', live: false, failed: kind.includes('error') })
       }
+    }
+    for (const id of previewsToClip) {
+      const block = blocks.get(id)!
+      if (block.text.length > maxPreview) blocks.set(id, { ...block, text: block.text.slice(-maxPreview) })
     }
     if (newIds.length) changed.ids = [...ids, ...newIds]
     if (newBranches.length) changed.branches = [...branches, ...newBranches]

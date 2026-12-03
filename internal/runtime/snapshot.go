@@ -144,13 +144,17 @@ func (m *Manager) attachFilesystem(ctx context.Context, v *virtualMachine) error
 	if err := m.startFilesystem(ctx, v, true); err != nil {
 		return err
 	}
+	return attachPreparedFS(ctx, v, false)
+}
+
+func attachPreparedFS(ctx context.Context, v *virtualMachine, tentative bool) error {
 	if err := v.api(ctx, "vm.add-fs", map[string]any{"id": "workspace", "tag": "workspace", "socket": v.fsSocket, "num_queues": 1, "queue_size": 128}); err != nil {
 		return err
 	}
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if _, err := v.node.request(ctx, request{Op: "remount"}); err == nil && v.expectFilesystemExit(false) {
+		if _, err := v.node.request(ctx, request{Op: "remount"}); err == nil && v.expectFilesystemExit(tentative) {
 			return nil
 		}
 		select {
@@ -163,21 +167,36 @@ func (m *Manager) attachFilesystem(ctx context.Context, v *virtualMachine) error
 	}
 }
 
-func (m *Manager) snapshotVM(ctx context.Context, n *Node, path string) (err error) {
+// Pause every VM before reading any VM memory, then resume every VM on the
+// success and failure paths. An ambiguous pause must also be compensated.
+func whilePaused(ctx context.Context, nodes []*Node, capture func() error) (err error) {
+	paused := make([]bool, len(nodes))
+	defer func() {
+		err = errors.Join(err, runParallel(len(nodes), func(i int) error {
+			if paused[i] {
+				return nodes[i].resumeAfterSnapshot()
+			}
+			return nil
+		}))
+	}()
+	err = runParallel(len(nodes), func(i int) error {
+		e := nodes[i].vm.api(ctx, "vm.pause", nil)
+		var reply *vmAPIError
+		paused[i] = !errors.As(e, &reply)
+		return e
+	})
+	if err != nil {
+		return err
+	}
+	return capture()
+}
+
+func captureVM(ctx context.Context, n *Node, path string) error {
 	if err := os.Mkdir(path, 0700); err != nil {
 		return err
 	}
-	if err := n.vm.api(ctx, "vm.pause", nil); err != nil {
-		var reply *vmAPIError
-		if errors.As(err, &reply) {
-			return err
-		}
-		return errors.Join(err, n.resumeAfterSnapshot())
-	}
-	defer func() { err = errors.Join(err, n.resumeAfterSnapshot()) }()
 	return n.vm.api(ctx, "vm.snapshot", map[string]any{"destination_url": fileURL(path)})
 }
-
 func (n *Node) resumeAfterSnapshot() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -202,14 +221,14 @@ func cloneWorkspace(ctx context.Context, src, dest string) error {
 }
 
 func (m *Manager) reattach(ctx context.Context, nodes []*Node) error {
-	var result error
-	for _, n := range nodes {
-		if err := m.attachFilesystem(ctx, n.vm); err != nil {
+	return runParallel(len(nodes), func(i int) error {
+		n := nodes[i]
+		err := m.attachFilesystem(ctx, n.vm)
+		if err != nil {
 			n.fail(err)
-			result = errors.Join(result, err)
 		}
-	}
-	return result
+		return err
+	})
 }
 
 func (m *Manager) Snapshot(ctx context.Context, nodes []*Node, destination string) (err error) {
@@ -250,27 +269,45 @@ func (m *Manager) Snapshot(ctx context.Context, nodes []*Node, destination strin
 		defer end()
 		err = errors.Join(err, m.reattach(recovery, detached))
 	}()
-	for _, n := range nodes {
-		if err := m.detachFilesystem(ctx, n.vm); err != nil {
-			return err
+	taken := make([]bool, len(nodes))
+	err = runParallel(len(nodes), func(i int) error {
+		e := m.detachFilesystem(ctx, nodes[i].vm)
+		taken[i] = e == nil
+		return e
+	})
+	for i, ok := range taken {
+		if ok {
+			detached = append(detached, nodes[i])
 		}
-		detached = append(detached, n)
 	}
-	if err := cloneWorkspace(ctx, nodes[0].spec.Workspace, filepath.Join(staging, "workspace")); err != nil {
+	if err != nil {
 		return err
 	}
-	sessions := filepath.Join(filepath.Dir(nodes[0].spec.Workspace), "agent-sessions")
-	if info, e := os.Lstat(sessions); e == nil && info.IsDir() {
-		if e = cloneWorkspace(ctx, sessions, filepath.Join(staging, "sessions")); e != nil {
-			return e
-		}
-	} else if e != nil && !errors.Is(e, os.ErrNotExist) {
-		return e
-	}
-	for _, n := range nodes {
-		if err := m.snapshotVM(ctx, n, filepath.Join(staging, n.id)); err != nil {
-			return err
-		}
+	err = whilePaused(ctx, nodes, func() error {
+		return runParallel(2+len(nodes), func(i int) error {
+			if i == 0 {
+				return cloneWorkspace(ctx, nodes[0].spec.Workspace, filepath.Join(staging, "workspace"))
+			}
+			if i == 1 {
+				sessions := filepath.Join(filepath.Dir(nodes[0].spec.Workspace), "agent-sessions")
+				info, e := os.Lstat(sessions)
+				if errors.Is(e, os.ErrNotExist) {
+					return nil
+				}
+				if e != nil {
+					return e
+				}
+				if !info.IsDir() {
+					return errors.New("invalid agent session directory")
+				}
+				return cloneWorkspace(ctx, sessions, filepath.Join(staging, "sessions"))
+			}
+			n := nodes[i-2]
+			return captureVM(ctx, n, filepath.Join(staging, n.id))
+		})
+	})
+	if err != nil {
+		return err
 	}
 	data, err := json.Marshal(manifest)
 	if err != nil {
@@ -392,6 +429,22 @@ func (m *Manager) RestoreWithSession(ctx context.Context, nodes []*Node, source 
 	if err := validateRestoreSource(source, expect); err != nil {
 		return err
 	}
+	park := !m.cfg.DiskRollback && nodes[0].vm.current.Load() != nil
+	if park {
+		for _, n := range nodes {
+			space, e := restoreHeadroom(n)
+			if e != nil {
+				return e
+			}
+			if space < 160<<20 {
+				park = false
+				break
+			}
+		}
+	}
+	if park {
+		return m.restoreParked(ctx, nodes, source, commitSession)
+	}
 	committed := false
 	defer func() {
 		if committed && err != nil {
@@ -451,17 +504,29 @@ func (m *Manager) RestoreWithSession(ctx context.Context, nodes []*Node, source 
 	if err := cloneWorkspace(ctx, filepath.Join(source, "workspace"), files.next); err != nil {
 		return err
 	}
-	for _, n := range nodes {
-		if err := m.snapshotVM(ctx, n, filepath.Join(rollback, n.id)); err != nil {
-			return err
-		}
+	if err := whilePaused(ctx, nodes, func() error {
+		return runParallel(len(nodes), func(i int) error { n := nodes[i]; return captureVM(ctx, n, filepath.Join(rollback, n.id)) })
+	}); err != nil {
+		return err
 	}
 	if err := files.place(); err != nil {
 		return err
 	}
 	for _, n := range nodes {
+		image := filepath.Join(source, n.id)
+		if cur := n.vm.current.Load(); cur != nil {
+			tap := ""
+			if n.network != nil {
+				tap = n.network.dev
+			}
+			prepared := filepath.Join(rollback, "target-"+n.id)
+			if e := stageCHV(image, prepared, cur.vsock, tap); e != nil {
+				return e
+			}
+			image = prepared
+		}
 		modified = append(modified, n)
-		if err := m.restoreVM(ctx, n, filepath.Join(source, n.id)); err != nil {
+		if err := m.restoreVM(ctx, n, image); err != nil {
 			return err
 		}
 	}

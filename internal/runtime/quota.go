@@ -27,6 +27,8 @@ const (
 	quotaInodeHard       = 1 << 1
 	quotaHardBytes       = int64(4 << 30)
 	quotaHardInodes      = uint64(250000)
+	snapshotHardBytes    = int64(8 << 30)
+	snapshotHardInodes   = uint64(500000)
 	quotactlFD           = 443
 )
 
@@ -78,18 +80,25 @@ func childDirectory(parent *os.File, name string) (*os.File, error) {
 	return os.NewFile(uintptr(fd), name), nil
 }
 
-func (m *Manager) prepareWorkspace(ctx context.Context, taskID, path string) error {
+func validateQuotaPath(path string) error {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" {
-		return errors.New("workspace requires a canonical absolute path")
+		return errors.New("quota requires a canonical absolute path")
 	}
 	for _, r := range path {
 		if r != '/' && r != '.' && r != '-' && r != '_' && (r < '0' || r > '9') && (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') {
-			return errors.New("workspace path contains a project quota command delimiter")
+			return errors.New("path contains a project quota command delimiter")
 		}
 	}
 	actual, err := filepath.EvalSymlinks(path)
 	if err != nil || actual != path {
-		return errors.New("workspace path is missing or contains a symlink")
+		return errors.New("quota path is missing or contains a symlink")
+	}
+	return nil
+}
+
+func (m *Manager) prepareWorkspace(ctx context.Context, taskID, path string) error {
+	if err := validateQuotaPath(path); err != nil {
+		return err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -109,22 +118,7 @@ func (m *Manager) prepareWorkspace(ctx context.Context, taskID, path string) err
 		return err
 	}
 	defer file.Close()
-	var fs syscall.Statfs_t
-	if err := syscall.Fstatfs(int(file.Fd()), &fs); err != nil {
-		return err
-	}
-	if fs.Type != xfsMagic {
-		return unavailable("task workspaces require XFS project quotas")
-	}
-	var status [160]byte
-	status[0] = 1
-	if err := quotaCall(file, quotaStatus, 0, unsafe.Pointer(&status[0])); err != nil {
-		return unavailable("cannot read XFS project quota state: %v", err)
-	}
-	if binary.LittleEndian.Uint16(status[2:4])&quotaProjectEnforced != quotaProjectEnforced {
-		return unavailable("XFS project accounting and enforcement are required")
-	}
-	if err := m.configureQuota(ctx, taskID, path, file); err != nil {
+	if err := m.configureQuota(ctx, taskID, path, file, quotaHardBytes, quotaHardInodes); err != nil {
 		return err
 	}
 	if err := file.Chown(sandboxRootUID, m.cfg.HostGID); err != nil {
@@ -173,7 +167,49 @@ func (m *Manager) prepareWorkspace(ctx context.Context, taskID, path string) err
 	return nil
 }
 
-func (m *Manager) configureQuota(ctx context.Context, taskID, path string, file *os.File) error {
+// Protect the host-managed checkpoint archive separately from guest writes.
+// Existing archives are assigned to the project before adding new snapshots.
+func (m *Manager) PrepareCheckpointQuota(ctx context.Context, taskID, path string) error {
+	if !validID(taskID) {
+		return errors.New("invalid task ID for checkpoint quota")
+	}
+	if err := os.MkdirAll(path, 0700); err != nil {
+		return err
+	}
+	if err := validateQuotaPath(path); err != nil {
+		return err
+	}
+	file, err := openDirectory(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) || info.Mode().Perm()&0077 != 0 {
+		return errors.New("checkpoint quota requires a private host directory")
+	}
+	return m.configureQuota(ctx, taskID+"/snapshots", path, file, snapshotHardBytes, snapshotHardInodes)
+}
+
+func (m *Manager) configureQuota(ctx context.Context, taskID, path string, file *os.File, hardBytes int64, hardInodes uint64) error {
+	var fs syscall.Statfs_t
+	if err := syscall.Fstatfs(int(file.Fd()), &fs); err != nil {
+		return err
+	}
+	if fs.Type != xfsMagic {
+		return unavailable("task storage requires XFS project quotas")
+	}
+	var status [160]byte
+	status[0] = 1
+	if err := quotaCall(file, quotaStatus, 0, unsafe.Pointer(&status[0])); err != nil {
+		return unavailable("cannot read XFS project quota state: %v", err)
+	}
+	if binary.LittleEndian.Uint16(status[2:4])&quotaProjectEnforced != quotaProjectEnforced {
+		return unavailable("XFS project accounting and enforcement are required")
+	}
 	registry := m.cfg.QuotaRegistry
 	if !filepath.IsAbs(registry) {
 		return errors.New("quota registry path must be absolute")
@@ -218,7 +254,7 @@ func (m *Manager) configureQuota(ctx context.Context, taskID, path string, file 
 			break
 		}
 		if attrs.Project != 0 {
-			return errors.New("workspace is assigned to another task project")
+			return errors.New("quota path is assigned to another task project")
 		}
 		id++
 	}
@@ -227,7 +263,7 @@ func (m *Manager) configureQuota(ctx context.Context, taskID, path string, file 
 			return err
 		}
 	}
-	q := diskQuota{Version: 1, Flags: 2, Fields: quotaBlockHard | quotaInodeHard, ID: id, BlockHard: uint64(quotaHardBytes / 512), InodeHard: quotaHardInodes}
+	q := diskQuota{Version: 1, Flags: 2, Fields: quotaBlockHard | quotaInodeHard, ID: id, BlockHard: uint64(hardBytes / 512), InodeHard: hardInodes}
 	if err := quotaCall(file, quotaSet, uintptr(id), unsafe.Pointer(&q)); err != nil {
 		return err
 	}
@@ -235,7 +271,7 @@ func (m *Manager) configureQuota(ctx context.Context, taskID, path string, file 
 	if err := quotaCall(file, quotaGet, uintptr(id), unsafe.Pointer(&q)); err != nil {
 		return err
 	}
-	if q.BlockHard != uint64(quotaHardBytes/512) || q.InodeHard != quotaHardInodes {
+	if q.BlockHard != uint64(hardBytes/512) || q.InodeHard != hardInodes {
 		return errors.New("XFS did not enforce the configured project limits")
 	}
 	return nil
