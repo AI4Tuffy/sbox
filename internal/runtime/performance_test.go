@@ -4,8 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -43,6 +47,29 @@ func BenchmarkGuestHeartbeat(b *testing.B) {
 	for b.Loop() {
 		if _, err := n.request(b.Context(), request{Op: "ping"}); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkNodePSS(b *testing.B) {
+	// A real procfs rollup behind a cgroup layout with the usual controller
+	// pseudo-files. Keep the same PID and directory contents for both revisions.
+	group := b.TempDir()
+	for i := range 96 {
+		if err := os.WriteFile(filepath.Join(group, fmt.Sprintf("counter.%d", i)), nil, 0600); err != nil {
+			b.Fatal(err)
+		}
+	}
+	for name, data := range map[string]string{"cgroup.procs": strconv.Itoa(os.Getpid()) + "\n", "cgroup.stat": "nr_descendants 0\nnr_dying_descendants 0\n"} {
+		if err := os.WriteFile(filepath.Join(group, name), []byte(data), 0600); err != nil {
+			b.Fatal(err)
+		}
+	}
+	n := &Node{group: group}
+	b.ReportAllocs()
+	for b.Loop() {
+		if pss := n.PSS(); pss == nil || *pss <= 0 {
+			b.Fatal("missing process PSS")
 		}
 	}
 }

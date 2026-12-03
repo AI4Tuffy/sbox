@@ -1,10 +1,10 @@
 import { ArrowUp, Box, ChevronRight, Command, Copy, LogOut, PanelLeft, PanelRight, Plus, RotateCcw, Square } from 'lucide-react'
-import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { useStore } from 'zustand'
-import { ApiError, errorMessage, json, maxTokenLimit, maxUsdLimit, money, taskPath, write } from './api'
+import { ApiError, errorMessage, json, maxTokenLimit, maxUsdLimit, money, request, taskPath, write } from './api'
 import type { Snapshot, Task } from './api'
-import { AppCommands, Inspector, Modal, NewTaskForm, Segments, Shortcut, Sidebar } from './Controls'
+import { AppCommands, DollarBudgets, Inspector, Modal, NewTaskForm, Segments, Shortcut, Sidebar } from './Controls'
 import type { CreateTask } from './Controls'
 import { readLocation, views, workbenchUrl } from './navigation'
 import type { View, WorkbenchLocation } from './navigation'
@@ -20,6 +20,7 @@ type Dialog = 'create' | 'snapshot' | 'restore' | 'commands' | null
 
 export default function App() {
   const [tasks, setTasks] = useState<Task[]>([])
+  const [usdBudgets, setUsdBudgets] = useState(false)
   const [route, setRoute] = useState(readLocation)
   const [status, setStatus] = useState<'loading' | 'login' | 'ready' | 'error'>('loading')
   const [loginError, setLoginError] = useState('')
@@ -39,8 +40,10 @@ export default function App() {
   const refresh = useCallback(async () => {
     const sequence = ++requests.current
     try {
-      const list = await json<Task[]>('/tasks')
+      const response = await request('/tasks')
+      const list = await response.json() as Task[]
       if (sequence !== requests.current) return
+      setUsdBudgets(response.headers.get('X-Sbox-USD-Budget') !== 'unpriced')
       setTasks(list)
       setStatus('ready')
     } catch (error) {
@@ -85,7 +88,7 @@ export default function App() {
       </form> : status === 'error' ? <div className="empty-state"><h2>Unable to connect</h2><p role="alert">{loginError}</p><button className="button" onClick={() => void refresh()}>Retry</button></div> : <span role="status" className="loading">Connecting…</span>}
     </div>
   </div>
-  return <Workbench task={task} tasks={tasks} route={route} navigate={navigate} onCreate={create} onUpdate={updateTask} onLogin={requireLogin} />
+  return <DollarBudgets value={usdBudgets}><Workbench task={task} tasks={tasks} route={route} navigate={navigate} onCreate={create} onUpdate={updateTask} onLogin={requireLogin} /></DollarBudgets>
 }
 
 function Brand() {
@@ -250,13 +253,14 @@ function TaskView({ task, view, linkedSnapshot, navigate, dialog, close, complet
   const needsSnapshots = visitedTimeline || view === 'Timeline' || dialog === 'restore'
   const tokenLimit = task.token_limit ?? 0
   const usdLimit = task.budget_usd ?? 0
+  const usdBudgets = useContext(DollarBudgets)
   const tokensReached = tokenLimit > 0 && (task.used_tokens ?? 0) + (task.estimated_tokens ?? 0) >= tokenLimit
   const costReached = usdLimit > 0 && (spend ?? task.spent_usd ?? 0) >= usdLimit
   const reached = budgetHit || state === 'PAUSED' || costReached || tokensReached
   const tokenIncrement = Math.min(100000, maxTokenLimit - tokenLimit)
   const usdIncrement = Math.min(1, Math.round((maxUsdLimit - usdLimit) * 100) / 100)
   const canAddTokens = reached && tokenLimit > 0 && tokenIncrement > 0 && (!costReached || tokensReached)
-  const canAddUsd = reached && usdLimit > 0 && usdIncrement > 0 && (!tokensReached || costReached)
+  const canAddUsd = usdBudgets && reached && usdLimit > 0 && usdIncrement > 0 && (!tokensReached || costReached)
   useLayoutEffect(() => {
     mounted.current = true
     return () => { mounted.current = false }

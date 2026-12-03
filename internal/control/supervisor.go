@@ -37,6 +37,7 @@ type interruption struct {
 }
 type live struct {
 	op            sync.Mutex // admission to configuration, checkpoints and agent launch
+	workspace     sync.RWMutex
 	mu            sync.Mutex
 	nodes         map[string]*rt.Node
 	cleanup       map[string]*rt.Node
@@ -283,35 +284,11 @@ func (c *Core) unix(b *live, path string, h http.Handler) error {
 }
 func (c *Core) start(ctx context.Context, t state.Task, b *live) error {
 	workspace := c.workspace(t.ID)
-	for _, ns := range t.Nodes {
-		b.mu.Lock()
-		n := b.nodes[ns.Name]
-		stale := b.cleanup[ns.Name]
-		b.mu.Unlock()
-		if stale != nil {
-			if err := c.stopNode(ctx, b, ns.Name, stale); err != nil {
-				return err
-			}
-		}
-		if n != nil {
-			continue
-		}
-		n, e := c.Runtime.Start(ctx, rt.NodeSpec{TaskID: t.ID, Name: ns.Name, Level: ns.Level, SourceReadOnly: ns.SourceReadOnly, Network: t.Network, Workspace: workspace})
-		if e != nil {
-			return e
-		}
-		b.mu.Lock()
-		b.nodes[ns.Name] = n
-		b.mu.Unlock()
-		c.workers.Go(func() { c.watchNode(t.ID, ns.Name, b, n) })
+	if err := rt.CheckRestoreResolved(workspace); err != nil {
+		return conflict(err.Error())
 	}
-	if e := c.Store.Update(t.ID, "task.updated", func(v *state.Task) error {
-		for i := range v.Nodes {
-			v.Nodes[i].State = "READY"
-		}
-		return nil
-	}); e != nil {
-		return e
+	if err := c.startNodes(ctx, t, b, workspace); err != nil {
+		return err
 	}
 	dir := filepath.Dir(workspace)
 	ctl, model := filepath.Join(dir, "control.sock"), filepath.Join(dir, "model.sock")
@@ -364,6 +341,72 @@ func (c *Core) start(ctx context.Context, t state.Task, b *live) error {
 	c.workers.Go(func() { c.monitor(t.ID, b, s.Done()) })
 	return nil
 }
+
+// The node ordinal fixes its IPv4/TAP identity even if independent boots
+// complete in a different order. Join every worker before failure cleanup so
+// a late ready node cannot escape the supervisor's teardown.
+func (c *Core) startNodes(ctx context.Context, t state.Task, b *live, workspace string) error {
+	pending := make(chan rt.NodeSpec, len(t.Nodes))
+	for i, ns := range t.Nodes {
+		b.mu.Lock()
+		active, stale := b.nodes[ns.Name], b.cleanup[ns.Name]
+		b.mu.Unlock()
+		if stale != nil {
+			if err := c.stopNode(ctx, b, ns.Name, stale); err != nil {
+				return err
+			}
+		}
+		if active == nil {
+			pending <- rt.NodeSpec{TaskID: t.ID, Name: ns.Name, Level: ns.Level, SourceReadOnly: ns.SourceReadOnly, Network: t.Network, NetworkSlot: i + 2, Workspace: workspace}
+		}
+	}
+	width := min(8, len(pending))
+	close(pending)
+	boot, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	run := func() {
+		for spec := range pending {
+			if boot.Err() != nil {
+				return
+			}
+			n, err := c.Runtime.Start(boot, spec)
+			if err != nil {
+				cancel(fmt.Errorf("start %s: %w", spec.Name, err))
+				return
+			}
+			b.mu.Lock()
+			b.nodes[spec.Name] = n
+			b.mu.Unlock()
+			c.workers.Go(func() { c.watchNode(t.ID, spec.Name, b, n) })
+		}
+	}
+	if width == 1 {
+		run()
+	} else {
+		var wg sync.WaitGroup
+		for range width {
+			wg.Go(run)
+		}
+		wg.Wait()
+	}
+	if err := context.Cause(boot); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, ns := range t.Nodes {
+		if n := b.nodes[ns.Name]; n == nil || n.Err() != nil {
+			return fmt.Errorf("node %s exited during startup", ns.Name)
+		}
+	}
+	return c.Store.Update(t.ID, "task.updated", func(v *state.Task) error {
+		for i := range v.Nodes {
+			v.Nodes[i].State = "READY"
+		}
+		return nil
+	})
+}
+
 func (c *Core) instructions(t state.Task) error {
 	dir := filepath.Dir(c.workspace(t.ID))
 	nodes := make([]string, 0, len(t.Nodes))

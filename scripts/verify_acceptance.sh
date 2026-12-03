@@ -46,6 +46,7 @@ if [[ $mode != --portable ]]; then
     run deploy/verify-physical.sh
     if [[ ${SBOX_QUALIFY_TASK_WORKLOADS:-0} == 1 ]]; then
         run python3 scripts/verify-task-workloads.py
+        run python3 scripts/verify-pi-checkpoints.py
     else
         run scripts/verify-loaded-api.py
         run scripts/verify-isolation-window.py

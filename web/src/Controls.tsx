@@ -1,10 +1,12 @@
 import { ChevronDown, ChevronRight, Command, Folder, Plus, Server, X } from 'lucide-react'
-import { memo, useEffect, useRef, useState } from 'react'
+import { createContext, memo, useContext, useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { useStore } from 'zustand'
 import { bytes, defaultTokenLimit, engines, levels, maxTokenLimit, maxUsdLimit, money, networks } from './api'
 import type { Engine, Level, Network, Node, Task } from './api'
 import type { Feed } from './stream'
+
+export const DollarBudgets = createContext(false)
 
 export function Segments<T extends string>({ label, options, value, onChange, disabled = false }: {
   label: string
@@ -132,6 +134,7 @@ export function Inspector({ task, feed, pending, onConfig, onTemplate }: {
   onConfig: (config: { network?: Network; engine?: Engine; budget_usd?: number; token_limit?: number }) => void
   onTemplate: (text: string) => void
 }) {
+  const usdBudgets = useContext(DollarBudgets)
   const [templates, setTemplates] = useState(savedTemplates)
   const [managing, setManaging] = useState(false)
   const [templateName, nameTemplate] = useState('')
@@ -164,9 +167,9 @@ export function Inspector({ task, feed, pending, onConfig, onTemplate }: {
         onConfig({ token_limit: value })
       }}>
         <input className="numeric" key={`${task?.id}:${task?.token_limit}`} name="token_limit" aria-label="Task token limit" type="number" step="1" min="1" max={maxTokenLimit} defaultValue={task?.token_limit} disabled={!task || pending} required />
-        <button className="button" disabled={!task || pending}>Apply tokens</button>
+        <button className="button" aria-label="Apply tokens" disabled={!task || pending}>Apply</button>
       </form>
-      <h2 className="section-label">Optional USD limit</h2>
+      {usdBudgets ? <><h2 className="section-label">Optional USD limit</h2>
       <form className="budget-editor" onSubmit={(event) => {
         event.preventDefault()
         const value = Number(new FormData(event.currentTarget).get('budget'))
@@ -174,7 +177,7 @@ export function Inspector({ task, feed, pending, onConfig, onTemplate }: {
       }}>
         <label className="dollar-field"><span>$</span><input key={`${task?.id ?? ''}:${task?.budget_usd ?? ''}`} name="budget" className="numeric" aria-label="Budget limit in USD" type="number" min="0" max={maxUsdLimit} step="0.01" placeholder="None" defaultValue={task?.budget_usd?.toFixed(2)} disabled={!task || pending} /></label>
         <button className="button" disabled={!task || pending}>Apply</button>
-      </form>
+      </form></> : (task?.budget_usd ?? 0) > 0 && <button className="button" disabled={pending} onClick={() => onConfig({ budget_usd: 0 })}>Remove USD limit</button>}
     </section>
     <section className="inspector-section">
       <div className="section-heading"><h2 className="section-label">Templates</h2><button className="icon-button" title="Manage templates" aria-label="Manage templates" aria-expanded={managing} onClick={() => setManaging(!managing)}><Plus size={15} /></button></div>
@@ -210,15 +213,16 @@ export function Modal({ title, children, onClose, error }: { title: string; chil
   </dialog>
 }
 
-export type CreateTask = { name: string; nodes: { name: string; level: Level }[]; engine: Engine; network: Network; token_limit: number; budget_usd?: number }
+export type CreateTask = { name: string; nodes: { name: string; level: Level; source_read_only: boolean }[]; engine: Engine; network: Network; token_limit: number; budget_usd?: number }
 export function NewTaskForm({ pending, onCreate }: { pending: boolean; onCreate: (options: CreateTask) => void }) {
-  const [nodes, setNodes] = useState([{ key: 0, name: 'worker-a', level: 'L1' as Level }])
+  const usdBudgets = useContext(DollarBudgets)
+  const [nodes, setNodes] = useState([{ key: 0, name: 'worker-a', level: 'L2' as Level, readOnly: false }])
   const nodeKey = useRef(1)
   const [warning, setWarning] = useState('')
   return <form className="dialog-form" onSubmit={(event) => {
     event.preventDefault()
     const fields = new FormData(event.currentTarget)
-    const requested = nodes.map(({ name, level }) => ({ name: name.trim(), level }))
+    const requested = nodes.map(({ name, level, readOnly }) => ({ name: name.trim(), level, source_read_only: readOnly }))
     if (new Set(requested.map(({ name }) => name)).size !== requested.length) {
       setWarning('Use a unique name for each node.')
       return
@@ -226,18 +230,19 @@ export function NewTaskForm({ pending, onCreate }: { pending: boolean; onCreate:
     setWarning('')
     onCreate({ name: String(fields.get('name')).trim(), nodes: requested, engine: fields.get('engine') as Engine, network: fields.get('network') as Network, token_limit: Number(fields.get('token_limit')), ...(fields.get('budget') ? { budget_usd: Number(fields.get('budget')) } : {}) })
   }}>
-    <label>Task name<input name="name" required maxLength={96} placeholder="Example: build-check" autoFocus pattern=".*\S.*" /></label>
+    <label>Task name<input name="name" required maxLength={120} placeholder="Example: build-check" autoFocus pattern=".*\S.*" /></label>
     <div className="form-columns"><label>Engine<select name="engine">{engineOptions.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}</select></label><label>Network policy<select name="network">{networks.map((item) => <option key={item}>{item}</option>)}</select></label></div>
     <label>Token limit<input className="numeric" type="number" name="token_limit" min="1" max={maxTokenLimit} step="1" required defaultValue={defaultTokenLimit} /></label>
-    <label>Budget limit (USD)<input className="numeric" type="number" name="budget" min="0.01" max={maxUsdLimit} step="0.01" placeholder="Optional" /></label>
+    {usdBudgets && <label>Budget limit (USD)<input className="numeric" type="number" name="budget" min="0.01" max={maxUsdLimit} step="0.01" placeholder="Optional" /></label>}
     <div className="section-heading"><span>Compute nodes</span><button type="button" className="button" onClick={() => {
       const key = nodeKey.current++
-      setNodes([...nodes, { key, name: `worker-${key + 1}`, level: 'L1' }])
+      setNodes([...nodes, { key, name: `worker-${key + 1}`, level: 'L2', readOnly: false }])
     }}><Plus size={14} /> Add node</button></div>
     {nodes.map((item, index) => <div key={item.key} className="node-fields">
-      <input aria-label={`Node ${index + 1} name`} value={item.name} onChange={(event) => setNodes(nodes.map((node) => node.key === item.key ? { ...node, name: event.target.value } : node))} maxLength={63} pattern="[A-Za-z0-9][A-Za-z0-9_\-]*" required />
+      <input aria-label={`Node ${index + 1} name`} value={item.name} onChange={(event) => setNodes(nodes.map((node) => node.key === item.key ? { ...node, name: event.target.value } : node))} maxLength={64} pattern="[A-Za-z0-9][A-Za-z0-9_\-]*" required />
       <select aria-label={`Node ${index + 1} level`} value={item.level} onChange={(event) => setNodes(nodes.map((node) => node.key === item.key ? { ...node, level: event.target.value as Level } : node))}>{levels.map((item) => <option key={item}>{item}</option>)}</select>
       <button type="button" className="icon-button" aria-label={`Remove node ${index + 1}`} disabled={nodes.length === 1} onClick={() => setNodes(nodes.filter((node) => node.key !== item.key))}><X size={16} /></button>
+      <label className="node-readonly"><input type="checkbox" aria-label={`Read-only source for node ${index + 1}`} checked={item.readOnly} onChange={(event) => setNodes(nodes.map((node) => node.key === item.key ? { ...node, readOnly: event.target.checked } : node))} />Read-only source</label>
     </div>)}
     {warning && <div role="alert" className="form-error">{warning}</div>}
     <div className="dialog-actions"><button className="button primary" disabled={pending}>{pending ? 'Creating…' : 'Create task'}</button></div>

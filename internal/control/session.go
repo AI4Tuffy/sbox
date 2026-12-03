@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sbox/internal/state"
 	"strings"
 	"syscall"
 )
@@ -81,37 +80,70 @@ func sessionLeaf(checkpoint, path string, expectedAssistant int64) (string, erro
 	}
 	return leaf, nil
 }
-func copySession(checkpoint, taskDir, path string) (string, error) {
-	from, e := archivedSession(checkpoint, path)
-	if e != nil {
-		return "", e
+func stageSession(dir *os.Root, stage, checkpoint, path string) (string, error) {
+	from, err := archivedSession(checkpoint, path)
+	if err != nil {
+		return "", err
 	}
 	defer from.Close()
-	st, e := from.Stat()
-	if e != nil {
-		return "", e
+	st, err := from.Stat()
+	if err != nil {
+		return "", err
 	}
-	dir, e := os.OpenRoot(filepath.Join(taskDir, "agent-sessions"))
-	if e != nil {
-		return "", e
+	if err = dir.Mkdir(stage, 0700); err != nil {
+		return "", err
 	}
-	defer dir.Close()
-	name := "restore-" + state.ID() + ".jsonl"
-	dst, e := dir.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if e != nil {
-		return "", e
-	}
-	_, e = io.Copy(dst, from)
 	owner := st.Sys().(*syscall.Stat_t)
-	if e == nil {
-		e = dst.Chown(int(owner.Uid), int(owner.Gid))
+	if err = dir.Chown(stage, int(owner.Uid), int(owner.Gid)); err != nil {
+		return "", err
 	}
-	if e == nil {
-		e = dst.Sync()
+	name := filepath.Join(stage, "archive.jsonl")
+	dst, err := dir.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return "", err
 	}
-	e = errors.Join(e, dst.Close())
-	if e != nil {
-		return "", errors.Join(e, dir.Remove(name))
+	_, err = io.Copy(dst, from)
+	if err == nil {
+		err = dst.Chown(int(owner.Uid), int(owner.Gid))
 	}
-	return name, nil
+	if err == nil {
+		err = dst.Sync()
+	}
+	return name, errors.Join(err, dst.Close())
+}
+
+func publishSession(dir *os.Root, stage, native, final string) error {
+	prefix := sessionPrefix + stage + "/"
+	name, ok := strings.CutPrefix(native, prefix)
+	if !ok || !filepath.IsLocal(name) || filepath.Base(name) != name || name == "archive.jsonl" || !strings.HasSuffix(name, ".jsonl") {
+		return errors.New("Pi clone did not create an independent staged session")
+	}
+	from := filepath.Join(stage, name)
+	file, err := dir.OpenFile(from, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return errors.Join(errors.New("invalid Pi clone file"), err, file.Close())
+	}
+	if err = errors.Join(file.Sync(), file.Close()); err != nil {
+		return err
+	}
+	if err = dir.Link(from, final); err != nil {
+		return err
+	}
+	if err = dir.Remove(from); err != nil {
+		return err
+	}
+	for _, name := range []string{stage, "."} {
+		f, err := dir.Open(name)
+		if err != nil {
+			return err
+		}
+		if err = errors.Join(f.Sync(), f.Close()); err != nil {
+			return err
+		}
+	}
+	return nil
 }

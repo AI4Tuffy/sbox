@@ -349,52 +349,29 @@ func loadVM(ctx context.Context, n *Node, path string) error {
 	return n.awaitGuest(ctx)
 }
 
-func moveDirectoryEntries(from, to, skip string) ([]string, error) {
+func moveDirectoryEntries(from, to string) error {
 	entries, err := os.ReadDir(from)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	moved := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		name := entry.Name()
-		if name == skip {
-			continue
+		destination := filepath.Join(to, name)
+		if _, err := os.Lstat(destination); !errors.Is(err, os.ErrNotExist) {
+			if err == nil {
+				err = fmt.Errorf("restore destination already exists: %q", name)
+			}
+			return err
 		}
-		if err := os.Rename(filepath.Join(from, name), filepath.Join(to, name)); err != nil {
-			return moved, err
+		if err := os.Rename(filepath.Join(from, name), destination); err != nil {
+			return err
 		}
-		moved = append(moved, name)
 	}
-	return moved, nil
-}
-
-func undoEntries(from, to string, moved []string) error {
-	var result error
-	for _, name := range moved {
-		result = errors.Join(result, os.Rename(filepath.Join(from, name), filepath.Join(to, name)))
-	}
-	return result
+	return nil
 }
 
 type restoreWorkspace struct {
 	workspace, stage, old, next string
-	removed, installed          []string
-}
-
-func (w *restoreWorkspace) place() (err error) {
-	w.removed, err = moveDirectoryEntries(w.workspace, w.old, filepath.Base(w.stage))
-	if err != nil {
-		return err
-	}
-	w.installed, err = moveDirectoryEntries(w.next, w.workspace, "")
-	return err
-}
-
-func (w *restoreWorkspace) rollback() error {
-	if err := undoEntries(w.workspace, w.next, w.installed); err != nil {
-		return err
-	}
-	return undoEntries(w.old, w.workspace, w.removed)
 }
 
 type committedRestoreError struct{ err error }
@@ -417,7 +394,20 @@ func (m *Manager) Restore(ctx context.Context, nodes []*Node, source string) err
 // RestoreWithSession reattaches all restored nodes before invoking commitSession.
 // The callback returns nil only after the agent session and its metadata commit.
 // A later cleanup error carries the committed result via RestoreCommitted.
-func (m *Manager) RestoreWithSession(ctx context.Context, nodes []*Node, source string, commitSession func() error) (err error) {
+func (m *Manager) RestoreWithSession(ctx context.Context, nodes []*Node, source string, commitSession func() error) error {
+	return m.restoreWithJournal(ctx, nodes, source, "", commitSession)
+}
+
+// RestoreWithJournal uses the supplied operation ID as the durable SQLite
+// commit identity. The caller finishes Pi recovery before retiring the journal.
+func (m *Manager) RestoreWithJournal(ctx context.Context, nodes []*Node, source, operation string, commitSession func() error) error {
+	if !validRestoreID(operation) || commitSession == nil {
+		return errors.New("invalid managed restore transaction")
+	}
+	return m.restoreWithJournal(ctx, nodes, source, operation, commitSession)
+}
+
+func (m *Manager) restoreWithJournal(ctx context.Context, nodes []*Node, source, operation string, commitSession func() error) (err error) {
 	if !filepath.IsAbs(source) {
 		return errors.New("snapshot source must be absolute")
 	}
@@ -443,7 +433,7 @@ func (m *Manager) RestoreWithSession(ctx context.Context, nodes []*Node, source 
 		}
 	}
 	if park {
-		return m.restoreParked(ctx, nodes, source, commitSession)
+		return m.restoreParked(ctx, nodes, source, operation, commitSession)
 	}
 	committed := false
 	defer func() {
@@ -460,19 +450,24 @@ func (m *Manager) RestoreWithSession(ctx context.Context, nodes []*Node, source 
 			err = errors.Join(err, thaw())
 		}
 	}()
-	workspace := nodes[0].spec.Workspace
-	staging, err := os.MkdirTemp(workspace, ".restore-")
+	journal, err := beginRuntimeRestore(nodes[0].spec.Workspace, operation)
 	if err != nil {
 		return err
 	}
-	rollback, err := os.MkdirTemp(filepath.Dir(source), ".rollback-")
-	if err != nil {
-		return errors.Join(err, os.Remove(staging))
+	files := &journal.files
+	rollback := filepath.Join(filepath.Dir(source), ".rollback-"+journal.ID)
+	if err = os.Mkdir(rollback, 0700); err != nil {
+		return errors.Join(err, journal.cleanup())
 	}
-	files := restoreWorkspace{workspace: workspace, stage: staging, old: filepath.Join(staging, "old"), next: filepath.Join(staging, "next")}
 	var detached, modified []*Node
 	defer func() {
 		if !committed {
+			if errors.Is(err, ErrRestoreCommitUnknown) || journal.Phase == restoreAccepted {
+				for _, n := range detached {
+					n.fail(err)
+				}
+				return
+			}
 			recovery, end := context.WithTimeout(context.Background(), 10*time.Second)
 			defer end()
 			var rollbackErr error
@@ -480,26 +475,23 @@ func (m *Manager) RestoreWithSession(ctx context.Context, nodes []*Node, source 
 				thaw, rollbackErr = m.freezeAgent(recovery, expect.TaskID)
 			}
 			if rollbackErr == nil {
-				rollbackErr = m.rollbackRestore(recovery, detached, modified, &files, rollback)
+				rollbackErr = m.rollbackRestore(recovery, detached, modified, journal, rollback)
 			}
 			if rollbackErr != nil {
 				for _, n := range detached {
 					n.fail(rollbackErr)
 				}
-				err = errors.Join(err, fmt.Errorf("cannot roll back restore, retained %s and %s: %w", staging, rollback, rollbackErr))
+				err = errors.Join(err, fmt.Errorf("cannot roll back restore, retained %s and %s: %w", files.stage, rollback, rollbackErr))
 				return
 			}
 		}
-		err = errors.Join(err, os.RemoveAll(staging), os.RemoveAll(rollback))
+		err = errors.Join(err, os.RemoveAll(rollback), journal.cleanup())
 	}()
 	for _, n := range nodes {
 		if err := m.detachFilesystem(ctx, n.vm); err != nil {
 			return err
 		}
 		detached = append(detached, n)
-	}
-	if err := os.Mkdir(files.old, 0700); err != nil {
-		return err
 	}
 	if err := cloneWorkspace(ctx, filepath.Join(source, "workspace"), files.next); err != nil {
 		return err
@@ -509,7 +501,7 @@ func (m *Manager) RestoreWithSession(ctx context.Context, nodes []*Node, source 
 	}); err != nil {
 		return err
 	}
-	if err := files.place(); err != nil {
+	if err := journal.place(); err != nil {
 		return err
 	}
 	for _, n := range nodes {
@@ -544,6 +536,9 @@ func (m *Manager) RestoreWithSession(ctx context.Context, nodes []*Node, source 
 		if err := commitSession(); err != nil {
 			return err
 		}
+	}
+	if err := journal.accept(); err != nil {
+		return err
 	}
 	committed = true
 	return nil
@@ -587,7 +582,7 @@ func requireSnapshotEntry(path string, mode os.FileMode) error {
 	return nil
 }
 
-func (m *Manager) rollbackRestore(ctx context.Context, detached, modified []*Node, files *restoreWorkspace, checkpoint string) error {
+func (m *Manager) rollbackRestore(ctx context.Context, detached, modified []*Node, journal *restoreJournal, checkpoint string) error {
 	// Remove all target filesystem mounts before swapping the original tree back.
 	// An unconnected virtiofsd has no CHV frontend to close its listener.
 	var quiesceErr error
@@ -607,7 +602,7 @@ func (m *Manager) rollbackRestore(ctx context.Context, detached, modified []*Nod
 	if quiesceErr != nil {
 		return quiesceErr
 	}
-	if err := files.rollback(); err != nil {
+	if err := journal.rollback(); err != nil {
 		return err
 	}
 	var result error

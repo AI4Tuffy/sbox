@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run the built daemon and inspect the actual embedded service and MCP client."""
+import argparse
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,9 @@ import time
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--api-only", action="store_true", help="measure the running daemon and MCP without a browser")
+args = parser.parse_args()
 token = secrets.token_hex(24)
 env = {**os.environ, "SBOX_ADMIN_TOKEN": token}
 # No billable model is necessary for the cold control-plane checks.
@@ -50,15 +54,16 @@ with tempfile.TemporaryDirectory() as folder:
         actual = json.loads(messages[2]["content"][0]["text"])
         assert actual["name"] == "mcp-smoke" and actual["network"] == "offline"
         print("PASS eight-tool MCP discovery and task creation via running daemon", flush=True)
-        sessions = data / "tasks" / actual["id"] / "agent-sessions"
-        sessions.mkdir(parents=True, exist_ok=True)
-        with (sessions / "fixture.jsonl").open("w") as output:
-            for index in range(129):
-                row = {"id": f"native-{index}", "parentId": f"native-{index-1}" if index else None,
-                       "type": "message", "message": {"role": "user", "content": f"Browser entry {index}"}}
-                output.write(json.dumps(row) + "\n")
-        subprocess.run(["node", "web/scripts/daemon-smoke.mjs"], cwd=ROOT,
-            env={**env, "SBOX_URL":base, "SBOX_TOKEN":token, "SBOX_TIMELINE_FIXTURE":"mcp-smoke"}, check=True, timeout=90)
+        if not args.api_only:
+            sessions = data / "tasks" / actual["id"] / "agent-sessions"
+            sessions.mkdir(parents=True, exist_ok=True)
+            with (sessions / "fixture.jsonl").open("w") as output:
+                for index in range(129):
+                    row = {"id": f"native-{index}", "parentId": f"native-{index-1}" if index else None,
+                           "type": "message", "message": {"role": "user", "content": f"Browser entry {index}"}}
+                    output.write(json.dumps(row) + "\n")
+            subprocess.run(["node", "web/scripts/daemon-smoke.mjs"], cwd=ROOT,
+                env={**env, "SBOX_URL":base, "SBOX_TOKEN":token, "SBOX_TIMELINE_FIXTURE":"mcp-smoke"}, check=True, timeout=90)
     finally:
         p.terminate()
         try:

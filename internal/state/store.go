@@ -115,6 +115,7 @@ func Open(path string) (*Store, error) {
  CREATE INDEX IF NOT EXISTS task_seq ON events(task,seq);
  CREATE TABLE IF NOT EXISTS revoked_sessions(digest BLOB PRIMARY KEY, expires INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id), body BLOB NOT NULL);
+ CREATE TABLE IF NOT EXISTS restore_commits(task TEXT PRIMARY KEY REFERENCES tasks(id), operation TEXT NOT NULL);
  `)
 	if err != nil {
 		db.Close()
@@ -290,7 +291,28 @@ func (s *Store) Update(id, kind string, f func(*Task) error) error {
 	})
 }
 func (s *Store) Append(id, kind string, data any) error {
-	return s.transaction(id, false, func(tx *sql.Tx) error { return emit(tx, id, kind, data) })
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return err
+	}
+	// A standalone INSERT is already one durable SQLite transaction.
+	_, err = s.inserts[0].Exec(id, Now(), kind, raw)
+	if err == nil {
+		s.signal(id)
+	}
+	return err
+}
+
+func bindEvents(args []any, batch []PendingEvent) {
+	// Stream bursts often contain runs of one kind. Reuse its boxed SQL
+	// parameter while keeping each raw BLOB independent and byte-exact.
+	var kind any
+	for j, ev := range batch {
+		if j == 0 || ev.Kind != batch[j-1].Kind {
+			kind = ev.Kind
+		}
+		args[2+2*j], args[3+2*j] = kind, []byte(ev.Data)
+	}
 }
 
 // AppendBatch makes an already-buffered burst visible in one WAL commit.
@@ -298,9 +320,23 @@ func (s *Store) AppendBatch(id string, batch []PendingEvent) error {
 	if len(batch) == 0 {
 		return nil
 	}
+	at := Now()
+	sizes := [...]int{64, 8, 1}
+	for i, size := range sizes {
+		if len(batch) == size {
+			args := make([]any, 2+2*size)
+			args[0], args[1] = id, at
+			bindEvents(args, batch)
+			_, err := s.inserts[2-i].Exec(args...)
+			if err == nil {
+				s.signal(id)
+			}
+			return err
+		}
+	}
+	// Irregular bursts span multiple statements and commit atomically.
 	return s.transaction(id, false, func(tx *sql.Tx) error {
-		at := Now()
-		for i, size := range [...]int{64, 8, 1} {
+		for i, size := range sizes {
 			if len(batch) < size {
 				continue
 			}
@@ -308,9 +344,7 @@ func (s *Store) AppendBatch(id string, batch []PendingEvent) error {
 			args := make([]any, 2+2*size)
 			args[0], args[1] = id, at
 			for len(batch) >= size {
-				for j, ev := range batch[:size] {
-					args[2+2*j], args[3+2*j] = ev.Kind, []byte(ev.Data)
-				}
+				bindEvents(args, batch[:size])
 				if _, err := stmt.Exec(args...); err != nil {
 					return err
 				}
@@ -432,6 +466,26 @@ func (s *Store) Snapshots(id string) ([]Snapshot, error) {
 	return items, rows.Err()
 }
 func (s *Store) RecordSnapshot(id string, sn Snapshot, restore bool) error {
+	return s.recordSnapshot(id, sn, restore, "")
+}
+
+func (s *Store) CommitRestore(id string, sn Snapshot, operation string) error {
+	if operation == "" {
+		return errors.New("restore commit requires an operation identifier")
+	}
+	return s.recordSnapshot(id, sn, true, operation)
+}
+
+func (s *Store) RestoreIsCommitted(id, operation string) (bool, error) {
+	var current string
+	err := s.db.QueryRow("SELECT operation FROM restore_commits WHERE task=?", id).Scan(&current)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return current == operation, err
+}
+
+func (s *Store) recordSnapshot(id string, sn Snapshot, restore bool, operation string) error {
 	return s.transaction(id, true, func(tx *sql.Tx) error {
 		t, e := get(tx, id)
 		if e != nil {
@@ -457,6 +511,11 @@ func (s *Store) RecordSnapshot(id string, sn Snapshot, restore bool) error {
 		t.Branch = sn.ID
 		if e = save(tx, t); e != nil {
 			return e
+		}
+		if operation != "" {
+			if _, e = tx.Exec("INSERT INTO restore_commits(task,operation) VALUES(?,?) ON CONFLICT(task) DO UPDATE SET operation=excluded.operation", id, operation); e != nil {
+				return e
+			}
 		}
 		if t.State != previousState {
 			if e = emit(tx, id, "task.state", t); e != nil {

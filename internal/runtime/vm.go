@@ -83,6 +83,7 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 	if err := m.startFilesystem(ctx, vm, false); err != nil {
 		return err
 	}
+	n.bootPhase("virtiofsd ready")
 	c := m.cfg
 	for _, path := range []string{c.BaseImage, c.RuntimesImage, c.Kernel, c.L3Kernel, n.spec.Kernel} {
 		if strings.ContainsAny(path, ",\n\r") {
@@ -90,6 +91,9 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 		}
 	}
 	cmdline := "console=ttyS0 quiet devtmpfs.mount=0 root=/dev/pmem0 rootfstype=erofs rootflags=dax=always rootwait ro init=/sbin/sbox-guest panic=-1 pci=realloc"
+	if n.spec.traceBoot {
+		cmdline += " initcall_debug printk.time=1 sbox.trace=1"
+	}
 	if n.network != nil {
 		networkArgs, err := guestNetworkArgs(c.BaseImage, n.network.addr)
 		if err != nil {
@@ -169,6 +173,7 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 	}
 	cmd.Stdout, cmd.Stderr = &n.diagnostics, &n.diagnostics
 	state, err := n.startInGroup(cmd, primaryGroup, false)
+	n.bootPhase("VMM launched")
 	if cur := vm.current.Load(); err == nil && cur != nil {
 		cur.cmd = cmd
 		cur.state = state

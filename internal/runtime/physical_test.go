@@ -239,6 +239,16 @@ func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
 		stopPhysical(t, n)
 	}
 	measured(t, "L2 cold heartbeat", samples, 200*time.Millisecond)
+	t.Run("BootPhases", func(t *testing.T) {
+		profile := spec
+		profile.traceBoot = true
+		trace, _ := startPhysical(t, m, profile)
+		for _, line := range trace.Diagnostics() {
+			if strings.Contains(line, "SBOX profile") {
+				t.Log(line)
+			}
+		}
+	})
 	n, _ := startPhysical(t, m, spec)
 	t.Run("IdlePSS", func(t *testing.T) {
 		pss := n.PSS()
@@ -484,6 +494,7 @@ func TestPhysicalVirtiofsWorkspace(t *testing.T) {
 	for _, level := range []string{"L2", "L3"} {
 		t.Run(level, func(t *testing.T) {
 			spec := physicalSpec(t, stage, level, "paths")
+			spec.SourceReadOnly = true
 			private := filepath.Join(filepath.Dir(spec.Workspace), "host-only")
 			if err := os.WriteFile(private, []byte("host marker"), 0644); err != nil {
 				t.Fatal(err)
@@ -505,6 +516,46 @@ func TestPhysicalVirtiofsWorkspace(t *testing.T) {
 					t.Fatalf("host sentinel through %s: %+v", name, got)
 				}
 			}
+			// A private read-only export must track the workspace inode chosen by
+			// restore, including after a failed conversation commit.
+			source := filepath.Join(spec.Workspace, "src", "revision")
+			writeRevision := func(rev string) {
+				t.Helper()
+				if err := os.WriteFile(source, []byte(rev), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			checkRevision := func(rev, id string) {
+				t.Helper()
+				if r := execPhysical(t, n, id+"-read", "cat", "src/revision"); r.ExitCode != 0 || r.Head != rev {
+					t.Fatalf("restored read-only source: %+v", r)
+				}
+				if r := execPhysical(t, n, id+"-write", "touch", "src/rejected"); r.ExitCode == 0 {
+					t.Fatal("writable node source")
+				}
+				if r := execPhysical(t, n, id+"-out", "touch", "out/allowed"); r.ExitCode != 0 {
+					t.Fatalf("output should remain writable: %+v", r)
+				}
+			}
+			writeRevision("snapshot")
+			checkRevision("snapshot", "before")
+			if level == "L2" {
+				path := filepath.Join(stage, "readonly-snapshot")
+				if err := m.Snapshot(t.Context(), []*Node{n}, path); err != nil {
+					t.Fatal(err)
+				}
+				writeRevision("live")
+				rejected := errors.New("injected commit failure")
+				if err := m.RestoreWithSession(t.Context(), []*Node{n}, path, func() error { return rejected }); !errors.Is(err, rejected) {
+					t.Fatal(err)
+				}
+				checkRevision("live", "rollback")
+				if err := m.Restore(t.Context(), []*Node{n}, path); err != nil {
+					t.Fatal(err)
+				}
+				checkRevision("snapshot", "committed")
+			}
+
 		})
 	}
 }

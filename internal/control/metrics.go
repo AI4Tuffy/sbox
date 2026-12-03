@@ -1,14 +1,21 @@
 package control
 
 import (
-	"sbox/internal/runtime"
+	"maps"
 	"time"
+
+	"sbox/internal/runtime"
 )
 
 func (c *Core) monitor(id string, b *live, exit <-chan struct{}) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
-	previous := map[*runtime.Node]int64{}
+	type cpuSample struct {
+		node   *runtime.Node
+		micros int64
+	}
+	previous := map[string]cpuSample{}
+	nodes := map[string]*runtime.Node{}
 	last := time.Now()
 	for {
 		select {
@@ -18,12 +25,16 @@ func (c *Core) monitor(id string, b *live, exit <-chan struct{}) {
 			return
 		case now := <-ticker.C:
 			b.mu.Lock()
-			nodes := make(map[string]*runtime.Node, len(b.nodes))
-			for k, v := range b.nodes {
-				nodes[k] = v
-			}
+			clear(nodes)
+			maps.Copy(nodes, b.nodes)
 			b.mu.Unlock()
+			for name := range previous {
+				if nodes[name] == nil {
+					delete(previous, name)
+				}
+			}
 			if len(nodes) == 0 {
+				last = now
 				continue
 			}
 			var delta, memory, limit int64
@@ -35,14 +46,15 @@ func (c *Core) monitor(id string, b *live, exit <-chan struct{}) {
 				m, ok := n.Usage()
 				if !ok {
 					measured = false
+					delete(previous, k)
 					continue
 				}
-				if prev, ok := previous[n]; ok {
-					delta += m.CPUMicros - prev
+				if prev := previous[k]; prev.node == n {
+					delta += m.CPUMicros - prev.micros
 				} else {
 					cpuReady = false
 				}
-				previous[n] = m.CPUMicros
+				previous[k] = cpuSample{n, m.CPUMicros}
 				memory += m.Memory
 				limit += m.Limit
 			}

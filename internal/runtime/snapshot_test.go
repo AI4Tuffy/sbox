@@ -31,33 +31,27 @@ func makeFixtureDir(t *testing.T, path string) string {
 	return path
 }
 
-func TestRestoreWorkspaceRollsBackPartialInstall(t *testing.T) {
-	workspace := t.TempDir()
-	stage := makeFixtureDir(t, filepath.Join(workspace, ".restore"))
-	files := restoreWorkspace{
-		workspace: workspace, stage: stage,
-		old:  makeFixtureDir(t, filepath.Join(stage, "old")),
-		next: makeFixtureDir(t, filepath.Join(stage, "next")),
-	}
-	writeFixture(t, filepath.Join(workspace, "original"), "before")
-	writeFixture(t, filepath.Join(files.next, "!installed-first"), "after")
-	writeFixture(t, filepath.Join(files.next, ".restore"), "reserved name collides with staging")
-
-	if err := files.place(); err == nil {
-		t.Fatal("expected a conflict installing the reserved staging name")
-	}
-	if !slices.Equal(files.removed, []string{"original"}) || !slices.Equal(files.installed, []string{"!installed-first"}) {
-		t.Fatalf("unexpected partial changes: old=%v new=%v", files.removed, files.installed)
-	}
-	if err := files.rollback(); err != nil {
+func TestRestoreStagingIsOutsideWorkspace(t *testing.T) {
+	workspace := makeFixtureDir(t, filepath.Join(t.TempDir(), "workspace"))
+	journal, err := beginRestore(workspace, "")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if data, err := os.ReadFile(filepath.Join(workspace, "original")); err != nil || string(data) != "before" {
-		t.Fatalf("original did not return: %q %v", data, err)
+	if filepath.Dir(journal.files.stage) != filepath.Dir(workspace) {
+		t.Fatalf("restore staging is inside the exported workspace: %s", journal.files.stage)
 	}
-	if _, err := os.Stat(filepath.Join(workspace, "!installed-first")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("partially restored file remained visible: %v", err)
+	makeFixtureDir(t, journal.files.next)
+	name := filepath.Base(journal.files.stage)
+	writeFixture(t, filepath.Join(workspace, name), "original user file")
+	writeFixture(t, filepath.Join(journal.files.next, name), "snapshot user file")
+	if err := journal.place(); err != nil {
+		t.Fatal(err)
 	}
+	assertRestoreContent(t, filepath.Join(workspace, name), "snapshot user file")
+	if err := journal.rollback(); err != nil {
+		t.Fatal(err)
+	}
+	assertRestoreContent(t, filepath.Join(workspace, name), "original user file")
 }
 
 func TestRestoreRejectsIncompleteWorkspaceBeforeQuiescing(t *testing.T) {
@@ -140,15 +134,16 @@ func TestDetachMountRecoversAfterLostUnmountAcknowledgement(t *testing.T) {
 func TestRestoreRollbackQuiescesEveryModifiedVMBeforeWorkspaceSwap(t *testing.T) {
 	root := t.TempDir()
 	workspace := makeFixtureDir(t, filepath.Join(root, "workspace"))
-	stage := makeFixtureDir(t, filepath.Join(workspace, ".restore"))
-	files := restoreWorkspace{
-		workspace: workspace, stage: stage,
-		old:     makeFixtureDir(t, filepath.Join(stage, "old")),
-		next:    makeFixtureDir(t, filepath.Join(stage, "next")),
-		removed: []string{"marker"}, installed: []string{"marker"},
+	journal, err := beginRestore(workspace, "")
+	if err != nil {
+		t.Fatal(err)
 	}
-	writeFixture(t, filepath.Join(files.old, "marker"), "original")
-	writeFixture(t, filepath.Join(workspace, "marker"), "target")
+	makeFixtureDir(t, journal.files.next)
+	writeFixture(t, filepath.Join(workspace, "marker"), "original")
+	writeFixture(t, filepath.Join(journal.files.next, "marker"), "target")
+	if err := journal.place(); err != nil {
+		t.Fatal(err)
+	}
 
 	var nodes []*Node
 	var calls []string
@@ -173,7 +168,7 @@ func TestRestoreRollbackQuiescesEveryModifiedVMBeforeWorkspaceSwap(t *testing.T)
 		}
 		nodes = append(nodes, n)
 	}
-	if err := New(Config{}).rollbackRestore(t.Context(), nodes, nodes, &files, root); err == nil {
+	if err := New(Config{}).rollbackRestore(t.Context(), nodes, nodes, journal, root); err == nil {
 		t.Fatal("expected an error reloading the rollback checkpoint")
 	}
 	want := []string{"first:vm.delete:target", "second:vm.delete:target", "first:vm.restore:original", "second:vm.restore:original"}
