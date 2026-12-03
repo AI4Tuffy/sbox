@@ -49,7 +49,7 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 			return errors.New("VM asset path contains a delimiter")
 		}
 	}
-	cmdline := "console=ttyS0 quiet root=/dev/pmem0 rootfstype=erofs rootflags=dax=always rootwait ro init=/sbin/sbox-guest panic=-1 pci=realloc"
+	cmdline := "console=ttyS0 quiet devtmpfs.mount=0 root=/dev/pmem0 rootfstype=erofs rootflags=dax=always rootwait ro init=/sbin/sbox-guest panic=-1 pci=realloc"
 	if n.network != nil {
 		cmdline += " ip=" + n.network.addr + ":::255.255.255.0::eth0:off sbox.proxyport=" + n.network.port()
 	}
@@ -83,7 +83,7 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 		}
 		n.transport = dialVSock(cid)
 		args := []string{"-no-user-config", "-nodefaults", "-display", "none", "-no-reboot", "-nic", "none",
-			"-machine", "q35,accel=kvm,memory-backend=ram", "-cpu", "host", "-smp", "1", "-m", "128M",
+			"-machine", "q35,accel=kvm,memory-backend=ram", "-cpu", "host", "-smp", "1",
 			"-object", "memory-backend-memfd,id=ram,size=128M,share=on",
 			"-kernel", kernel, "-append", cmdline, "-serial", "stdio",
 			"-qmp", "unix:" + vm.socket + ",server=on,wait=off",
@@ -94,6 +94,8 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 		if c.L3Debug {
 			args = append(args, "-gdb", "unix:"+filepath.Join(n.dir, "gdb.sock")+",server=on,wait=off")
 		}
+		maxMemory := int64(128 << 20)
+		slots := 0
 		for i, image := range []string{c.BaseImage, c.RuntimesImage} {
 			if image == "" {
 				continue
@@ -106,9 +108,12 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 				return fmt.Errorf("pmem image %s requires 2 MiB alignment", image)
 			}
 			id := fmt.Sprintf("pmem%d", i)
+			maxMemory += info.Size()
+			slots++
 			args = append(args, "-object", fmt.Sprintf("memory-backend-file,id=%s,mem-path=%s,size=%d,share=on,readonly=on,rom=on", id, image, info.Size()),
 				"-device", "virtio-pmem-pci,memdev="+id)
 		}
+		args = append(args, "-m", fmt.Sprintf("128M,slots=%d,maxmem=%dM", slots, maxMemory>>20))
 		if n.network != nil {
 			args = append(args, "-netdev", "tap,id=lab,ifname="+n.network.dev+",script=no,downscript=no", "-device", "virtio-net-pci,netdev=lab,mac="+n.network.mac)
 			args = append([]string{"netns", "exec", n.network.task.ns, c.QEMU}, args...)
@@ -140,8 +145,8 @@ func (m *Manager) startFilesystem(ctx context.Context, vm *virtualMachine, expec
 		taskID int
 	}{{"--translate-uid", m.cfg.HostUID}, {"--translate-gid", m.cfg.HostGID}} {
 		args = append(args, fmt.Sprintf("%s=map:0:%d:1", item.flag, sandboxRootUID),
-			fmt.Sprintf("%s=map:1000:%d:1", item.flag, item.taskID), item.flag+"=forbid-guest:1:0:999",
-			item.flag+"=forbid-guest:1001:0:4294966294")
+			fmt.Sprintf("%s=map:1000:%d:1", item.flag, item.taskID), item.flag+"=forbid-guest:1:999",
+			item.flag+"=forbid-guest:1001:4294966294")
 	}
 	cmd := trustedCommand(m.cfg.Virtiofsd, args...)
 	if vm.node.spec.SourceReadOnly {

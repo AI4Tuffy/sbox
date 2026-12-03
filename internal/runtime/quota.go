@@ -223,16 +223,8 @@ func (m *Manager) configureQuota(ctx context.Context, taskID, path string, file 
 		id++
 	}
 	if attrs.Project != id || attrs.Flags&projectInherit == 0 {
-		project := fmt.Sprintf("project -s -p %s %d", path, id)
-		if _, err := outputCommand(ctx, m.cfg.XFSQuota, "-x", "-c", project, path); err != nil {
+		if err := m.assignProject(ctx, file, id); err != nil {
 			return err
-		}
-		attrs, err = xfsAttrs(file)
-		if err != nil {
-			return err
-		}
-		if attrs.Project != id || attrs.Flags&projectInherit == 0 {
-			return errors.New("XFS project directory was not configured")
 		}
 	}
 	q := diskQuota{Version: 1, Flags: 2, Fields: quotaBlockHard | quotaInodeHard, ID: id, BlockHard: uint64(quotaHardBytes / 512), InodeHard: quotaHardInodes}
@@ -245,6 +237,22 @@ func (m *Manager) configureQuota(ctx context.Context, taskID, path string, file 
 	}
 	if q.BlockHard != uint64(quotaHardBytes/512) || q.InodeHard != quotaHardInodes {
 		return errors.New("XFS did not enforce the configured project limits")
+	}
+	return nil
+}
+
+func (m *Manager) assignProject(ctx context.Context, dir *os.File, id uint32) error {
+	project := fmt.Sprintf("project -s -p %s %d", dir.Name(), id)
+	output, err := outputCommand(ctx, m.cfg.XFSQuota, "-x", "-D", "/dev/null", "-P", "/dev/null", "-c", project)
+	if err != nil {
+		return err
+	}
+	attrs, err := xfsAttrs(dir)
+	if err != nil {
+		return err
+	}
+	if attrs.Project != id || attrs.Flags&projectInherit == 0 {
+		return fmt.Errorf("assign XFS project %d to %s: %s", id, dir.Name(), output)
 	}
 	return nil
 }

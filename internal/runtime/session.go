@@ -3,7 +3,6 @@ package runtime
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 )
@@ -34,12 +33,8 @@ func (m *Manager) sessionDir(ctx context.Context, workspace string) (string, err
 		return "", e
 	}
 	if current.Project != attrs.Project || current.Flags&projectInherit == 0 {
-		if _, e = outputCommand(ctx, m.cfg.XFSQuota, "-x", "-c", fmt.Sprintf("project -s -p %s %d", path, attrs.Project), path); e != nil {
+		if e = m.assignProject(ctx, dir, attrs.Project); e != nil {
 			return "", e
-		}
-		current, e = xfsAttrs(dir)
-		if e != nil || current.Project != attrs.Project || current.Flags&projectInherit == 0 {
-			return "", errors.Join(e, errors.New("session quota assignment failed"))
 		}
 	}
 	if e = dir.Chown(m.cfg.HostUID, m.cfg.HostGID); e != nil {

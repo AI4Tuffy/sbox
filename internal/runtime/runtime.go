@@ -397,6 +397,9 @@ func createGroup(parent, id string, agent bool) (string, error) {
 	if err := syscall.Statfs(parent, &fs); err != nil || fs.Type != 0x63677270 {
 		return "", unavailable("a cgroups v2 resource boundary is required at %s", parent)
 	}
+	if err := os.WriteFile(filepath.Join(parent, "cgroup.subtree_control"), []byte("+cpu +memory +pids"), 0); err != nil {
+		return "", unavailable("enable child controllers at %s: %v", parent, err)
+	}
 	path := filepath.Join(parent, id)
 	if err := os.Mkdir(path, 0755); err != nil {
 		return "", err

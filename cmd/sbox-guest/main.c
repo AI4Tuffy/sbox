@@ -396,7 +396,7 @@ static void command_child(char **argv, int output_fd) {
         dup2(output_fd, STDOUT_FILENO) < 0 || dup2(output_fd, STDERR_FILENO) < 0 ||
         drop_identity() || chdir(workspace) || restrict_command()) {
         static const char failed[] = "sbox-guest: command isolation setup failed\n";
-        (void)write(output_fd, failed, sizeof(failed) - 1);
+        (void)write_all(output_fd, failed, sizeof(failed) - 1);
         _exit(126);
     }
     struct sigaction action = {.sa_handler = SIG_DFL};
@@ -412,7 +412,7 @@ static void command_child(char **argv, int output_fd) {
         }
     }
     static const char failed[] = "sbox-guest: could not exec command\n";
-    (void)write(STDERR_FILENO, failed, sizeof(failed) - 1);
+    (void)write_all(STDERR_FILENO, failed, sizeof(failed) - 1);
     _exit(127);
 }
 

@@ -182,7 +182,11 @@ func (m *Manager) attachNetwork(ctx context.Context, n *Node) error {
 				return e
 			}
 		}
-		if e := t.nft(ctx, "add table bridge sbox\n"+t.rules()+"table inet sboxraw { chain raw { type filter hook prerouting priority raw; iifname \"br-lab\" notrack; } chain out { type filter hook output priority raw; oifname \"br-lab\" notrack; } }\n"); e != nil {
+		if e := t.nft(ctx, "add table bridge sbox\n"+t.rules()+`table inet sboxraw {
+ chain raw { type filter hook prerouting priority raw; iifname "br-lab" notrack; }
+ chain out { type filter hook output priority raw; oifname "br-lab" notrack; }
+}
+`); e != nil {
 			return e
 		}
 	}
