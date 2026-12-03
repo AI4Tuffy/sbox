@@ -1,10 +1,12 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -112,9 +114,19 @@ func (m *Manager) reapStale(ctx context.Context) error {
 	return nil
 }
 
-func killGroup(ctx context.Context, group string) error {
-	if _, err := os.Stat(group); errors.Is(err, os.ErrNotExist) {
+func killGroup(ctx context.Context, group string, known ...*sandboxProcess) error {
+	waitKnown := func() error {
+		for _, p := range known {
+			select {
+			case <-p.done:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
 		return nil
+	}
+	if _, err := os.Stat(group); errors.Is(err, os.ErrNotExist) {
+		return waitKnown()
 	} else if err != nil {
 		return err
 	}
@@ -125,28 +137,70 @@ func killGroup(ctx context.Context, group string) error {
 	if err := os.WriteFile(filepath.Join(group, "cgroup.kill"), []byte("1"), 0); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	ticker := time.NewTicker(time.Millisecond)
-	defer ticker.Stop()
-	for {
-		data, err := os.ReadFile(filepath.Join(group, "cgroup.events"))
+	// Join supervised processes via Wait notifications before checking for
+	// remaining descendants. Repeated cgroup reads during VMM teardown
+	// charge both the allocator and the control CPU.
+	if err := waitKnown(); err != nil {
+		return err
+	}
+	if err := waitCgroupState(ctx, group, "populated 0"); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
-		if err != nil {
-			return err
+		return fmt.Errorf("waiting for empty cgroup %s: %w", group, err)
+	}
+	return removeGroupTree(group)
+}
+
+// cgroup.events notifications can be kernel-coalesced for 10 ms. Read the
+// live kernfs value immediately and back off on slow transitions without
+// allocating or reopening the file on each check.
+func waitCgroupState(ctx context.Context, group, field string) error {
+	events, err := os.Open(filepath.Join(group, "cgroup.events"))
+	if err != nil {
+		return err
+	}
+	defer events.Close()
+	var storage [256]byte
+	ready := func() (bool, error) {
+		n, err := events.ReadAt(storage[:], 0)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return false, err
 		}
-		if strings.Contains(string(data), "populated 0\n") {
-			return removeGroupTree(group)
+		for line := range bytes.Lines(storage[:n]) {
+			if bytes.Equal(bytes.TrimSpace(line), []byte(field)) {
+				return true, nil
+			}
 		}
+		return false, nil
+	}
+	if ok, err := ready(); ok || err != nil {
+		return err
+	}
+	delay := 150 * time.Microsecond
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	for {
 		select {
 		case <-ctx.Done():
-			return errors.Join(ctx.Err(), fmt.Errorf("stale cgroup %s is still populated", group))
-		case <-ticker.C:
+			return ctx.Err()
+		case <-timer.C:
+			if ok, err := ready(); ok || err != nil {
+				return err
+			}
+			delay = min(2*time.Millisecond, delay*2)
+			timer.Reset(delay)
 		}
 	}
 }
 
 func removeGroupTree(group string) error {
+	// Controller pseudo-files do not prevent rmdir. Most groups are leaves.
+	if err := os.Remove(group); err == nil || errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if !errors.Is(err, syscall.EBUSY) && !errors.Is(err, syscall.ENOTEMPTY) {
+		return err
+	}
 	if err := syscall.Rmdir(group); err == nil || errors.Is(err, syscall.ENOENT) {
 		return nil
 	} else if !errors.Is(err, syscall.ENOTEMPTY) && !errors.Is(err, syscall.EBUSY) {

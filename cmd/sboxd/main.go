@@ -67,6 +67,53 @@ func modelKey() (string, error) {
 	return value, nil
 }
 
+// The caller holds daemon.lock. Publish a complete, durable first-login token
+// so power loss cannot leave a short credential that blocks future restarts.
+func storedAdminToken(root string) (string, error) {
+	path := filepath.Join(root, "admin-token")
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err == nil {
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil {
+			return "", err
+		}
+		if !info.Mode().IsRegular() {
+			return "", errors.New("admin token must be a regular file")
+		}
+		raw, err := io.ReadAll(f)
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimSuffix(strings.TrimSuffix(string(raw), "\n"), "\r"), nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	token := state.ID() + state.ID()
+	staged, err := os.CreateTemp(root, ".admin-token-")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(staged.Name())
+	_, writeErr := staged.WriteString(token)
+	if writeErr == nil {
+		writeErr = staged.Sync()
+	}
+	if err := errors.Join(writeErr, staged.Close()); err != nil {
+		return "", err
+	}
+	if err := os.Rename(staged.Name(), path); err != nil {
+		return "", err
+	}
+	dir, err := os.Open(root)
+	if err != nil {
+		return "", err
+	}
+	err = errors.Join(dir.Sync(), dir.Close())
+	return token, err
+}
+
 func price(key string) int64 {
 	s := os.Getenv("SBOX_" + key)
 	if s == "" {
@@ -114,18 +161,11 @@ func run() error {
 	}
 	token := os.Getenv("SBOX_ADMIN_TOKEN")
 	if token == "" {
-		path := filepath.Join(root, "admin-token")
-		b, e := os.ReadFile(path)
-		if errors.Is(e, os.ErrNotExist) {
-			token = state.ID() + state.ID()
-			e = os.WriteFile(path, []byte(token), 0600)
-		} else {
-			token = string(b)
-		}
+		token, e = storedAdminToken(root)
 		if e != nil {
 			return e
 		}
-		log.Printf("workbench login token file %s", path)
+		log.Printf("workbench login token file %s", filepath.Join(root, "admin-token"))
 	}
 	if len(token) < 16 {
 		return errors.New("admin token must contain at least 16 bytes")

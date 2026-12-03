@@ -2,7 +2,9 @@ package state
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -340,5 +342,43 @@ func TestRejectedReservationClosesAdmissionBeforeAsynchronousPause(t *testing.T)
 	got, err := s.Get("task")
 	if err != nil || got.Blocked == nil || got.Blocked.Tokens != 100 || got.HeldTokens != 0 || got.State != "PAUSED" {
 		t.Fatalf("lost the original reservation after restart: %+v %v", got, err)
+	}
+}
+
+func TestTaskStatusTracksCommittedBudgetsAndDistinctIDs(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "status.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var ids []string
+	for i := 0; i < 48; i++ {
+		id := fmt.Sprintf("status-%d", i)
+		ids = append(ids, id)
+		if err := s.Create(Task{ID: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(id string, tokens int64) {
+		t.Helper()
+		raw, err := s.TaskJSON(id)
+		var task Task
+		if err != nil || json.Unmarshal(raw, &task) != nil || task.ID != id || task.UsedTokens != tokens {
+			t.Fatalf("unexpected committed status for %s: %q, %v", id, raw, err)
+		}
+	}
+	for _, id := range ids {
+		check(id, 0)
+	}
+	if err := s.Update(ids[0], "test.usage", func(task *Task) error { task.UsedTokens = 123; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	check(ids[0], 123)
+	for _, id := range ids[1:] {
+		check(id, 0)
+	}
+	check(ids[0], 123)
+	if _, err := s.TaskJSON("missing"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("missing task: %v", err)
 	}
 }

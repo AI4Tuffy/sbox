@@ -560,15 +560,8 @@ func (s *chvSwitch) retireOld(ctx context.Context) error {
 	// old processes in one cgroup operation; keep no empty listener that
 	// could be killed asynchronously by its new memory cap.
 	s.old.client.CloseIdleConnections()
-	if err := killGroup(ctx, s.old.group); err != nil {
+	if err := killGroup(ctx, s.old.group, s.old.state, s.oldFS.fsState); err != nil {
 		return err
-	}
-	for _, process := range []*sandboxProcess{s.old.state, s.oldFS.fsState} {
-		select {
-		case <-process.done:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
 	}
 	if err := retireRAM(s.old.ramFile); err != nil {
 		return err

@@ -5,21 +5,21 @@
 | 项 | 合格线 | 已测读数 | 判定 |
 |---|---|---|---|
 | L1 冷启 | P95 ≤60 ms | 真实 crun，20 次。19.28、19.93、22.34 ms | PASS |
-| L2 冷启 | P95 ≤200 ms | 启用保护的 gzip 首组 199.19 ms；其他 20 次组 236.36、266.71、308.06 ms。PVH 快，但来宾报告 KASLR 未激活 | FAIL |
-| L2 三元恢复 | P95 ≤80 ms | 每组 20 次。V10 运行时 89.50 ms，完整 Pi/REST 810.88 ms。V12 运行时 453.19 ms、完整 1,405.88 ms。引入原生文件设备迁移后，V16 完整 85.025 ms，V17 完整 172.503 ms。V19 运行时 79.764 ms，同机完整匿名 RAM 97.149 ms、XFS RAM 93.490 ms。每次核对 RAM、工作区、会话 | FAIL |
-| L2 单节点空闲 PSS | ≤45,000,000 B | 早期恢复后超过 46 MB。回收旧 VMM 并细化空闲页上报后，默认 gzip 首次空闲 20 次峰值 44,513,280 B，稳定空闲 37,394,432 B。两台宿主恢复后 39,901,184 / 40,033,280 B | PASS |
+| L2 冷启 | P95 ≤200 ms | 启用保护的 gzip 首组 199.19 ms；其他 20 次组 236.36、266.71、308.06 ms。尺寸优化 gzip/LZ4 配对 346.741/322.746 ms；PVH 来宾报告 KASLR 未激活 | FAIL |
+| L2 三元恢复 | P95 ≤80 ms | 每组 20 次。V10 运行时 89.50 ms，完整 Pi/REST 810.88 ms。V12 运行时 453.19 ms、完整 1,405.88 ms。引入原生文件设备迁移后，V16 完整 85.025 ms，V17 完整 172.503 ms。V19 运行时 79.764 ms，同机完整匿名 RAM 97.149 ms、XFS RAM 93.490 ms。V21 同一宿主完整匿名、XFS、旧拔插分别 227.566、362.865、252.155 ms。每次核对 RAM、工作区、会话 | FAIL |
+| L2 单节点空闲 PSS | ≤45,000,000 B | 早期恢复后超过 46 MB。回收旧 VMM 并细化空闲页上报后，默认 gzip 首次空闲 20 次峰值 44,513,280 B，稳定空闲 37,394,432 B。尺寸优化的 gzip 峰值 40,172,544 B。恢复后跨宿主 37,747,712 至 40,033,280 B | PASS |
 | 五节点 DAX | 增量 ≤250 MB | 五个 L2 各读同一 1 GiB 只读 EROFS 文件，V10 宿主 MemAvailable 峰值下降 20,623,360 B | PASS |
 | 级联打断 | P95 ≤50 ms | 真实 REST、Pi、crun、Guest，每组 24 次，V10 8.347 ms、V12 27.996 ms，进程树退场 | PASS |
 | 满载控制 API | ≥500k 实收 PPS 且 CPU 满额，P99 ≤15 ms | 32 个独立接收端合计 190,547.2 PPS，网桥 195,249.4 帧/s。CPU/配额 0.9997，930 个 HTTP 调用 P99 1.227 ms | FAIL |
-| 二进制与空载 | daemon ≤35 MB、guest <2.5 MB、CLI <4 MB、RSS ≤40 MB | daemon 12,810,256 B，Rust/musl Guest 619,304 B，CLI 3,141,792 B，daemon RSS 11,399,168 B | PASS |
+| 二进制与空载 | daemon ≤35 MB、guest <2.5 MB、CLI <4 MB、RSS ≤40 MB | daemon 12,818,480 B，Rust/musl Guest 643,880 B，CLI 3,141,792 B，daemon RSS 11,362,304 B | PASS |
 | 凭证隔离 | 四个域真实密钥匹配 0 | Agent Box、L1、L2、L3 内，对可读文件、环境、进程命令行执行相同哨兵检查，四域 0 处匹配；退出及不可读条目另计 | PASS |
 | 模型限额 | $0.05 封顶至 ≤$0.06，429 与级联清场；真实 token 可核对 | TLS 付费夹具 $0.040、下一笔 429。实际 Pi/crun 40,960 token、预留归零、exit 137，加额 IDLE。PVE 外部免费模型回执 1,510 token | PASS |
 | virtio-fs 路径 | 导出目录外读取被拒 | 两种 VM 的正向文件测试、外部哨兵、只读源/可写产物通过。恢复保留说明与私有会话的绑定 | PASS |
 | XFS | 4 GiB 与 250,000 inode 硬限 | 实际 XFS 达限返回 ENOSPC，单次实建 249,994 个空文件。另测近额两个 10 MiB 版本在 16 MiB 项目限额内切换与 SIGKILL 回退 | PASS |
 | 网络边界 | offline、mesh、pull 无泄漏 | 同任务 mesh 连通，offline 拒绝，非白名单 GET/POST 拒绝。负载窗口 conntrack 0→0，默认上联 0 个 mesh 包 | PASS |
-| 故障半径 | Agent 和控制域 CPU/内存均 <2% | V10 的 PID/OOM 窗口控制内存 1.974%/0.729%；V18 OOM 1.759%，V19 OOM 3.600%。四次内核 OOM kill、旁路节点存活、任务 RUNNING | FAIL |
-| 流式 UI | ≥60 FPS，长任务 0，CLS 0 | 1440×900，实送约 203 行/s、81 token/s、1.14 Hz。60.0023、58.8605、58.7176 FPS；分别 0、87、53 ms 最大长任务；三组 CLS 均 0。托管 Chromium 60.0026 FPS、0 长任务、CLS 0；本地发布构建复跑 59.4312 FPS、0 长任务、CLS 0 | FAIL |
-| 八种 UI 状态 | 八态及键盘路径真实渲染 | Chromium 八个状态截图，真实 daemon 登录、建任务、持久化、实时重放、注销；WebGL 和 Canvas 降级分别验证 | PASS |
+| 故障半径 | Agent 和控制域 CPU/内存均 <2% | V10 的 PID/OOM 窗口控制内存 1.974%/0.729%；V18 OOM 1.759%，V19 OOM 3.600%，W22 OOM 2.479%。四次内核 OOM kill、旁路节点存活、任务 RUNNING | FAIL |
+| 流式 UI | ≥60 FPS，长任务 0，CLS 0 | 1440×900，实送约 203 行/s、81 token/s、1.14 Hz。60.0023、58.8605、58.7176 FPS；分别 0、87、53 ms 最大长任务；三组 CLS 均 0。托管 Chromium 60.0026 FPS、0 长任务、CLS 0；本地发布构建两次 59.4312 与 60.0026 FPS，均 0 长任务、CLS 0 | FAIL |
+| 八种 UI 状态 | 八态及键盘路径真实渲染 | Chromium 八个状态截图，真实 daemon 登录、建任务、持久化、实时重放、129 条历史跨页、热切配置、终端错误反馈、注销后旧 cookie 401；WebGL 和 Canvas 降级分别验证 | PASS |
 
 ## 可复现的同机比较
 
@@ -35,6 +35,10 @@
 | 节点 CPU、内存用量 | 7,982 | 1,374 | 5.81× |
 | SQLite 持久化 64 事件 | 204,946 | 51,906 | 3.95× |
 | 节点 PSS | 103,551 | 73,078 | 1.42× |
+| 已鉴权单任务状态 GET，外部 Agent/MCP 的轮询接口 | 11,212 | 1,664 | 6.74× |
+| Rust Guest 真实 ping，含 Python 客户端、连接建立与响应解析 | 99,963 | 50,215 | 1.99× |
+
+单任务状态行单独以第三阶段首个主线提交 `73dcaf3` 为基线，七对交替运行，每对各 30,000 次。Rust Guest 行使用同机、独立进程与真实 musl 二进制，每组 2,000 次完整 RPC。缓存只提供已提交的公开状态视图。任一任务或账单修改均使旧视图失效。
 
 ## 原始运行与复验
 
@@ -45,6 +49,8 @@
 - [64 个计算节点、网桥隔离、PID/OOM 旁路存活](https://github.com/AI4Tuffy/sbox/actions/runs/47194749856) · [真实内核 nftables 与 XFS 语义](https://github.com/AI4Tuffy/sbox/actions/runs/47194787080)。
 - [V18 空闲页与进程回收](https://github.com/AI4Tuffy/sbox/actions/runs/47199098519) · [V19 同机两种 RAM 的完整 REST 与 1 GiB EROFS](https://github.com/AI4Tuffy/sbox/actions/runs/47199432491)。
 - [托管 Chromium 全部断言](https://github.com/AI4Tuffy/sbox/actions/runs/47201025003) · [64 个真实接口上的 ifindex 与安全撤销](https://github.com/AI4Tuffy/sbox/actions/runs/47201223155)。
+- [新旧快照双向与多节点拒绝恢复、L3 私有 GDB、三种恢复路径](https://github.com/AI4Tuffy/sbox/actions/runs/47201020923) · [真实新任务终端零模型费用与 40,993 字节日志续读](https://github.com/AI4Tuffy/sbox/actions/runs/47201025115)。
+- [尺寸优化保护内核同机比较](https://github.com/AI4Tuffy/sbox/actions/runs/47200407649) · [接口索引与实际单 CPU 满载](https://github.com/AI4Tuffy/sbox/actions/runs/47203237780)。
 - [浏览器截图与逐帧指标](../web/evidence/) · [8,192 条历史和 512 个快照](history-updated.json) · [字节级重放](byte-replay.json)。
 
 在已配置的主机上，从仓库执行以下命令。物理验收每次创建独立任务及私有流量，不需要供应商密钥。原生产模型单据保存在 PVE 报告中。

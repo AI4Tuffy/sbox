@@ -399,18 +399,21 @@ run_workloads() {
         if [[ $vm_ready == true && $pi_status == 0 ]]; then
             # Separate tasks and daemons on the same runner. Include identical
             # REST, RAM, filesystem, Pi, rejection and crash checks in each run.
-            local mode file_ram unplug
+            local mode file_ram unplug browser chrome
+            chrome=$(command -v google-chrome || command -v chromium || command -v chromium-browser || printf 'unavailable')
             for mode in anonymous xfs unplug; do
                 file_ram=0
                 unplug=0
+                browser=''
                 case $mode in
                     anonymous) label=pi-checkpoints ;;
                     xfs) label=pi-checkpoints-xfs; file_ram=1 ;;
-                    unplug) label=pi-checkpoints-unplug; unplug=1 ;;
+                    unplug) label=pi-checkpoints-unplug; unplug=1; browser=$chrome ;;
                 esac
                 printf 'Measuring full Pi restore mode=%s, file RAM=%s, legacy unplug=%s\n' "$mode" "$file_ram" "$unplug"
                 run_hosted_gate "$label" sudo -n env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 \
                     "${runtime[@]}" "SBOX_QUALIFY_CONTROL_SLICE=$agent_slice" "SBOX_CHV_FILE_RAM=$file_ram" "SBOX_CHV_UNPLUG_FS=$unplug" \
+                    "SBOX_QUALIFY_PI_BROWSER=$browser" "SBOX_QUALIFY_NODE=$(command -v node)" "SBOX_QUALIFY_BROWSER_EVIDENCE=$evidence" \
                     timeout --signal=INT --kill-after=30s 8m python3 "$repo/scripts/verify-pi-checkpoints.py"
             done
         else

@@ -8,62 +8,53 @@
     "logLines": 1420,
     "tokens": 568,
     "telemetry": 8,
-    "elapsedMs": 7002.043254
+    "elapsedMs": 7002.133754
   },
-  "frames": 417,
-  "fps": 59.43116941969177,
+  "frames": 421,
+  "fps": 60.00257153878023,
   "frameP95Ms": 16.700000000000728,
-  "maxFrameMs": 50.100000000000364,
-  "interruptedFrames": [
-    {
-      "atMs": 2149.8939999999993,
-      "gapMs": 50.100000000000364
-    },
-    {
-      "atMs": 6249.793999999999,
-      "gapMs": 50
-    }
-  ],
+  "maxFrameMs": 16.80000000000109,
+  "interruptedFrames": [],
   "interactions": [
     {
-      "atMs": 786.4939999999997,
+      "atMs": 791.3000000029806,
       "type": "click"
     },
     {
-      "atMs": 837.1939999992546,
+      "atMs": 853.7000000014905,
       "type": "wheel"
     },
     {
-      "atMs": 905.3939999985096,
+      "atMs": 938.4000000007454,
       "type": "click"
     },
     {
-      "atMs": 909.9939999999997,
+      "atMs": 941.7000000014905,
       "type": "keydown",
       "key": "Alt"
     },
     {
-      "atMs": 910.8939999985096,
+      "atMs": 942.2000000014905,
       "type": "keydown",
       "key": "2"
     },
     {
-      "atMs": 1274.4939999999997,
+      "atMs": 1302.2000000014905,
       "type": "keydown",
       "key": "Alt"
     },
     {
-      "atMs": 1275.1939999992546,
+      "atMs": 1302.8000000029806,
       "type": "keydown",
       "key": "3"
     },
     {
-      "atMs": 1634.6939999992546,
+      "atMs": 1662.2000000014905,
       "type": "keydown",
       "key": "Alt"
     },
     {
-      "atMs": 1635.2940000007447,
+      "atMs": 1663.1000000000004,
       "type": "keydown",
       "key": "1"
     }
@@ -72,32 +63,14 @@
   "maxLongTaskMs": 0,
   "cls": 0,
   "shiftSources": [],
-  "slowRendering": [
-    {
-      "atMs": 2138.9939999999997,
-      "duration": 58.399999998509884,
-      "blocking": 0,
-      "scripts": [
-        {
-          "invoker": "DIV.onscroll",
-          "duration": 7.200000002980232
-        }
-      ]
-    },
-    {
-      "atMs": 6240.0939999977645,
-      "duration": 57.30000000074506,
-      "blocking": 0,
-      "scripts": []
-    }
-  ],
+  "slowRendering": [],
   "observedRates": {
-    "logLinesPerSecond": 202.7979474689489,
-    "tokensPerSecond": 81.11917898757956,
-    "telemetryPerSecond": 1.1425236477123881
+    "logLinesPerSecond": 202.795326380165,
+    "tokensPerSecond": 81.11813055206599,
+    "telemetryPerSecond": 1.1425088810150141
   },
   "gates": {
-    "fps": false,
+    "fps": true,
     "longTasks": true,
     "cls": true
   },
