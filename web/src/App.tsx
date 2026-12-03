@@ -259,10 +259,16 @@ function TaskView({ task, view, linkedSnapshot, navigate, dialog, close, complet
   const tokensReached = tokenLimit > 0 && (task.used_tokens ?? 0) + (task.estimated_tokens ?? 0) >= tokenLimit
   const costReached = usdLimit > 0 && (spend ?? task.spent_usd ?? 0) >= usdLimit
   const reached = budgetHit || state === 'PAUSED' || costReached || tokensReached
-  const tokenIncrement = Math.min(100000, maxTokenLimit - tokenLimit)
-  const usdIncrement = Math.min(1, Math.round((maxUsdLimit - usdLimit) * 100) / 100)
-  const canAddTokens = reached && tokenLimit > 0 && tokenIncrement > 0 && (!costReached || tokensReached)
-  const canAddUsd = usdBudgets && reached && usdLimit > 0 && usdIncrement > 0 && (!tokensReached || costReached)
+  const blocked = state === 'PAUSED' ? task.blocked_reservation : undefined
+  const availableTokens = Math.max(0, tokenLimit - (task.used_tokens ?? 0) - (task.estimated_tokens ?? 0) - (task.reserved_tokens ?? 0))
+  const availableUsd = Math.max(0, usdLimit - (spend ?? task.spent_usd ?? 0) - (task.reserved_usd ?? 0))
+  const tokenShortfall = blocked ? Math.max(0, blocked.tokens - availableTokens) : 0
+  const usdShortfall = blocked && usdLimit > 0 ? Math.max(0, Math.ceil(((blocked.usd ?? 0) - availableUsd) * 100 - 1e-8) / 100) : 0
+  const resumeFunded = !!blocked && !tokensReached && !costReached && !tokenShortfall && !usdShortfall
+  const tokenIncrement = Math.min(tokenShortfall || 100000, maxTokenLimit - tokenLimit)
+  const usdIncrement = Math.min(usdShortfall || 1, Math.round((maxUsdLimit - usdLimit) * 100) / 100)
+  const canAddTokens = reached && tokenLimit > 0 && tokenIncrement > 0 && (blocked ? tokenShortfall > 0 : !costReached || tokensReached)
+  const canAddUsd = usdBudgets && reached && usdLimit > 0 && usdIncrement > 0 && (blocked ? usdShortfall > 0 : !tokensReached || costReached)
   useLayoutEffect(() => {
     mounted.current = true
     return () => { mounted.current = false }
@@ -316,12 +322,12 @@ function TaskView({ task, view, linkedSnapshot, navigate, dialog, close, complet
     settings.current = { interrupt, send }
     return () => { settings.current = {} }
   })
-  const config = (body: Partial<Pick<Task, 'network' | 'engine' | 'budget_usd' | 'token_limit'>>) => {
+  const config = (body: Partial<Pick<Task, 'network' | 'engine' | 'budget_usd' | 'token_limit'>> & { resume?: boolean }) => {
     void action('configuration', async () => {
       const response = await write(taskPath(taskId), body, 'PATCH')
       const updated = response.status === 204 ? await json<Task>(taskPath(taskId)) : await response.json() as Task
       onUpdate(updated)
-      const changedLimit = body.budget_usd !== undefined || body.token_limit !== undefined
+      const changedLimit = body.resume || body.budget_usd !== undefined || body.token_limit !== undefined
       const replenished = changedLimit && reached && updated.state === 'IDLE'
       if (changedLimit && updated.state !== 'PAUSED') feed.setState({ budgetHit: false, spent: updated.spent_usd ?? 0, state: updated.state })
       if (!mounted.current) return
@@ -358,6 +364,7 @@ function TaskView({ task, view, linkedSnapshot, navigate, dialog, close, complet
       <div className="input-shell">
         <textarea ref={composer} aria-label="Message agent" placeholder="Message agent…" rows={1} value={draft} onChange={(event) => setDraft(event.target.value)} />
         <button className="icon-button send" aria-label="Send message" title="Send message (Ctrl+Enter)" type="submit" disabled={!draft.trim() || !!pending || reached || state === 'INTERRUPTING'}><ArrowUp size={16} /></button>
+        {resumeFunded && <button type="button" className="button replenish" disabled={!!pending} onClick={() => config({ resume: true })}>Resume</button>}
         {canAddTokens && <button type="button" className="button replenish numeric" disabled={!!pending} onClick={() => config({ token_limit: tokenLimit + tokenIncrement })}>+{tokenIncrement.toLocaleString()} tokens</button>}
         {canAddUsd && <button type="button" className="button replenish numeric" disabled={!!pending} onClick={() => config({ budget_usd: Math.round((usdLimit + usdIncrement) * 100) / 100 })}>+{money(usdIncrement)}</button>}
         <button type="button" className="button danger interrupt" disabled={state !== 'RUNNING' || pending === 'interrupt'} onClick={interrupt}><Square size={11} /> {pending === 'interrupt' || state === 'INTERRUPTING' ? 'Interrupting…' : 'Interrupt'} <Shortcut>Esc</Shortcut></button>

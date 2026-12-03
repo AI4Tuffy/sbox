@@ -40,7 +40,7 @@ func TestReservationSurvivesCrashAndSerializesConcurrentRequests(t *testing.T) {
 		t.Fatal(successes.Load())
 	}
 	events, e := s.Events("one", 0)
-	if e != nil || len(events) != 6 {
+	if e != nil || len(events) != 7 {
 		t.Fatalf("events=%d err=%v", len(events), e)
 	}
 	for i := 1; i < len(events); i++ {
@@ -60,7 +60,7 @@ func TestReservationSurvivesCrashAndSerializesConcurrentRequests(t *testing.T) {
 		t.Fatal(e)
 	}
 	v, e := s.Get("one")
-	if e != nil || v.Held != 0 || v.Spent != .05 || v.HeldTokens != 0 || v.UsedTokens != 0 || v.EstimatedTokens != 500 || v.State != "FAILED" {
+	if e != nil || v.Blocked == nil || *v.Blocked != (Reservation{Tokens: 100, USD: .01}) || v.Held != 0 || v.Spent != .05 || v.HeldTokens != 0 || v.UsedTokens != 0 || v.EstimatedTokens != 500 || v.State != "FAILED" {
 		t.Fatalf("%+v %v", v, e)
 	}
 }

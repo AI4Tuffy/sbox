@@ -49,8 +49,13 @@ def verify_lab(task, names):
     if (set(links) != ports | {"lo", "br-lab"} or links["br-lab"].get("linkinfo", {}).get("info_kind") != "bridge" or
             any(links[port].get("master") != "br-lab" or links[port].get("linkinfo", {}).get("info_kind") != "veth" for port in ports)):
         raise RuntimeError("traffic fixture requires an isolated bridge with only its expected task ports")
+    forwarding = json.loads(subprocess.check_output(["ip", "netns", "exec", bridge, "bridge", "-j", "fdb", "show", "br", "br-lab"]))
+    permanent = {(entry.get("mac"), entry.get("ifname", entry.get("dev"))) for entry in forwarding
+                 if entry.get("state") in ("static", "permanent") or "static" in entry.get("flags", [])}
     endpoints = {}
     for index, name in enumerate(names, 2):
+        if (f"02:82:00:00:00:{index:02x}", f"port{index}") not in permanent:
+            raise RuntimeError(f"missing static forwarding entry for mesh port {index}: {forwarding[:4]}")
         namespace = identity(task, name, "netns")
         address = f"10.82.0.{index}"
         interfaces = {link["ifname"]: link for link in namespace_data(namespace, "-d", "link", "show")}
@@ -388,6 +393,7 @@ def exercise(data, runtime, model, gate, trace_go_gc):
             print(f"MEASURE warming the live Pi and daemon for {ISOLATION_WARMUP_SECONDS} s before isolation windows", flush=True)
             time.sleep(ISOLATION_WARMUP_SECONDS)
             if gate in {"all", "pid-limit"}:
+                observer_env["SBOX_OBSERVE_EVENT"] = "pid_limit"
                 command = ["true"]
                 reference_window(command, 3)
                 with subprocess.Popen(observer_args, env=observer_env,

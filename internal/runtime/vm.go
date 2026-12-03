@@ -39,6 +39,7 @@ func chvClient(socket string) *http.Client {
 type virtualMachine struct {
 	log              io.Writer
 	current          atomic.Pointer[chvInstance]
+	standbyDisabled  bool         // A spare VMM exceeded the aggregate idle PSS budget.
 	standby          *chvInstance // Empty VMM, accessed only under the node transition lock.
 	node             *Node
 	socket, fsSocket string
@@ -81,7 +82,14 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 		vm.fsGroup = filepath.Join(primaryGroup, "virtiofs")
 	}
 	n.vm = vm
-	n.diagnostics.onPanic = func() { n.fail(errors.New("guest kernel panicked")) }
+	n.diagnostics.onPanic = func() {
+		failure := errors.New("guest kernel panicked")
+		if n.spec.traceBoot {
+			n.failAfterSerialDrain(failure, 30*time.Millisecond)
+			return
+		}
+		n.fail(failure)
+	}
 	// The filesystem server only needs the prepared workspace and cgroup.
 	// It can enter its private namespaces while the host provisions the TAP.
 	var ram string
@@ -115,7 +123,7 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 	}
 	cmdline := "console=ttyS0 quiet devtmpfs.mount=0 root=/dev/pmem0 rootfstype=erofs rootflags=dax=always rootwait ro init=/sbin/sbox-guest panic=-1 pci=realloc"
 	if n.spec.traceBoot {
-		cmdline += " initcall_debug printk.time=1 sbox.trace=1"
+		cmdline += " initcall_debug loglevel=5 printk.time=1 sbox.trace=1"
 	}
 	if n.network != nil {
 		networkArgs, err := guestNetworkArgs(c.BaseImage, n.network.addr)
@@ -132,7 +140,7 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 		vm.current.Store(&chvInstance{diagnostic: vm.log.(*candidateLog), group: primaryGroup, socket: vm.socket, vsock: vhost, client: vm.client, ramFile: ram})
 		n.transport = func(ctx context.Context) (net.Conn, error) { return dialCHV(dialUnix(vm.current.Load().vsock))(ctx) }
 		args := []string{"--api-socket", "path=" + vm.socket, "--kernel", c.Kernel, "--cmdline", cmdline,
-			"--cpus", "boot=1", "--serial", "tty", "--console", "off",
+			"--cpus", "boot=1", "--balloon", "size=0,free_page_reporting=on", "--serial", "tty", "--console", "off",
 			"--pmem", "file=" + c.BaseImage + ",discard_writes=on,id=base", "--vsock", fmt.Sprintf("cid=%d,socket=%s", cid, vhost),
 			"--fs", "tag=workspace,id=workspace,socket=" + vm.fsSocket + ",num_queues=1,queue_size=128"}
 		if ram == "" {

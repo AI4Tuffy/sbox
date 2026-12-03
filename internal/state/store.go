@@ -27,21 +27,26 @@ type Node struct {
 	State          string `json:"state"`
 	PSS            *int64 `json:"pss_bytes,omitempty"`
 }
+type Reservation struct {
+	Tokens int64   `json:"tokens"`
+	USD    float64 `json:"usd,omitempty"`
+}
 type Task struct {
-	ID              string  `json:"id"`
-	Name            string  `json:"name"`
-	State           string  `json:"state"`
-	Engine          string  `json:"engine"`
-	Network         string  `json:"network"`
-	Budget          float64 `json:"budget_usd,omitempty"`
-	Spent           float64 `json:"spent_usd,omitempty"`
-	Held            float64 `json:"reserved_usd,omitempty"`
-	TokenLimit      int64   `json:"token_limit"`
-	UsedTokens      int64   `json:"used_tokens"`
-	HeldTokens      int64   `json:"reserved_tokens,omitempty"`
-	EstimatedTokens int64   `json:"estimated_tokens,omitempty"`
-	Nodes           []Node  `json:"nodes"`
-	Branch          string  `json:"snapshot_id,omitempty"`
+	Blocked         *Reservation `json:"blocked_reservation,omitempty"`
+	ID              string       `json:"id"`
+	Name            string       `json:"name"`
+	State           string       `json:"state"`
+	Engine          string       `json:"engine"`
+	Network         string       `json:"network"`
+	Budget          float64      `json:"budget_usd,omitempty"`
+	Spent           float64      `json:"spent_usd,omitempty"`
+	Held            float64      `json:"reserved_usd,omitempty"`
+	TokenLimit      int64        `json:"token_limit"`
+	UsedTokens      int64        `json:"used_tokens"`
+	HeldTokens      int64        `json:"reserved_tokens,omitempty"`
+	EstimatedTokens int64        `json:"estimated_tokens,omitempty"`
+	Nodes           []Node       `json:"nodes"`
+	Branch          string       `json:"snapshot_id,omitempty"`
 }
 type PendingEvent struct {
 	Kind string
@@ -465,22 +470,43 @@ type Usage struct{ Tokens, NUSD int64 }
 
 func (a Usage) Sub(b Usage) Usage { return Usage{Tokens: a.Tokens - b.Tokens, NUSD: a.NUSD - b.NUSD} }
 
+func (t Task) canReserve(worst Usage) bool {
+	return (t.TokenLimit == 0 || t.TokenLimit-t.AccountedTokens()-t.HeldTokens >= worst.Tokens) &&
+		(t.Budget == 0 || units(t.Budget)-units(t.Spent)-units(t.Held) >= worst.NUSD)
+}
+
+// A concurrent in-flight request may release its reservation after a budget
+// stop. In that case the task can resume safely without increasing its limit.
+func (t Task) CanResumeBudget() bool {
+	return !t.Exhausted() && (t.Blocked == nil || t.canReserve(Usage{Tokens: t.Blocked.Tokens, NUSD: units(t.Blocked.USD)}))
+}
+
 func (s *Store) Reserve(id string, worst Usage) error {
-	return s.Update(id, "task.updated", func(t *Task) error {
+	denied := false
+	err := s.Update(id, "task.updated", func(t *Task) error {
 		if worst.NUSD < 0 || worst.Tokens < 0 {
 			return errors.New("invalid reservation")
 		}
 		if t.State != "RUNNING" {
 			return ErrTaskInactive
 		}
-		if t.TokenLimit > 0 && t.TokenLimit-t.AccountedTokens()-t.HeldTokens < worst.Tokens ||
-			t.Budget > 0 && units(t.Budget)-units(t.Spent)-units(t.Held) < worst.NUSD {
-			return ErrBudget
+		if !t.canReserve(worst) {
+			need := Reservation{Tokens: worst.Tokens, USD: dollars(worst.NUSD)}
+			if t.Blocked != nil && *t.Blocked == need {
+				return ErrBudget
+			}
+			t.Blocked, denied = &need, true
+			return nil
 		}
+		t.Blocked = nil
 		t.Held = dollars(units(t.Held) + worst.NUSD)
 		t.HeldTokens += worst.Tokens
 		return nil
 	})
+	if err == nil && denied {
+		return ErrBudget
+	}
+	return err
 }
 
 // A missing or contradictory receipt is recorded beside the conservative

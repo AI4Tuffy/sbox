@@ -9,7 +9,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
 	"syscall"
+	"time"
 )
 
 const (
@@ -152,4 +156,44 @@ func stageGuestMemory(config map[string]json.RawMessage, source, dir string) (st
 		return "", errors.Join(err, retireRAM(path))
 	}
 	return path, nil
+}
+
+// Version 54 cannot install page-fault handling for a vhost-user device.
+// Check both ends before using demand-paged shared guest RAM, including when
+// virtio-fs will be hotplugged after vm.restore on the new VMM.
+func (m *Manager) checkDemandPaging() error {
+	if !m.cfg.DemandPaging {
+		return nil
+	}
+	m.pagingCheck.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		raw, err := outputCommand(ctx, m.cfg.CloudHypervisor, "--version")
+		if err != nil {
+			m.pagingError = err
+			return
+		}
+		major := 0
+		for _, field := range strings.Fields(string(raw)) {
+			if strings.HasPrefix(field, "v") {
+				n, _, _ := strings.Cut(field[1:], ".")
+				major, _ = strconv.Atoi(n)
+				break
+			}
+		}
+		if major < 55 {
+			m.pagingError = errors.New("demand-paged shared memory requires Cloud Hypervisor 55+")
+			return
+		}
+		raw, err = outputCommand(ctx, m.cfg.Virtiofsd, "--print-capabilities")
+		if err != nil {
+			m.pagingError = err
+			return
+		}
+		var capabilities struct{ Features []string }
+		if json.Unmarshal(raw, &capabilities) != nil || !slices.Contains(capabilities.Features, "migrate-postcopy") {
+			m.pagingError = errors.New("demand-paged shared memory requires virtiofsd postcopy support")
+		}
+	})
+	return m.pagingError
 }

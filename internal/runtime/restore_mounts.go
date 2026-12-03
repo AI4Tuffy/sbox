@@ -114,11 +114,27 @@ func (j *restoreJournal) inspectWorkspaceMounts(tree *restoreSessionTree) error 
 	if !j.AgentMounts {
 		return nil
 	}
-	if only, err := hasOnlyAgentMounts(filepath.Join(workspace, agentMetadataDir), []string{agentSessionsDir}); err != nil || !only {
+	metadata := filepath.Join(workspace, agentMetadataDir)
+	if err := requireSnapshotEntry(metadata, os.ModeDir); err != nil {
+		return err
+	}
+	if only, err := hasOnlyAgentMounts(metadata, []string{agentSessionsDir}); err != nil || !only {
 		return errors.Join(err, errors.New("workspace metadata entries remain before the project switch"))
 	}
+	return j.inspectAgentMountAnchors(tree)
+}
+
+func (j *restoreJournal) inspectAgentMountAnchors(tree *restoreSessionTree) error {
+	if !j.AgentMounts {
+		return nil
+	}
+	workspace := j.files.workspace
 	if err := validateAgentMounts(workspace); err != nil {
 		return err
+	}
+	metadata := filepath.Join(workspace, agentMetadataDir)
+	if only, err := hasOnlyAgentMounts(filepath.Join(metadata, agentSessionsDir), nil); err != nil || !only {
+		return errors.Join(err, errors.New("agent session mount placeholder is not empty"))
 	}
 	base, err := os.Stat(workspace)
 	if err != nil {

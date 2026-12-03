@@ -15,6 +15,8 @@ export type Task = TaskConfig & {
   spent_usd?: number
   used_tokens?: number
   estimated_tokens?: number
+  reserved_usd?: number
+  blocked_reservation?: { tokens: number; usd?: number }
   reserved_tokens?: number
   nodes: Node[]
 }

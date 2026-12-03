@@ -7,6 +7,30 @@ import (
 	"testing"
 )
 
+func TestRestoreMountProjectRejectsLinkedInstructionAnchor(t *testing.T) {
+	workspace := makeFixtureDir(t, filepath.Join(t.TempDir(), "workspace"))
+	writeAgentMountFixture(t, workspace)
+	if err := os.Remove(filepath.Join(workspace, agentMetadataDir, agentSessionsDir, "anchor")); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(workspace, "ordinary-file")
+	if err := os.Link(filepath.Join(workspace, piInstructions), alias); err != nil {
+		t.Fatal(err)
+	}
+	j, err := beginRestore(workspace, interruptedRestoreID, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tree restoreSessionTree
+	if err := j.inspectAgentMountAnchors(&tree); err == nil {
+		t.Fatal("quota preparation admitted an instruction inode with a second reference")
+	}
+	assertRestoreContent(t, alias, "first agent instructions anchor")
+	if j.Phase != restorePreparing {
+		t.Fatalf("preflight allowed a workspace cut: %s", j.Phase)
+	}
+}
+
 func TestRestoreProjectRejectsExternalPiHardlink(t *testing.T) {
 	root := t.TempDir()
 	sessions := makeFixtureDir(t, filepath.Join(root, "agent-sessions"))

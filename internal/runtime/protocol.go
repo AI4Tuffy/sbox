@@ -65,6 +65,11 @@ func guestLine(conn io.Reader) ([]byte, error) {
 
 func (n *Node) request(ctx context.Context, message request) (Result, error) {
 	var result Result
+	select {
+	case <-n.done:
+		return result, errors.Join(errors.New("guest is unavailable"), n.Err())
+	default:
+	}
 	body, err := json.Marshal(message)
 	if err != nil {
 		return result, err
