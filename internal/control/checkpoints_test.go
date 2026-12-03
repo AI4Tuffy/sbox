@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -138,9 +139,17 @@ func TestRealPiCompletedTurnMatchesArchivedLeaf(t *testing.T) {
 	if pi == "" {
 		t.Skip("SBOX_PI_BIN is required for the real Pi protocol check")
 	}
+	const originalPrompt = "Return a short confirmation."
+	const restartPrompt = "Confirm the restored conversation."
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/messages" || r.Header.Get("x-api-key") != "test-task-token" {
 			t.Error("unexpected request from Pi")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		if err != nil || strings.Contains(string(body), restartPrompt) && !strings.Contains(string(body), originalPrompt) {
+			t.Error("restarted Pi did not send the archived conversation in its provider request")
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -173,7 +182,7 @@ func TestRealPiCompletedTurnMatchesArchivedLeaf(t *testing.T) {
 		for range s.Events() {
 		}
 	}()
-	if err := s.Prompt("Return a short confirmation."); err != nil {
+	if err := s.Prompt(originalPrompt); err != nil {
 		t.Fatal(err)
 	}
 	for {
@@ -230,6 +239,9 @@ func TestRealPiCompletedTurnMatchesArchivedLeaf(t *testing.T) {
 				t.Fatalf("published Pi fork lost the archived leaf: %q %v", actual, err)
 			}
 			t.Log("real Pi cloned inside the staged directory and reopened the synced canonical fork")
+			if err := dir.RemoveAll(stage); err != nil {
+				t.Fatal(err)
+			}
 			later := time.Now().Add(time.Minute)
 			if err := os.Chtimes(path, later, later); err != nil {
 				t.Fatal(err)
@@ -252,8 +264,23 @@ func TestRealPiCompletedTurnMatchesArchivedLeaf(t *testing.T) {
 			if actual, err := reopened.SessionPath(ctx); err != nil || actual != canonical {
 				t.Fatalf("restarted Pi opened %q, expected committed fork %q: %v", actual, canonical, err)
 			}
-			t.Log("real restarted Pi opened the committed fork despite the abandoned session's newer modification time")
-			return
+			if err := reopened.Prompt(restartPrompt); err != nil {
+				t.Fatal(err)
+			}
+			for {
+				select {
+				case restarted, ok := <-reopened.Events():
+					if !ok || restarted.TurnFailed {
+						t.Fatalf("restarted Pi did not complete its real provider request: %s", restarted.Data)
+					}
+					if restarted.TurnEnded {
+						t.Log("real restarted Pi resumed the committed transcript after temporary archive cleanup and despite the abandoned session's newer modification time")
+						return
+					}
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+			}
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		}

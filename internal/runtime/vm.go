@@ -39,6 +39,7 @@ func chvClient(socket string) *http.Client {
 type virtualMachine struct {
 	log              io.Writer
 	current          atomic.Pointer[chvInstance]
+	standby          *chvInstance // Empty VMM, accessed only under the node transition lock.
 	node             *Node
 	socket, fsSocket string
 	fsGroup          string
@@ -127,7 +128,8 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 	if n.spec.Level == "L2" {
 		vhost := filepath.Join(n.dir, "vsock.sock")
 		vm.client = chvClient(vm.socket)
-		vm.current.Store(&chvInstance{group: primaryGroup, socket: vm.socket, vsock: vhost, client: vm.client, ramFile: ram})
+		vm.log = &candidateLog{node: n, active: true}
+		vm.current.Store(&chvInstance{diagnostic: vm.log.(*candidateLog), group: primaryGroup, socket: vm.socket, vsock: vhost, client: vm.client, ramFile: ram})
 		n.transport = func(ctx context.Context) (net.Conn, error) { return dialCHV(vm.current.Load().vsock)(ctx) }
 		args := []string{"--api-socket", "path=" + vm.socket, "--kernel", c.Kernel, "--cmdline", cmdline,
 			"--cpus", "boot=1", "--serial", "tty", "--console", "off",
@@ -198,7 +200,10 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 			cmd = trustedCommand(c.QEMU, args...)
 		}
 	}
-	cmd.Stdout, cmd.Stderr = &n.diagnostics, &n.diagnostics
+	if vm.log == nil {
+		vm.log = &n.diagnostics
+	}
+	cmd.Stdout, cmd.Stderr = vm.log, vm.log
 	state, err := n.startInGroup(cmd, primaryGroup, false)
 	n.bootPhase("VMM launched")
 	if cur := vm.current.Load(); err == nil && cur != nil {
@@ -272,29 +277,60 @@ func (v *virtualMachine) delete(ctx context.Context) error {
 
 func dialCHV(path string) func(context.Context) (net.Conn, error) {
 	return func(ctx context.Context) (net.Conn, error) {
-		conn, err := dialUnix(path)(ctx)
-		if err != nil {
-			return nil, err
+		conn, err := connectCHV(ctx, path)
+		if !chvConnectionInterrupted(err) {
+			return conn, err
 		}
-		deadline, ok := ctx.Deadline()
-		if !ok {
-			deadline = time.Now().Add(2 * time.Second)
-		}
-		if err = conn.SetDeadline(deadline); err == nil {
-			if _, err = io.WriteString(conn, "CONNECT 1024\n"); err == nil {
-				var connected net.Conn
-				connected, err = readCHVHandshake(conn)
-				if err == nil {
-					err = connected.SetDeadline(time.Time{})
-					if err == nil {
-						return connected, nil
-					}
+		// A parked or replaced VMM can drop a connection in its vsock
+		// handshake. Only CONNECT has been sent at this boundary, so retry
+		// within a short deadline before allowing an application request.
+		retry, cancel := context.WithTimeout(ctx, 40*time.Millisecond)
+		defer cancel()
+		ticker := time.NewTicker(2 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-retry.Done():
+				return nil, err
+			case <-ticker.C:
+				conn, err = connectCHV(retry, path)
+				if !chvConnectionInterrupted(err) {
+					return conn, err
 				}
 			}
 		}
-		conn.Close()
+	}
+}
+
+func chvConnectionInterrupted(err error) bool {
+	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, io.EOF)
+}
+
+func connectCHV(ctx context.Context, path string) (connected net.Conn, err error) {
+	conn, err := dialUnix(path)(ctx)
+	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if err != nil {
+			conn.Close()
+		}
+	}()
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(2 * time.Second)
+	}
+	if err = conn.SetDeadline(deadline); err != nil {
+		return nil, err
+	}
+	if _, err = io.WriteString(conn, "CONNECT 1024\n"); err != nil {
+		return nil, err
+	}
+	if connected, err = readCHVHandshake(conn); err != nil {
+		return nil, err
+	}
+	return connected, connected.SetDeadline(time.Time{})
 }
 
 type prefixedConn struct {

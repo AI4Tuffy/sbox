@@ -39,6 +39,8 @@ sudo env SBOX_HARDWARE_DIR=/var/lib/sbox SBOX_NETWORK_ENABLED=1 \
 
 The verifier calls the runtime start, exec, cancel, snapshot, restore, and quota paths. It uses transient task IDs, isolated workspaces, bounded commands and explicit cleanup. The optional DAX run requires an operator-prepared 1 GiB file inside the runtime EROFS image. Use a dedicated host when measuring `MemAvailable`. The verifier exits with code 2 when prerequisites block a gate. The workbench acceptance script covers the HTTP, agent and browser layers.
 
+The boot profile checks the live guest’s KASLR flag. To time a matching legacy PVH ELF alongside the production bzImage, pass its path with `SBOX_HARDWARE_L2_PVH_ELF`. When qualifying a legacy PVH ELF as the primary kernel, `SBOX_HARDWARE_EXPECT_KASLR=false` explicitly grades its disabled state.
+
 Upstream references
 
 - [Cloud Hypervisor API and VSOCK](https://github.com/cloud-hypervisor/cloud-hypervisor/tree/main/docs)

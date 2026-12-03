@@ -434,11 +434,12 @@ func (j *restoreJournal) finishPi(committed bool) error {
 		if !entry.Mode().IsRegular() {
 			return errors.New("committed Pi session is not a regular file")
 		}
-		return nil
-	}
-	if err := root.Remove(final); err != nil && !errors.Is(err, os.ErrNotExist) {
+	} else if err := root.Remove(final); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	// Pi's native fork has its own complete transcript. The immutable
+	// snapshot already holds the original, so release the temporary copy
+	// from the live workspace project's quota after either outcome.
 	if err := root.RemoveAll(staging); err != nil {
 		return err
 	}

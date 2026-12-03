@@ -113,9 +113,18 @@ def observe_mesh_uplinks(bridge):
                     p.wait()
                 p.stderr.close()
             stack.callback(stop, process)
-            ready, _, _ = select.select([process.stderr], [], [], 5)
-            if not ready or "listening on" not in process.stderr.readline():
-                raise RuntimeError(f"default uplink capture did not arm on {dev}")
+            deadline = time.monotonic() + 5
+            startup = bytearray()
+            while b"listening on " not in startup:
+                left = deadline - time.monotonic()
+                if left <= 0 or len(startup) >= 4096 or not select.select([process.stderr], [], [], left)[0]:
+                    break
+                chunk = os.read(process.stderr.fileno(), 1024)
+                if not chunk:
+                    break
+                startup.extend(chunk)
+            if b"listening on " not in startup:
+                raise RuntimeError(f"default uplink capture did not arm on {dev}: {startup.decode(errors='replace').strip()}")
             captures.append((dev, process))
         initial = tracked()
         yield

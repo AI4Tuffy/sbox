@@ -125,7 +125,7 @@ func killGroup(ctx context.Context, group string) error {
 	if err := os.WriteFile(filepath.Join(group, "cgroup.kill"), []byte("1"), 0); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	ticker := time.NewTicker(5 * time.Millisecond)
+	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
 	for {
 		data, err := os.ReadFile(filepath.Join(group, "cgroup.events"))
@@ -147,6 +147,11 @@ func killGroup(ctx context.Context, group string) error {
 }
 
 func removeGroupTree(group string) error {
+	if err := syscall.Rmdir(group); err == nil || errors.Is(err, syscall.ENOENT) {
+		return nil
+	} else if !errors.Is(err, syscall.ENOTEMPTY) && !errors.Is(err, syscall.EBUSY) {
+		return err
+	}
 	entries, err := os.ReadDir(group)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil

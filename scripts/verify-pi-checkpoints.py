@@ -109,7 +109,7 @@ class Fixture(http.server.BaseHTTPRequestHandler):
 
 
 @contextmanager
-def daemon(data, work, env):
+def daemon(data, work, env, crash_at_exit=False):
     token = env["SBOX_ADMIN_TOKEN"]
     binary = Path(os.environ.get("SBOX_DAEMON_BIN", REPO / "bin/sboxd")).resolve()
     slice_name = env.get("SBOX_QUALIFY_CONTROL_SLICE", Path(env.get("SBOX_AGENT_CGROUP", "/sys/fs/cgroup/sbox.slice/sbox-control.slice")).name)
@@ -117,6 +117,7 @@ def daemon(data, work, env):
     with tempfile.TemporaryFile(dir=work) as log:
         proc = subprocess.Popen(["systemd-run", "--scope", "--quiet", "--slice=" + slice_name, "--unit", unit,
                                  binary, "-listen", "127.0.0.1:0", "-data", data], env=env, stdout=log, stderr=log, umask=0o077)
+        completed = False
         try:
             deadline = time.monotonic() + 30
             while True:
@@ -142,6 +143,7 @@ def daemon(data, work, env):
                 return payload if raw else json.loads(payload) if payload else None
 
             yield request
+            completed = True
         except BaseException:
             transcript = os.pread(log.fileno(), 65536, 0).decode(errors="replace")
             if transcript:
@@ -150,7 +152,8 @@ def daemon(data, work, env):
         finally:
             try:
                 if proc.poll() is None:
-                    subprocess.run(["systemctl", "stop", unit], stdout=subprocess.DEVNULL, check=True, timeout=30)
+                    shutdown = ["kill", "--signal=SIGKILL"] if crash_at_exit and completed else ["stop"]
+                    subprocess.run(["systemctl", *shutdown, unit], stdout=subprocess.DEVNULL, check=True, timeout=30)
                 proc.wait(timeout=30)
             finally:
                 if proc.poll() is None:
@@ -227,7 +230,7 @@ def exercise(data, work, server):
                SBOX_MODEL_KEY=MODEL_KEY, SBOX_MODEL="checkpoint-fixture", SBOX_MODEL_API="anthropic-messages",
                SBOX_MODEL_INPUT_LIMIT="32768", SSL_CERT_FILE=str(work / "cert.pem"),
                SBOX_INPUT_NUSD="0", SBOX_CACHED_NUSD="0", SBOX_CACHE_WRITE_NUSD="0", SBOX_OUTPUT_NUSD="0")
-    with daemon(data, work, env) as api:
+    with daemon(data, work, env, crash_at_exit=True) as api:
         task = api("", {"name": "Pi L2 checkpoint qualification", "nodes": [{"name": "worker", "level": "L2"}]})
         route = "/" + task["id"]
         original = run_turn(api, route, server, SEED_TURN)
@@ -252,7 +255,7 @@ def exercise(data, work, server):
         used = api(route)["used_tokens"]
     with daemon(data, work, env) as api:
         restarted = api(route)
-        if restarted["state"] != "FAILED" or restarted["used_tokens"] != used:
+        if restarted["state"] != "FAILED" or restarted["used_tokens"] != used or any(node["state"] != "STOPPED" for node in restarted["nodes"]):
             raise RuntimeError("restarted daemon did not reap the previous execution domains")
         expect_file(api, route, "changed")
         check_tree(api, route, original)
@@ -261,7 +264,7 @@ def exercise(data, work, server):
         if api(route)["used_tokens"] != used:
             raise RuntimeError("cold restore altered confirmed model usage")
         run_turn(api, route, server, PROBE_TURN)
-        print(f"PASS after real daemon restart: original workspace, original guest tmpfs, original Pi provider context and unchanged usage; cold REST restore={restart_ms:.3f} ms", flush=True)
+        print(f"PASS after SIGKILL and real daemon restart: original workspace, original guest tmpfs, original Pi provider context and unchanged usage; cold REST restore={restart_ms:.3f} ms", flush=True)
     return int(p95 > 80)
 
 

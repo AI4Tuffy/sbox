@@ -159,8 +159,9 @@ func addFilesystem(ctx context.Context, v *virtualMachine) error {
 }
 
 func remountFilesystem(ctx context.Context, v *virtualMachine, tentative bool) error {
-	ticker := time.NewTicker(5 * time.Millisecond)
-	defer ticker.Stop()
+	delay := 250 * time.Microsecond
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
 	for {
 		if _, err := v.node.request(ctx, request{Op: "remount"}); err == nil && v.expectFilesystemExit(tentative) {
 			return nil
@@ -170,7 +171,9 @@ func remountFilesystem(ctx context.Context, v *virtualMachine, tentative bool) e
 			return errors.New("filesystem server exited during remount")
 		case <-ctx.Done():
 			return fmt.Errorf("workspace did not remount: %w", ctx.Err())
-		case <-ticker.C:
+		case <-timer.C:
+			delay = min(3*time.Millisecond, 2*delay)
+			timer.Reset(delay)
 		}
 	}
 }

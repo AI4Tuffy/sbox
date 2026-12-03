@@ -66,6 +66,7 @@ func TestRestoreJournalSurvivesKilledDaemon(t *testing.T) {
 			archive := filepath.Join(data, "snapshots", "task", "checkpoint")
 			assertRestoreContent(t, filepath.Join(archive, "immutable"), "original snapshot bytes")
 			assertRestoreContent(t, filepath.Join(sessions, "existing.jsonl"), "existing Pi session")
+			assertRestoreAbsent(t, filepath.Join(sessions, piStage))
 			for _, p := range []string{files.stage, journalPath(workspace), filepath.Join(filepath.Dir(archive), ".restore-vmm-"+interruptedRestoreID)} {
 				assertRestoreAbsent(t, p)
 			}
@@ -92,7 +93,6 @@ func TestRestoreJournalSurvivesKilledDaemon(t *testing.T) {
 				assertRestoreContent(t, filepath.Join(workspace, "shared"), "original")
 				assertRestoreContent(t, filepath.Join(workspace, "old-only"), "original")
 				assertRestoreAbsent(t, filepath.Join(workspace, "target-only"))
-				assertRestoreAbsent(t, filepath.Join(sessions, piStage))
 				assertRestoreAbsent(t, filepath.Join(sessions, piFinal))
 				if actual.Branch != "original" {
 					t.Fatal(actual.Branch)
