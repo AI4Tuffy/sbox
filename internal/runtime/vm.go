@@ -130,7 +130,7 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 		vm.client = chvClient(vm.socket)
 		vm.log = &candidateLog{node: n, active: true}
 		vm.current.Store(&chvInstance{diagnostic: vm.log.(*candidateLog), group: primaryGroup, socket: vm.socket, vsock: vhost, client: vm.client, ramFile: ram})
-		n.transport = func(ctx context.Context) (net.Conn, error) { return dialCHV(vm.current.Load().vsock)(ctx) }
+		n.transport = func(ctx context.Context) (net.Conn, error) { return dialCHV(dialUnix(vm.current.Load().vsock))(ctx) }
 		args := []string{"--api-socket", "path=" + vm.socket, "--kernel", c.Kernel, "--cmdline", cmdline,
 			"--cpus", "boot=1", "--serial", "tty", "--console", "off",
 			"--pmem", "file=" + c.BaseImage + ",discard_writes=on,id=base", "--vsock", fmt.Sprintf("cid=%d,socket=%s", cid, vhost),
@@ -275,9 +275,9 @@ func (v *virtualMachine) delete(ctx context.Context) error {
 	return err
 }
 
-func dialCHV(path string) func(context.Context) (net.Conn, error) {
+func dialCHV(dial func(context.Context) (net.Conn, error)) func(context.Context) (net.Conn, error) {
 	return func(ctx context.Context) (net.Conn, error) {
-		conn, err := connectCHV(ctx, path)
+		conn, err := connectCHV(ctx, dial)
 		if !chvConnectionInterrupted(err) {
 			return conn, err
 		}
@@ -293,7 +293,7 @@ func dialCHV(path string) func(context.Context) (net.Conn, error) {
 			case <-retry.Done():
 				return nil, err
 			case <-ticker.C:
-				conn, err = connectCHV(retry, path)
+				conn, err = connectCHV(retry, dial)
 				if !chvConnectionInterrupted(err) {
 					return conn, err
 				}
@@ -307,8 +307,8 @@ func chvConnectionInterrupted(err error) bool {
 		errors.Is(err, syscall.EPIPE) || errors.Is(err, io.EOF)
 }
 
-func connectCHV(ctx context.Context, path string) (connected net.Conn, err error) {
-	conn, err := dialUnix(path)(ctx)
+func connectCHV(ctx context.Context, dial func(context.Context) (net.Conn, error)) (connected net.Conn, err error) {
+	conn, err := dial(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -330,7 +330,10 @@ func connectCHV(ctx context.Context, path string) (connected net.Conn, err error
 	if connected, err = readCHVHandshake(conn); err != nil {
 		return nil, err
 	}
-	return connected, connected.SetDeadline(time.Time{})
+	if err = connected.SetDeadline(time.Time{}); err != nil {
+		return nil, err
+	}
+	return connected, nil
 }
 
 type prefixedConn struct {

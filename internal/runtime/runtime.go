@@ -85,7 +85,7 @@ type AgentSpec struct {
 
 type Manager struct {
 	netMu      sync.Mutex
-	networks   map[string]*taskNetwork
+	networks   map[string]*networkSlot
 	cfg        Config
 	mu         sync.Mutex
 	nextCID    uint32
@@ -239,6 +239,7 @@ func (m *Manager) Capabilities() map[string]string {
 }
 
 type Node struct {
+	meter          usageMeter
 	bootStart      time.Time
 	network        *link
 	spec           NodeSpec
@@ -476,13 +477,7 @@ func trustedCommand(binary string, args ...string) *exec.Cmd {
 }
 
 func processStart(group string, cmd *exec.Cmd) error {
-	fd, err := os.Open(group)
-	if err != nil {
-		return err
-	}
-	defer fd.Close()
-	cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(fd.Fd()), Pdeathsig: syscall.SIGKILL}
-	return launch.Start(cmd)
+	return (launch.Command{Cmd: cmd, Group: group}).Start()
 }
 
 type sandboxProcess struct {
@@ -583,6 +578,7 @@ func (n *Node) Stop(ctx context.Context) error {
 		}
 	}
 	n.doneOnce.Do(func() { close(n.done) })
+	n.meter.close()
 	if err := killGroup(ctx, n.group); err != nil {
 		return err
 	}

@@ -22,6 +22,40 @@ import (
 	"sbox/internal/egress"
 )
 
+// Registry access is brief. Kernel operations in unrelated network namespaces
+// may proceed independently, while each task serializes its policy changes.
+type networkSlot struct {
+	mu      sync.Mutex
+	users   int
+	network *taskNetwork
+}
+
+func (m *Manager) lockNetwork(id string) *networkSlot {
+	m.netMu.Lock()
+	if m.networks == nil {
+		m.networks = make(map[string]*networkSlot)
+	}
+	slot := m.networks[id]
+	if slot == nil {
+		slot = &networkSlot{}
+		m.networks[id] = slot
+	}
+	slot.users++
+	m.netMu.Unlock()
+	slot.mu.Lock()
+	return slot
+}
+
+func (m *Manager) unlockNetwork(id string, slot *networkSlot) {
+	m.netMu.Lock()
+	slot.users--
+	if slot.users == 0 && slot.network == nil {
+		delete(m.networks, id)
+	}
+	m.netMu.Unlock()
+	slot.mu.Unlock()
+}
+
 // A task has its own network namespace, bridge, ARP domain and no uplink.
 // A trusted Unix socket is the only interface between its proxy and the host.
 type taskNetwork struct {
@@ -127,19 +161,22 @@ table inet sboxraw {
 `
 
 func (t *taskNetwork) rules() string {
-	var ipv4, arp, mesh, proxies, tcp, audited []string
-	devs := make([]string, 0, len(t.links))
-	for dev := range t.links {
-		devs = append(devs, dev)
+	links := make([]*link, 0, len(t.links))
+	for _, port := range t.links {
+		links = append(links, port)
 	}
-	sort.Strings(devs)
-	for _, dev := range devs {
-		l := t.links[dev]
+	sort.Slice(links, func(i, j int) bool { return links[i].dev < links[j].dev })
+	return membershipRules(links, true)
+}
+
+func membershipRules(links []*link, replace bool) string {
+	var ipv4, arp, mesh, proxies, tcp, audited []string
+	for _, l := range links {
 		policy := l.policy.Load().(string)
 		if policy == "offline" {
 			continue
 		}
-		name := strconv.Quote(dev)
+		name := strconv.Quote(l.dev)
 		identity := name + " . " + l.mac + " . " + l.addr
 		ipv4 = append(ipv4, identity)
 		arp = append(arp, identity+" . "+l.mac)
@@ -158,7 +195,9 @@ func (t *taskNetwork) rules() string {
 		name     string
 		elements []string
 	}{{"members_v4", ipv4}, {"members_arp", arp}, {"mesh_ports", mesh}, {"proxy_ports", proxies}, {"proxy_tcp", tcp}, {"audit_ports", audited}} {
-		fmt.Fprintf(&b, "flush set bridge sbox %s\n", set.name)
+		if replace {
+			fmt.Fprintf(&b, "flush set bridge sbox %s\n", set.name)
+		}
 		if len(set.elements) != 0 {
 			fmt.Fprintf(&b, "add element bridge sbox %s { %s }\n", set.name, strings.Join(set.elements, ", "))
 		}
@@ -195,18 +234,15 @@ func (m *Manager) attachNetwork(ctx context.Context, n *Node) error {
 	if e := networkReady(); e != nil {
 		return e
 	}
-	m.netMu.Lock()
-	defer m.netMu.Unlock()
-	if m.networks == nil {
-		m.networks = map[string]*taskNetwork{}
-	}
+	slotState := m.lockNetwork(n.spec.TaskID)
+	defer m.unlockNetwork(n.spec.TaskID, slotState)
 	taskNS := key(n.spec.TaskID, "network")
 	peerNS := ""
 	if n.spec.Level == "L1" {
 		peerNS = key(n.spec.TaskID, n.spec.Name, "netns")
 	}
 	for _, ns := range []string{taskNS, peerNS} {
-		if ns == "" || (ns == taskNS && m.networks[n.spec.TaskID] != nil) {
+		if ns == "" || (ns == taskNS && slotState.network != nil) {
 			continue
 		}
 		if _, e := os.Stat(filepath.Join("/run/netns", ns)); e == nil {
@@ -222,15 +258,19 @@ func (m *Manager) attachNetwork(ctx context.Context, n *Node) error {
 	if e = os.WriteFile(filepath.Join(n.dir, "namespaces.json"), encoded, 0600); e != nil {
 		return e
 	}
-	t := m.networks[n.spec.TaskID]
+	t := slotState.network
 	fresh := t == nil
 	if fresh {
+		t = &taskNetwork{ns: taskNS, links: map[string]*link{}}
+		if _, err := t.allocateSlot(n.spec.NetworkSlot); err != nil {
+			return err
+		}
 		group, err := createGroup(m.cfg.TargetsCgroup, taskNS, false)
 		if err != nil {
 			return err
 		}
-		t = &taskNetwork{ns: taskNS, group: group, links: map[string]*link{}}
-		m.networks[n.spec.TaskID] = t
+		t.group = group
+		slotState.network = t
 	}
 	slot, err := t.allocateSlot(n.spec.NetworkSlot)
 	if err != nil {
@@ -280,7 +320,7 @@ func (m *Manager) attachNetwork(ctx context.Context, n *Node) error {
 	if e := l.preparePort(ctx); e != nil {
 		return e
 	}
-	if e := t.nft(ctx, t.rules()); e != nil {
+	if e := t.nft(ctx, membershipRules([]*link{l}, false)); e != nil {
 		return e
 	}
 	if e := t.in(ctx, "link", "set", l.dev, "up"); e != nil {
@@ -360,9 +400,9 @@ func (l *link) ensureGateway(ctx context.Context, n *Node, policy string) error 
 }
 func (l *link) close(ctx context.Context, taskID string) error {
 	m := l.manager
-	m.netMu.Lock()
-	defer m.netMu.Unlock()
-	if _, ok := l.task.links[l.dev]; !ok {
+	slot := m.lockNetwork(taskID)
+	defer m.unlockNetwork(taskID, slot)
+	if slot.network != l.task || l.task.links[l.dev] != l {
 		return nil
 	}
 	l.retiring = true
@@ -386,7 +426,7 @@ func (l *link) close(ctx context.Context, taskID string) error {
 		if err := killGroup(ctx, l.task.group); err != nil {
 			return err
 		}
-		delete(m.networks, taskID)
+		slot.network = nil
 	} else {
 		if l.hasDev {
 			if err := l.task.removeLink(ctx, l.dev); err != nil {
@@ -461,9 +501,9 @@ func (n *Node) SetNetwork(ctx context.Context, p string) error {
 		}
 		return unavailable("node started without a managed network interface")
 	}
-	l.manager.netMu.Lock()
-	defer l.manager.netMu.Unlock()
-	if l.task.links[l.dev] != l || l.retiring {
+	slot := l.manager.lockNetwork(n.spec.TaskID)
+	defer l.manager.unlockNetwork(n.spec.TaskID, slot)
+	if slot.network != l.task || l.task.links[l.dev] != l || l.retiring {
 		return unavailable("node network link is being removed")
 	}
 	old := l.policy.Load().(string)

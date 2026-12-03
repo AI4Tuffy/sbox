@@ -351,8 +351,11 @@ func (s *chvSwitch) route(ctx context.Context, dev string, enable bool) error {
 	if l == nil {
 		return nil
 	}
-	l.manager.netMu.Lock()
-	defer l.manager.netMu.Unlock()
+	slot := l.manager.lockNetwork(s.node.spec.TaskID)
+	defer l.manager.unlockNetwork(s.node.spec.TaskID, slot)
+	if slot.network != l.task || l.task.links[l.dev] != l || l.retiring {
+		return errors.New("restore network link is no longer active")
+	}
 	if s.offline {
 		// Both TAPs are permanently unrouted for this transition and were
 		// created up. No kernel policy changes or relay revocation are needed.

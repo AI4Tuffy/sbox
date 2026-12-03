@@ -3,6 +3,7 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -768,11 +769,15 @@ func TestPhysicalCredentialCanary(t *testing.T) {
 						t.Error(e)
 					}
 				})
-				out, e := cmd.Output()
-				if e != nil || !strings.Contains(string(out), "\"credential_matches\": 0") {
+				var out bytes.Buffer
+				cmd.Cmd.Stdout = &out
+				if e = cmd.Start(); e == nil {
+					e = cmd.Cmd.Wait()
+				}
+				if e != nil || !strings.Contains(out.String(), "\"credential_matches\": 0") {
 					t.Fatal("Agent Box audit failed", e)
 				}
-				t.Logf("Agent Box %s", out)
+				t.Logf("Agent Box %s", out.String())
 			}
 		})
 	}

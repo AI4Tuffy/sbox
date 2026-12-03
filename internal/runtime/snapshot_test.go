@@ -33,7 +33,7 @@ func makeFixtureDir(t *testing.T, path string) string {
 
 func TestRestoreStagingIsOutsideWorkspace(t *testing.T) {
 	workspace := makeFixtureDir(t, filepath.Join(t.TempDir(), "workspace"))
-	journal, err := beginRestore(workspace, "")
+	journal, err := beginRestore(workspace, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +134,7 @@ func TestDetachMountRecoversAfterLostUnmountAcknowledgement(t *testing.T) {
 func TestRestoreRollbackQuiescesEveryModifiedVMBeforeWorkspaceSwap(t *testing.T) {
 	root := t.TempDir()
 	workspace := makeFixtureDir(t, filepath.Join(root, "workspace"))
-	journal, err := beginRestore(workspace, "")
+	journal, err := beginRestore(workspace, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}

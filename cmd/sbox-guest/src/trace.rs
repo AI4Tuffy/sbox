@@ -37,7 +37,12 @@ fn initcall(record: &[u8]) -> Option<(&str, u64)> {
     let (name, tail) = message.split_once(" returned ")?;
     let (_, duration) = tail.split_once(" after ")?;
     let name = name.split('+').next()?;
-    if name.is_empty() || !name.is_ascii() {
+    let mut symbol = name.bytes();
+    if !symbol
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == b'_')
+        || !symbol.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'.' | b'$'))
+    {
         return None;
     }
     Some((
@@ -89,6 +94,23 @@ fn collect(start: u64, ready: u64) -> io::Result<()> {
     }
     eprintln!("SBOX profile complete");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::initcall;
+
+    #[test]
+    fn initcalls_expose_symbols_and_skip_unsymbolicated_addresses() {
+        assert_eq!(
+            initcall(b"7,13,280,-;initcall acpi_init+0x0/0x24 returned 0 after 213 usecs\n"),
+            Some(("acpi_init", 213))
+        );
+        assert_eq!(
+            initcall(b"7,42,170,-;initcall 0x1000 returned 0 after 21 usecs\n"),
+            None
+        );
+    }
 }
 
 pub fn boot(start: u64) -> io::Result<()> {

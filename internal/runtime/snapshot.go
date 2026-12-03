@@ -379,13 +379,16 @@ func loadVM(ctx context.Context, n *Node, path string) error {
 	return n.awaitGuest(ctx)
 }
 
-func moveDirectoryEntries(from, to string) error {
+func moveDirectoryEntries(from, to string, keep ...string) error {
 	entries, err := os.ReadDir(from)
 	if err != nil {
 		return err
 	}
 	for _, entry := range entries {
 		name := entry.Name()
+		if slices.Contains(keep, name) {
+			continue
+		}
 		destination := filepath.Join(to, name)
 		if _, err := os.Lstat(destination); !errors.Is(err, os.ErrNotExist) {
 			if err == nil {
