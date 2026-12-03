@@ -1,13 +1,17 @@
-name: Kernel network policy
+name: Kernel policy and XFS semantics
 on:
   push:
     branches: [main, qualification]
     paths:
       - 'internal/runtime/network*.go'
+      - 'internal/runtime/quota*go'
+      - 'internal/runtime/restore_journal*.go'
       - '.github/workflows/network-policy.yml'
   pull_request:
     paths:
       - 'internal/runtime/network*.go'
+      - 'internal/runtime/quota*go'
+      - 'internal/runtime/restore_journal*.go'
       - '.github/workflows/network-policy.yml'
 permissions:
   contents: read
@@ -22,6 +26,15 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - run: sudo apt-get install -y nftables
+      - run: sudo apt-get install -y nftables xfsprogs
       - run: go test -c -tags sbox_hardware -o "$RUNNER_TEMP/network.test" ./internal/runtime
       - run: sudo env SBOX_CHECK_NFT=1 "$RUNNER_TEMP/network.test" -test.v -test.run '^TestKernelBridgePolicy$'
+      - name: Verify near-limit reflinks on disposable XFS
+        run: |
+          dir=$(mktemp --directory --tmpdir="$RUNNER_TEMP" sbox-quota.XXXXXXXX)
+          mkdir "$dir/data"
+          truncate -s 512M "$dir/disk"
+          mkfs.xfs -f -m reflink=1 "$dir/disk"
+          sudo mount -t xfs -o loop,prjquota "$dir/disk" "$dir/data"
+          trap 'sudo umount "$dir/data"' EXIT
+          sudo env SBOX_HARDWARE_DIR="$dir/data" "$RUNNER_TEMP/network.test" -test.v -test.run '^TestPhysicalRestoreQuotaAccounting$'

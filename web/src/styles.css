@@ -223,7 +223,10 @@ button.tree-row:hover:not(.selected) { background: var(--bg-surface-2); }
 .inspector-section [aria-label="Network policy"] button { padding-inline: 3px; font-size: 11px; }
 .inspector-section [aria-label="Engine"] { display: flex; width: 113px; }
 .resource-meter + .resource-meter { margin-top: 10px; }
-.budget-editor { display: flex; align-items: center; gap: 8px; }
+.budget-editor { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
+.budget-editor > input { width: 100%; min-width: 0; height: 31px; padding-inline: 8px; border: 1px solid var(--border-default); border-radius: 6px; background: var(--bg-canvas); }
+.budget-editor > input:focus-visible { outline: 1px solid var(--accent-indigo); }
+.budget-editor + .section-label { margin-top: 10px; }
 .dollar-field { padding-left: 8px; height: 31px; display: flex; align-items: center; gap: 4px; border: 1px solid var(--border-default); border-radius: 6px; flex: 1; min-width: 0; color: var(--text-secondary); background: var(--bg-canvas); }
 .dollar-field:focus-within { border-color: var(--accent-indigo); }
 .dollar-field input { outline: 0; width: 100%; min-width: 0; color: var(--text-primary); }
@@ -278,6 +281,8 @@ button.timeline-row:hover { background: var(--bg-surface-1); }
 .dialog-form input::placeholder, .template-form input::placeholder, .template-form textarea::placeholder { color: var(--text-muted); }
 .form-columns { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .node-fields { display: grid; grid-template-columns: minmax(0, 1fr) 56px 30px; align-items: center; gap: 8px; }
+.dialog-form .node-readonly { grid-column: 1 / -1; display: flex; flex-direction: row; align-items: center; gap: 6px; font-size: 12px; }
+.node-readonly input[type="checkbox"] { width: 14px; height: 14px; accent-color: var(--accent-indigo); }
 .launch-view { position: relative; display: grid; place-items: center; }
 .login { width: min(360px, calc(100vw - 30px)); border: 1px solid var(--border-default); border-radius: 8px; background: var(--bg-surface-1); }
 .login h1 { font-size: 17px; font-weight: 600; }

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"sbox/internal/agent"
+	rt "sbox/internal/runtime"
 	"sbox/internal/state"
 )
 
@@ -149,6 +150,39 @@ func TestRealPiCompletedTurnMatchesArchivedLeaf(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Logf("real Pi turn %d matches persisted entry %s", event.CheckpointTimestamp, archive)
+			stage, final := rt.RestoredSessionPaths("abcdef1234567890abcdef12")
+			dir, err := os.OpenRoot(sessions)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dir.Close()
+			staged, err := stageSession(dir, stage, root, sessionPrefix+filepath.Base(path))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Switch(ctx, filepath.Join(sessions, staged)); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Clone(ctx); err != nil {
+				t.Fatal(err)
+			}
+			fork, err := s.SessionPath(ctx)
+			if err != nil || filepath.Dir(fork) != filepath.Join(sessions, stage) {
+				t.Fatalf("Pi fork escaped the staged directory: %q %v", fork, err)
+			}
+			if err := publishSession(dir, stage, sessionPrefix+stage+"/"+filepath.Base(fork), final); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Switch(ctx, filepath.Join(sessions, final)); err != nil {
+				t.Fatal(err)
+			}
+			if actual, err := s.SessionPath(ctx); err != nil || actual != filepath.Join(sessions, final) {
+				t.Fatalf("Pi did not reopen the published fork: %q %v", actual, err)
+			}
+			if actual, err := sessionLeaf(root, sessionPrefix+final, event.CheckpointTimestamp); err != nil || actual != archive {
+				t.Fatalf("published Pi fork lost the archived leaf: %q %v", actual, err)
+			}
+			t.Log("real Pi cloned inside the staged directory and reopened the synced canonical fork")
 			return
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())

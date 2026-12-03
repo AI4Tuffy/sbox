@@ -99,6 +99,7 @@ func (t *taskNetwork) nft(ctx context.Context, rules string) error {
 // limits on other ports. Each packet validates its complete ingress identity
 // with a single concatenated-set lookup, independent of task size.
 const bridgePolicy = `table bridge sbox {
+ counter mesh_forward { }
  set members_v4 { type ifname . ether_addr . ipv4_addr; }
  set members_arp { type ifname . ether_addr . ipv4_addr . ether_addr; }
  set mesh_ports { type ifname; }
@@ -112,7 +113,7 @@ const bridgePolicy = `table bridge sbox {
   ether type arp iifname . ether saddr . arp saddr ip . arp saddr ether @members_arp accept
  }
  chain forward { type filter hook forward priority -210; policy drop;
-  iifname @mesh_ports oifname @mesh_ports accept
+  iifname @mesh_ports oifname @mesh_ports counter name mesh_forward accept
  }
  chain input { type filter hook input priority -210; policy drop;
   iifname @proxy_ports ether type arp arp daddr ip 10.82.0.1 accept
@@ -165,6 +166,25 @@ func (t *taskNetwork) rules() string {
 	return b.String()
 }
 
+func (t *taskNetwork) allocateSlot(preferred int) (int, error) {
+	var occupied [255]bool
+	for _, l := range t.links {
+		occupied[l.slot] = true
+	}
+	if preferred != 0 {
+		if preferred < 2 || preferred >= len(occupied) || occupied[preferred] {
+			return 0, errors.New("task network slot unavailable")
+		}
+		return preferred, nil
+	}
+	for slot := 2; slot < len(occupied); slot++ {
+		if !occupied[slot] {
+			return slot, nil
+		}
+	}
+	return 0, errors.New("task subnet full")
+}
+
 func (m *Manager) attachNetwork(ctx context.Context, n *Node) error {
 	if os.Getenv("SBOX_NETWORK_ENABLED") != "1" {
 		if n.spec.Network == "offline" || n.spec.Network == "" {
@@ -212,16 +232,9 @@ func (m *Manager) attachNetwork(ctx context.Context, n *Node) error {
 		t = &taskNetwork{ns: taskNS, group: group, links: map[string]*link{}}
 		m.networks[n.spec.TaskID] = t
 	}
-	used := map[int]bool{}
-	for _, l := range t.links {
-		used[l.slot] = true
-	}
-	slot := 2
-	for used[slot] {
-		slot++
-	}
-	if slot >= 255 {
-		return errors.New("task subnet full")
+	slot, err := t.allocateSlot(n.spec.NetworkSlot)
+	if err != nil {
+		return err
 	}
 	l := &link{manager: m, task: t, dev: fmt.Sprintf("port%d", slot), slot: slot, addr: fmt.Sprintf("10.82.0.%d", slot), mac: fmt.Sprintf("02:82:00:00:00:%02x", slot)}
 	p := n.spec.Network

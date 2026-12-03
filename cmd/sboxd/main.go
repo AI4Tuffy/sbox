@@ -91,9 +91,6 @@ func run() error {
 		return e
 	}
 	defer db.Close()
-	if e = db.Recover(); e != nil {
-		return e
-	}
 	cfg := proxy.Config{Origin: os.Getenv("SBOX_MODEL_ORIGIN"), Key: os.Getenv("SBOX_MODEL_KEY"), Tariff: proxy.Tariff{Model: os.Getenv("SBOX_MODEL"), MaxInput: price("MODEL_INPUT_LIMIT"), Input: price("INPUT_NUSD"), Cached: price("CACHED_NUSD"), CacheWrite: price("CACHE_WRITE_NUSD"), Output: price("OUTPUT_NUSD")}}
 	if cfg.Key != "" {
 		if e = cfg.Check(); e != nil {
@@ -102,12 +99,15 @@ func run() error {
 	}
 	manager := runtime.New(runtime.ConfigFromEnv())
 	recoverCtx, recoverCancel := context.WithTimeout(context.Background(), 15*time.Second)
-	e = manager.Recover(recoverCtx)
+	e = manager.RecoverWithWorkspaces(recoverCtx, root, db.RestoreIsCommitted)
 	recoverCancel()
 	if e != nil {
 		return e
 	}
 	defer manager.Close()
+	if e = db.Recover(); e != nil {
+		return e
+	}
 	core := control.New(db, manager, root, token, cfg)
 	assets, e := fs.Sub(web.Assets, "dist")
 	if e != nil {

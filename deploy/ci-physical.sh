@@ -12,6 +12,7 @@ fi
 repo=$(cd -- "$(dirname -- "$0")/.." && pwd)
 runner_temp=$(realpath -- "$RUNNER_TEMP")
 evidence=$(realpath -m -- "${SBOX_QUALIFY_EVIDENCE:-$runner_temp/sbox-qualification-evidence}")
+cache="$runner_temp/sbox-qualification-cache"
 [[ $evidence == "$runner_temp/"* ]] || { printf 'Evidence directory must be inside RUNNER_TEMP\n' >&2; exit 1; }
 
 loop_for() {
@@ -162,19 +163,53 @@ EOF_SLICE
     printf '+cpu +memory +pids\n' | sudo -n tee "/sys/fs/cgroup$cgroup/cgroup.subtree_control" >/dev/null
 }
 
+restore_vm_cache() {
+    local work=$1 vsock=$2 file files=(virtiofsd vmlinux l2-kernel.config)
+    if [[ $vsock == true ]]; then files+=(bzImage l3-kernel.config); fi
+    for file in "${files[@]}" SHA256SUMS; do
+        [[ -f $cache/$file && ! -L $cache/$file ]] || return 1
+    done
+    (cd -- "$cache" && sha256sum -- "${files[@]}" | cmp -s - SHA256SUMS) || return 1
+    install -m 0755 "$cache/virtiofsd" "$work/bin/virtiofsd" || return 1
+    install -m 0644 "$cache/vmlinux" "$work/vmlinux" || return 1
+    install -m 0644 "$cache/l2-kernel.config" "$evidence/l2-kernel.config" || return 1
+    if [[ $vsock == true ]]; then
+        install -m 0644 "$cache/bzImage" "$work/bzImage" || return 1
+        install -m 0644 "$cache/l3-kernel.config" "$evidence/l3-kernel.config" || return 1
+    fi
+    printf 'Restored verified kernel and virtiofsd assets\n'
+    cp -- "$cache/SHA256SUMS" "$evidence/vm-assets.SHA256SUMS"
+}
+
+save_vm_cache() {
+    local work=$1 vsock=$2 files=(virtiofsd vmlinux l2-kernel.config)
+    if [[ $vsock == true && ! -f $work/bzImage ]]; then return 0; fi
+    mkdir -p -- "$cache" || return 1
+    install -m 0755 "$work/bin/virtiofsd" "$cache/virtiofsd" || return 1
+    install -m 0644 "$work/vmlinux" "$evidence/l2-kernel.config" "$cache/" || return 1
+    if [[ $vsock == true ]]; then
+        files+=(bzImage l3-kernel.config)
+        install -m 0644 "$work/bzImage" "$evidence/l3-kernel.config" "$cache/" || return 1
+    fi
+    (cd -- "$cache" && sha256sum -- "${files[@]}" > SHA256SUMS) || return 1
+    cp -- "$cache/SHA256SUMS" "$evidence/vm-assets.SHA256SUMS" || return 1
+    if [[ -n ${GITHUB_OUTPUT:-} ]]; then printf 'cache_ready=true\n' >> "$GITHUB_OUTPUT"; fi
+}
+
 prepare_vms() {
     local work=$1 vsock=$2
     local source="$work/linux-6.8.12" profile="$work/l2-kernel" baseline="$work/l3-kernel"
     local free
+    verified_download 'https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v54.1/cloud-hypervisor-static' \
+        "$work/bin/cloud-hypervisor" f9ffb9646783233d1f0fb09e77db1fca66499d1041e63bc011b90683c0d49933 || return 1
+    chmod 0755 "$work/bin/cloud-hypervisor" || return 1
+    "$work/bin/cloud-hypervisor" --version || return 1
+    if restore_vm_cache "$work" "$vsock"; then return 0; fi
     free=$(df --output=avail -B1 "$work" | tail -n 1) || return 1
     if (( free < 3 * 1024 * 1024 * 1024 )); then
         printf 'UNAVAILABLE less than 3 GiB free for the guest kernel build\n'
         return 2
     fi
-    verified_download 'https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v54.1/cloud-hypervisor-static' \
-        "$work/bin/cloud-hypervisor" f9ffb9646783233d1f0fb09e77db1fca66499d1041e63bc011b90683c0d49933 || return 1
-    chmod 0755 "$work/bin/cloud-hypervisor" || return 1
-    "$work/bin/cloud-hypervisor" --version || return 1
     verified_download 'https://static.crates.io/crates/virtiofsd/virtiofsd-1.15.0.crate' \
         "$work/virtiofsd.crate" aeac41b813d490bb11941595b0ba09e49b8884dbe0d47f5df2fd891c8e0ecace || return 1
     tar -xzf "$work/virtiofsd.crate" -C "$work" || return 1
@@ -196,6 +231,9 @@ prepare_vms() {
         failed=true
     fi
     rm -rf -- "$source"
+    if ! save_vm_cache "$work" "$vsock"; then
+        printf 'Could not save the verification build cache\n' >&2
+    fi
 }
 
 prepare_l3_kernel() {
@@ -254,6 +292,67 @@ run_suite() {
     fi
 }
 
+prepare_pi() {
+    local work=$1 source=$2 node
+    node=$(command -v node) || return 2
+    mkdir -p -- "$work/pi" || return 1
+    npm --prefix "$work/pi" install --save-exact --no-audit --no-fund --ignore-scripts \
+        @mariozechner/pi-coding-agent@0.73.1 || return 1
+    cp -- "$work/pi/package-lock.json" "$evidence/pi-package-lock.json" || return 1
+    sudo -n install -d -m 0755 "$source/usr/local/bin" "$source/opt/sbox-qualification-pi" || return 1
+    sudo -n install -m 0755 "$node" "$source/usr/local/bin/node" || return 1
+    sudo -n cp -a -- "$work/pi/node_modules" "$source/opt/sbox-qualification-pi/" || return 1
+    sudo -n ln -s /opt/sbox-qualification-pi/node_modules/@mariozechner/pi-coding-agent/dist/cli.js "$source/usr/local/bin/pi" || return 1
+    sudo -n chroot "$source" /usr/local/bin/node --version || return 1
+    sudo -n chroot "$source" /usr/local/bin/pi --version || return 1
+    rm -rf -- "$work/pi"
+}
+
+run_hosted_gate() {
+    local label=$1; shift
+    local result=0
+    "$@" |& tee "$evidence/$label.log" || result=$?
+    case $result in
+        0) record_status "$label" PASS ;;
+        2) record_status "$label" 'UNAVAILABLE (see measurement and readiness output)'; unavailable=true ;;
+        *) record_status "$label" "FAIL (verifier status $result)"; failed=true ;;
+    esac
+}
+
+run_workloads() {
+    local label
+    if ! make build |& tee "$evidence/sboxd-build.log"; then
+        record_status 'Hosted sboxd build' FAIL
+        failed=true
+        if [[ $selected == full ]]; then record_status pi-checkpoints 'UNAVAILABLE (sboxd build failed)'; fi
+        for label in daemon-api interrupt pid-limit oom-recovery loaded-api; do
+            record_status "$label" 'UNAVAILABLE (sboxd build failed)'
+        done
+        return
+    fi
+    run_hosted_gate daemon-api python3 "$repo/scripts/verify-daemon.py" --api-only
+    if [[ $selected == full ]]; then
+        if [[ $vm_ready == true && $pi_status == 0 ]]; then
+            run_hosted_gate pi-checkpoints sudo -n env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 \
+                "${runtime[@]}" "SBOX_QUALIFY_CONTROL_SLICE=$agent_slice" \
+                timeout --signal=INT --kill-after=30s 8m python3 "$repo/scripts/verify-pi-checkpoints.py"
+        else
+            record_status pi-checkpoints 'UNAVAILABLE (requires both L2 and Pi image provisioning)'
+            unavailable=true
+        fi
+    fi
+    for label in interrupt pid-limit oom-recovery loaded-api; do
+        if (( pi_status != 0 )); then
+            record_status "$label" 'UNAVAILABLE (Pi Agent image provisioning failed)'
+            unavailable=true
+        else
+            run_hosted_gate "$label" sudo -n env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 \
+                "${runtime[@]}" "SBOX_QUALIFY_CONTROL_SLICE=$agent_slice" \
+                timeout --signal=INT --kill-after=30s 8m python3 "$repo/scripts/verify-task-workloads.py" --gate "$label"
+        fi
+    done
+}
+
 cleanup_full() {
     local status=$? path slice can_remove=true
     trap - EXIT TERM INT
@@ -280,31 +379,34 @@ cleanup_full() {
         status=1
     fi
     if [[ $can_remove == true ]]; then
-        sudo -n rm -rf -- "$stage" || status=1
+        sudo -n rm -rf --one-file-system -- "$stage" || status=1
         if [[ $mounts == /run/sbox-qualification.* ]]; then sudo -n rm -rf -- "$mounts" || status=1; fi
     fi
     exit "$status"
 }
 
 full() {
-    local kvm=$1 vsock=$2
-    if [[ ${GITHUB_REF:-} != refs/heads/qualification-full || ! ${GITHUB_RUN_ID:-} =~ ^[0-9]+$ ||
+    local kvm=$1 vsock=$2 selected=$3
+    if [[ ${GITHUB_REF:-} != "refs/heads/qualification-$selected" || ! ${GITHUB_RUN_ID:-} =~ ^[0-9]+$ ||
         ! ${GITHUB_RUN_ATTEMPT:-} =~ ^[0-9]+$ ]]; then
-        printf 'UNAVAILABLE full provisioning is reserved for the hosted qualification-full branch\n' >&2
+        printf 'UNAVAILABLE provisioning requires its designated hosted qualification branch\n' >&2
         return 2
     fi
-    local failed=false unavailable=false cpus
+    local failed=false unavailable=false cpus pi_status=0 vm_ready=false
     loop=''
     mounts=''
     local terminal_ret=0
     target_slice="sboxqualification${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}targets.slice"
     agent_slice="sboxqualification${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}agent.slice"
-    local runtime=() packages=(crun debootstrap erofs-utils xfsprogs iproute2 nftables socat)
+    local runtime=() packages=(crun debootstrap erofs-utils xfsprogs iproute2 nftables socat openssl iperf)
     stage=$(mktemp -d --tmpdir="$runner_temp" sbox-physical.XXXXXXXX)
     trap cleanup_full EXIT
     trap 'exit 143' TERM
     trap 'exit 130' INT
     printf 'Qualification commit: %s\n' "$(git -C "$repo" rev-parse HEAD)"
+    if [[ $selected == workloads ]]; then
+        printf 'Selected scope: XFS-backed L1, daemon API, real Pi, interrupt, PID limit, OOM recovery and aggregate bridge load\n'
+    fi
     if [[ $kvm == true ]]; then
         packages+=(bc bison flex libelf-dev libssl-dev libseccomp-dev libcap-ng-dev pkg-config)
         if [[ $vsock == true ]]; then packages+=(qemu-system-x86); fi
@@ -317,20 +419,31 @@ full() {
     mkdir -p "$stage/bin" "$stage/tmp"
     mounts=$(sudo -n mktemp --directory --tmpdir=/run sbox-qualification.XXXXXXXX)
     sudo -n chmod 0755 "$mounts"
-    sudo -n install -d -m 0755 "$mounts/bin" "$mounts/root" "$mounts/agent" "$mounts/data"
+    sudo -n install -d -m 0755 "$mounts/root" "$mounts/agent" "$mounts/data"
     cd -- "$repo"
     make guest
     CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags '-s -w' -o "$stage/bin/sbx" ./cmd/sbx
-    sudo -n install -m 0755 "$repo/bin/sbox-guest" "$stage/bin/sbx" "$mounts/bin/"
     go test -tags sbox_hardware -c -o "$stage/runtime.test" ./internal/runtime
-    sudo -n debootstrap --arch=amd64 --variant=minbase --include=curl,iputils-ping,python3,util-linux \
+    sudo -n debootstrap --arch=amd64 --variant=minbase --include=curl,iputils-ping,python3,util-linux,libstdc++6 \
         noble "$stage/root-source" https://archive.ubuntu.com/ubuntu
     sudo -n chroot "$stage/root-source" dpkg-query -W | tee "$evidence/rootfs-packages.txt" >/dev/null
     sudo -n env TMPDIR="$stage/tmp" deploy/build-image.sh base "$stage/root-source" "$stage/base.erofs" "$repo/bin/sbox-guest"
+    prepare_pi "$stage" "$stage/root-source" |& tee "$evidence/pi-build.log" || pi_status=$?
+    sudo -n install -D -m 0755 "$stage/bin/sbx" "$stage/root-source/usr/local/bin/sbx"
     sudo -n env TMPDIR="$stage/tmp" deploy/build-image.sh agent "$stage/root-source" "$stage/agent.erofs" "$repo/bin/sbox-guest"
     sudo -n rm -rf -- "$stage/root-source"
-    sudo -n mount -t erofs -o loop,ro "$stage/base.erofs" "$mounts/root"
-    sudo -n mount -t erofs -o loop,ro "$stage/agent.erofs" "$mounts/agent"
+    sudo -n mount -t erofs -o loop,ro,exec "$stage/base.erofs" "$mounts/root"
+    sudo -n mount -t erofs -o loop,ro,exec "$stage/agent.erofs" "$mounts/agent"
+    local guest="$mounts/root/sbin/sbox-guest" sbx="$mounts/agent/usr/local/bin/sbx" binary
+    for binary in "$guest" "$sbx"; do
+        namei -l "$binary"
+        findmnt -n -o TARGET,SOURCE,FSTYPE,OPTIONS -T "$binary"
+        if ! sudo -n test -x "$binary"; then
+            printf 'Asset is unavailable for execution: %s\n' "$binary" >&2
+            exit 1
+        fi
+    done
+    sudo -n "$guest" --capabilities
     truncate -s 7G "$stage/xfs.img"
     loop=$(sudo -n losetup --find --show "$stage/xfs.img")
     [[ $(loop_for "$stage/xfs.img") == "$loop" ]] || { printf 'Temporary XFS loop association changed\n' >&2; exit 1; }
@@ -346,14 +459,17 @@ full() {
     make_slice "$agent_slice" "${cpus% *}"
     make_slice "$target_slice" "${cpus#* }"
     runtime=("SBOX_HARDWARE_DIR=$mounts/data" "SBOX_ROOTFS=$mounts/root" "SBOX_AGENT_ROOTFS=$mounts/agent"
-        "SBOX_GUEST=$mounts/bin/sbox-guest" "SBOX_SBX=$mounts/bin/sbx" "SBOX_BASE_IMAGE=$stage/base.erofs"
+        "SBOX_GUEST=$guest" "SBOX_SBX=$sbx" "SBOX_BASE_IMAGE=$stage/base.erofs"
         "SBOX_TARGETS_CGROUP=/sys/fs/cgroup/$target_slice" "SBOX_AGENT_CGROUP=/sys/fs/cgroup/$agent_slice"
         "SBOX_CLOUD_HYPERVISOR=$stage/bin/cloud-hypervisor" "SBOX_VIRTIOFSD=$stage/bin/virtiofsd"
         "SBOX_KERNEL=$stage/vmlinux" "SBOX_L3_KERNEL=$stage/bzImage" SBOX_NETWORK_ENABLED=1)
-    if [[ $kvm == true ]]; then
+    if [[ $selected == workloads ]]; then
+        record_status VM 'NOT SELECTED (qualification-workloads branch omits VM assets and gates)'
+    elif [[ $kvm == true ]]; then
         local vm_status=0 dax_status=0 dax_env=()
         prepare_vms "$stage" "$vsock" || vm_status=$?
         if (( vm_status == 0 )); then
+            vm_ready=true
             build_dax_fixture "$stage" || dax_status=$?
             if (( dax_status == 0 )); then
                 dax_env=("SBOX_HARDWARE_DAX_IMAGE=$stage/runtimes.erofs" SBOX_HARDWARE_DAX_FILE=/opt/runtimes/benchmark-1g.bin)
@@ -374,6 +490,7 @@ full() {
         unavailable=true
     fi
     run_suite L1 '^(TestPhysical|TestPhysicalNetworkBoundaries|TestPhysicalInodeQuota|TestPhysicalCredentialCanary)$/^L1$'
+    run_workloads
     if [[ $failed == true ]]; then terminal_ret=1; elif [[ $unavailable == true ]]; then terminal_ret=2; fi
     exit "$terminal_ret"
 }
@@ -386,7 +503,8 @@ case ${1:-} in
             printf 'Usage: %s --full KVM_AVAILABLE VSOCK_AVAILABLE\n' "$0" >&2
             exit 2
         fi
-        full "$2" "$3"
+        full "$2" "$3" full
         ;;
-    *) printf 'Usage: %s --preflight | --full KVM_AVAILABLE VSOCK_AVAILABLE\n' "$0" >&2; exit 2 ;;
+    --workloads) full false false workloads ;;
+    *) printf 'Usage: %s --preflight | --full KVM_AVAILABLE VSOCK_AVAILABLE | --workloads\n' "$0" >&2; exit 2 ;;
 esac

@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -15,7 +16,7 @@ func TestNetworkRulesRestrictEachPort(t *testing.T) {
 		net.links[dev] = l
 	}
 	rules := net.rules()
-	for _, required := range []string{`iifname . ether saddr . ip saddr @members_v4 notrack accept`, `arp saddr ip . arp saddr ether @members_arp accept`, `iifname @mesh_ports oifname @mesh_ports accept`, `tcp dport @proxy_tcp accept`, `limit rate over 2000/second`, `limit rate over 2 mbytes/second`} {
+	for _, required := range []string{`iifname . ether saddr . ip saddr @members_v4 notrack accept`, `arp saddr ip . arp saddr ether @members_arp accept`, `iifname @mesh_ports oifname @mesh_ports counter name mesh_forward accept`, `tcp dport @proxy_tcp accept`, `limit rate over 2000/second`, `limit rate over 2 mbytes/second`} {
 		if !strings.Contains(bridgePolicy, required) {
 			t.Fatal("missing rule", required)
 		}
@@ -37,5 +38,22 @@ func TestSetNetworkRejectsRemovedLink(t *testing.T) {
 	l.policy.Store("offline")
 	if err := (&Node{network: l}).SetNetwork(t.Context(), "pull-only"); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("unexpected error for retired link: %v", err)
+	}
+}
+
+func TestParallelBootKeepsDeclaredNodeAddresses(t *testing.T) {
+	topology := &taskNetwork{links: map[string]*link{}}
+	for _, requested := range []int{6, 2, 4, 3} {
+		slot, err := topology.allocateSlot(requested)
+		if err != nil || slot != requested {
+			t.Fatal(slot, err)
+		}
+		topology.links[fmt.Sprint(slot)] = &link{slot: slot}
+	}
+	if _, err := topology.allocateSlot(4); err == nil {
+		t.Fatal("admitted duplicate address")
+	}
+	if slot, err := topology.allocateSlot(0); err != nil || slot != 5 {
+		t.Fatal(slot, err)
 	}
 }

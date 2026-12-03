@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise production task isolation and load in disposable, disconnected labs."""
+import argparse
 import concurrent.futures
 import contextlib
 import errno
@@ -21,6 +22,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 
 repo = Path(__file__).resolve().parents[1]
@@ -81,6 +83,12 @@ def aggregate_load(api, prompt, execute, env, base):
     if not iperf:
         print("UNAVAILABLE install iperf 2 for the isolated task workload", flush=True)
         return 2
+    help_result = subprocess.run([iperf, "--help"], capture_output=True, text=True, timeout=5)
+    options = set(re.findall(r"(?<![\w-])--[\w-]+", help_result.stdout + help_result.stderr))
+    batching = {"--sendmmsg", "--recvmmsg"} <= options
+    sender_batch = ("--sendmmsg=16",) if batching else ()
+    receiver_batch = ("--recvmmsg=16",) if batching else ()
+    print(f"UDP generator: {'sendmmsg/recvmmsg batches of 16 datagrams' if batching else 'individual datagram calls'}", flush=True)
     senders = [f"tx-{index:02}" for index in range(PAIR_COUNT)]
     receivers = [f"rx-{index:02}" for index in range(PAIR_COUNT)]
     names = senders + receivers
@@ -108,7 +116,7 @@ def aggregate_load(api, prompt, execute, env, base):
         with tempfile.TemporaryFile(mode="w+t") as log, concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             for name in receivers:
                 _, address = endpoints[name]
-                launch(name, log, "-s", "-u", "-B", address, "-p", QUALIFICATION_PORT)
+                launch(name, log, "-s", "-u", "-B", address, "-p", QUALIFICATION_PORT, *receiver_batch)
             time.sleep(.5)
             if any(process.poll() is not None for process in processes):
                 log.seek(0)
@@ -118,13 +126,13 @@ def aggregate_load(api, prompt, execute, env, base):
                 _, source = endpoints[sender]
                 _, destination = endpoints[receiver]
                 clients.append(launch(sender, log, "-u", "-c", destination, "-B", source, "-p", QUALIFICATION_PORT,
-                                      "-l", "64", "-b", "24000pps", "-t", "17"))
+                                      "-l", "64", "-b", "24000pps", "-t", "17", *sender_batch))
             busy = pool.submit(execute, ["timeout", "16", "sha256sum", "/dev/zero"], 20, senders[0], task)
             time.sleep(1)
             if any(process.poll() is not None for process in processes):
                 log.seek(0)
                 raise RuntimeError("one or more isolated UDP flows failed to start: " + log.read(8192))
-            result = subprocess.run([repo / "scripts/verify-loaded-api.py"], timeout=20,
+            result = subprocess.run([sys.executable, repo / "scripts/verify-loaded-api.py"], timeout=20,
                                     env=dict(env, SBOX_URL=base, SBOX_LOAD_CGROUP=str(targets / identity(task, senders[0], "L1")),
                                              SBOX_LOAD_RECEIVERS=json.dumps([endpoints[name][0] for name in receivers])))
             if any(client.poll() is not None for client in clients):
@@ -161,7 +169,7 @@ class Model(http.server.BaseHTTPRequestHandler):
             self.connection.recv(1)
 
 
-def exercise(data, runtime, model):
+def exercise(data, runtime, model, gate):
     token = secrets.token_hex(32)
     env = dict(os.environ, SBOX_RUNTIME_STATE=str(runtime / "run"), SBOX_ADMIN_TOKEN=token,
                SBOX_QUOTA_REGISTRY=str(data / "quota"), SBOX_MODEL_ORIGIN=f"https://127.0.0.1:{model.server_port}",
@@ -169,7 +177,8 @@ def exercise(data, runtime, model):
                SBOX_MODEL_INPUT_LIMIT="32768", SSL_CERT_FILE=str(runtime / "cert.pem"),
                SBOX_INPUT_NUSD="0", SBOX_CACHED_NUSD="0", SBOX_CACHE_WRITE_NUSD="0", SBOX_OUTPUT_NUSD="0")
     unit = "sbox-qual-" + secrets.token_hex(5) + ".scope"
-    daemon = subprocess.Popen(["systemd-run", "--scope", "--quiet", "--slice=sbox-control.slice", "--unit", unit,
+    control_slice = os.environ.get("SBOX_QUALIFY_CONTROL_SLICE", "sbox-control.slice")
+    daemon = subprocess.Popen(["systemd-run", "--scope", "--quiet", f"--slice={control_slice}", "--unit", unit,
                                repo / "bin/sboxd", "-listen", "127.0.0.1:0", "-data", data],
                               env=env, stderr=subprocess.PIPE, text=True, umask=0o077)
     try:
@@ -183,14 +192,20 @@ def exercise(data, runtime, model):
             req = urllib.request.Request(base + "/api/v1/tasks" + route, headers={
                 "Authorization": "Bearer " + token, "Content-Type": "application/json"},
                 data=json.dumps(body).encode() if body is not None else None, method=method)
-            with urllib.request.urlopen(req, timeout=timeout) as response:
-                raw = response.read()
-                return json.loads(raw) if raw else None
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as response:
+                    raw = response.read()
+                    return json.loads(raw) if raw else None
+            except urllib.error.HTTPError as error:
+                detail = error.read(2048).decode(errors="replace")
+                raise RuntimeError(f"{req.get_method()} {route or '/'} returned {error.code}: {detail}") from error
 
-        task = api("", {"name": "local workload qualification", "network": "lab-mesh", "token_limit": 3000000,
-                        "nodes": [{"name": name, "level": "L1"} for name in ("worker", "peer")]})["id"]
-        route = "/" + task
-        directory = data / "tasks" / task
+        task = route = directory = None
+        if gate != "loaded-api":
+            task = api("", {"name": "local workload qualification", "network": "lab-mesh", "token_limit": 3000000,
+                            "nodes": [{"name": name, "level": "L1"} for name in ("worker", "peer")]})["id"]
+            route = "/" + task
+            directory = data / "tasks" / task
 
         def execute(argv, timeout=20, node="worker", task_id=task):
             conn = http.client.HTTPConnection("localhost", timeout=timeout + 5)
@@ -212,54 +227,58 @@ def exercise(data, runtime, model):
             if not model.started.wait(10):
                 raise RuntimeError("production Pi did not reach the local model fixture")
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            samples = []
-            for i in range(24):
-                prompt()
-                marker = "ready-" + str(i)
-                job = pool.submit(execute, ["sh", "-c", "sleep 15 & child=$!; echo ready > out/" + marker + "; wait \"$child\""])
-                deadline = time.monotonic() + 5
-                while not (directory / "workspace/out" / marker).exists():
-                    if job.done() or time.monotonic() >= deadline:
-                        raise RuntimeError("guest job missing ready marker")
-                    time.sleep(.003)
-                start = time.perf_counter()
-                api(route + "/interrupt", {})
-                result = job.result(timeout=3)
-                state = api(route)
-                if result["exit_code"] != 137 or not result["cancelled"] or state["state"] != "IDLE" or state.get("reserved_usd", 0):
-                    raise RuntimeError("task did not quiesce after interrupt")
-                samples.append((time.perf_counter() - start) * 1000)
-            p95 = sorted(samples)[math.ceil(.95 * len(samples)) - 1]
-            print(f"MEASURE production REST/Pi/crun/Guest interrupt n=24 P95={p95:.3f} ms", flush=True)
-            failed = p95 > 50
+        status = []
+        if gate in {"all", "interrupt"}:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                samples = []
+                for i in range(24):
+                    prompt()
+                    marker = "ready-" + str(i)
+                    job = pool.submit(execute, ["sh", "-c", "sleep 15 & child=$!; echo ready > out/" + marker + "; wait \"$child\""])
+                    deadline = time.monotonic() + 5
+                    while not (directory / "workspace/out" / marker).exists():
+                        if job.done() or time.monotonic() >= deadline:
+                            raise RuntimeError("guest job missing ready marker")
+                        time.sleep(.003)
+                    start = time.perf_counter()
+                    api(route + "/interrupt", {})
+                    result = job.result(timeout=3)
+                    state = api(route)
+                    if result["exit_code"] != 137 or not result["cancelled"] or state["state"] != "IDLE" or state.get("reserved_usd", 0):
+                        raise RuntimeError("task did not quiesce after interrupt")
+                    samples.append((time.perf_counter() - start) * 1000)
+                p95 = sorted(samples)[math.ceil(.95 * len(samples)) - 1]
+                print(f"MEASURE production REST/Pi/crun/Guest interrupt n=24 P95={p95:.3f} ms", flush=True)
+                status.append(int(p95 > 50))
 
-            model.complete_turn = True
-            prompt()
-            job = pool.submit(execute, ["sh", "-c", "touch out/limit-ready; sleep 15 & wait"])
-            deadline = time.monotonic() + 5
-            while not (directory / "workspace/out/limit-ready").exists():
-                if job.done() or time.monotonic() >= deadline:
-                    raise RuntimeError("quota test command did not start")
-                time.sleep(.005)
-            current = api(route)
-            reserved = current["reserved_tokens"]
-            cap = current["used_tokens"] + current.get("estimated_tokens", 0) + reserved
-            api(route, {"token_limit": cap}, "PATCH")
-            model.release.set()
-            outcome = job.result(timeout=8)
-            deadline = time.monotonic() + 8
-            while time.monotonic() < deadline:
+                model.complete_turn = True
+                prompt()
+                job = pool.submit(execute, ["sh", "-c", "touch out/limit-ready; sleep 15 & wait"])
+                deadline = time.monotonic() + 5
+                while not (directory / "workspace/out/limit-ready").exists():
+                    if job.done() or time.monotonic() >= deadline:
+                        raise RuntimeError("quota test command did not start")
+                    time.sleep(.005)
                 current = api(route)
-                if current["state"] == "PAUSED" and not current.get("reserved_tokens"):
-                    break
-                time.sleep(.05)
-            if current["state"] != "PAUSED" or current.get("reserved_tokens") or current["used_tokens"] != reserved or not outcome["cancelled"] or outcome["exit_code"] != 137:
-                raise RuntimeError("token limit did not pause, settle and cancel the task")
-            api(route, {"token_limit": 3000000}, "PATCH")
-            if api(route)["state"] != "IDLE":
-                raise RuntimeError("replenishing tokens did not release the task")
-            print(f"PASS token limit={cap}, confirmed={reserved}, remaining reservation=0, guest exit=137, replenished=IDLE", flush=True)
+                reserved = current["reserved_tokens"]
+                cap = current["used_tokens"] + current.get("estimated_tokens", 0) + reserved
+                api(route, {"token_limit": cap}, "PATCH")
+                model.release.set()
+                outcome = job.result(timeout=8)
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    current = api(route)
+                    if current["state"] == "PAUSED" and not current.get("reserved_tokens"):
+                        break
+                    time.sleep(.05)
+                if current["state"] != "PAUSED" or current.get("reserved_tokens") or current["used_tokens"] != reserved or not outcome["cancelled"] or outcome["exit_code"] != 137:
+                    raise RuntimeError("token limit did not pause, settle and cancel the task")
+                api(route, {"token_limit": 3000000}, "PATCH")
+                if api(route)["state"] != "IDLE":
+                    raise RuntimeError("replenishing tokens did not release the task")
+                print(f"PASS token limit={cap}, confirmed={reserved}, remaining reservation=0, guest exit=137, replenished=IDLE", flush=True)
+
+        if gate in {"all", "pid-limit", "oom-recovery"}:
             model.complete_turn = False
             prompt()
             group = Path(env.get("SBOX_TARGETS_CGROUP", "/sys/fs/cgroup/sbox.slice/sbox-targets.slice")) / identity(task, "worker", "L1")
@@ -267,52 +286,56 @@ def exercise(data, runtime, model):
             control = subprocess.check_output(["systemctl", "show", unit, "-p", "ControlGroup", "--value"], text=True).strip()
             observer_env = dict(env, SBOX_OBSERVE_TARGET=str(group), SBOX_OBSERVE_AGENT=str(agent),
                                 SBOX_OBSERVE_CONTROL="/sys/fs/cgroup" + control)
-            with subprocess.Popen([repo / "scripts/verify-isolation-window.py"], env=observer_env,
-                                  stdout=subprocess.PIPE, text=True) as observer:
-                ready = observer.stdout.readline()
-                if "observing" not in ready:
-                    raise RuntimeError("isolation observer failed to arm: " + ready)
-                limit = group / "pids.max"
-                initial = limit.read_text()
-                try:
-                    limit.write_text((group / "pids.current").read_text())
-                    with contextlib.suppress(RuntimeError):
-                        execute(["true"], 3)
-                finally:
-                    limit.write_text(initial)
-                print(ready + observer.communicate(timeout=18)[0], end="", flush=True)
-                failed |= observer.returncode != 0
-
-            # The supervisor removes a dead node's cgroup. Its parent retains the OOM counter.
-            observer_env.update(SBOX_OBSERVE_TARGET=str(group.parent), SBOX_OBSERVE_EVENT="oom_kill")
-            with subprocess.Popen([repo / "scripts/verify-isolation-window.py"], env=observer_env,
-                                  stdout=subprocess.PIPE, text=True) as observer:
-                ready = observer.stdout.readline()
-                if "observing" not in ready:
-                    raise RuntimeError("OOM observer failed to arm: " + ready)
-                limit = group / "memory.max"
-                original = limit.read_text()
-                current = int((group / "memory.current").read_text())
-                try:
-                    limit.write_text(str(current + 32 * 1024**2))
-                    with contextlib.suppress(RuntimeError, OSError, http.client.HTTPException):
-                        execute(["python3", "-c", "bytearray(64 * 1024**2)"], 5)
-                finally:
+            if gate in {"all", "pid-limit"}:
+                with subprocess.Popen([sys.executable, repo / "scripts/verify-isolation-window.py"], env=observer_env,
+                                      stdout=subprocess.PIPE, text=True) as observer:
+                    ready = observer.stdout.readline()
+                    if "observing" not in ready:
+                        raise RuntimeError("isolation observer failed to arm: " + ready)
+                    limit = group / "pids.max"
+                    initial = limit.read_text()
                     try:
-                        limit.write_text(original)
-                    except OSError as error:
-                        if error.errno not in (errno.ENOENT, errno.ENODEV):
-                            raise
-                print(ready + observer.communicate(timeout=18)[0], end="", flush=True)
-                failed |= observer.returncode != 0
-            state = api(route)
-            nodes = {n["name"]: n["state"] for n in state["nodes"]}
-            if nodes["worker"] != "FAILED" or execute(["true"], node="peer")["exit_code"] != 0:
-                raise RuntimeError("OOM did not isolate the failed worker: " + str(nodes))
-            print(f"MEASURE after OOM: worker={nodes['worker']}, peer exec=0, task={state['state']}", flush=True)
+                        limit.write_text((group / "pids.current").read_text())
+                        with contextlib.suppress(RuntimeError):
+                            execute(["true"], 3)
+                    finally:
+                        limit.write_text(initial)
+                    print(ready + observer.communicate(timeout=18)[0], end="", flush=True)
+                    status.append(observer.returncode)
+            if gate in {"all", "oom-recovery"}:
+                # The supervisor removes a dead node's cgroup. Its parent retains the OOM counter.
+                observer_env.update(SBOX_OBSERVE_TARGET=str(group.parent), SBOX_OBSERVE_EVENT="oom_kill")
+                with subprocess.Popen([sys.executable, repo / "scripts/verify-isolation-window.py"], env=observer_env,
+                                      stdout=subprocess.PIPE, text=True) as observer:
+                    ready = observer.stdout.readline()
+                    if "observing" not in ready:
+                        raise RuntimeError("OOM observer failed to arm: " + ready)
+                    limit = group / "memory.max"
+                    original = limit.read_text()
+                    current = int((group / "memory.current").read_text())
+                    try:
+                        limit.write_text(str(current + 32 * 1024**2))
+                        with contextlib.suppress(RuntimeError, OSError, http.client.HTTPException):
+                            execute(["python3", "-c", "bytearray(64 * 1024**2)"], 5)
+                    finally:
+                        try:
+                            limit.write_text(original)
+                        except OSError as error:
+                            if error.errno not in (errno.ENOENT, errno.ENODEV):
+                                raise
+                    print(ready + observer.communicate(timeout=18)[0], end="", flush=True)
+                    status.append(observer.returncode)
+                state = api(route)
+                nodes = {n["name"]: n["state"] for n in state["nodes"]}
+                if nodes["worker"] != "FAILED" or execute(["true"], node="peer")["exit_code"] != 0:
+                    raise RuntimeError("OOM did not isolate the failed worker: " + str(nodes))
+                print(f"MEASURE after OOM: worker={nodes['worker']}, peer exec=0, task={state['state']}", flush=True)
             api(route + "/interrupt", {})
-        result = aggregate_load(api, prompt, execute, env, base)
-        return 1 if failed else result
+        if gate in {"all", "loaded-api"}:
+            status.append(aggregate_load(api, prompt, execute, env, base))
+        if any(code not in {0, 2} for code in status):
+            return 1
+        return 2 if 2 in status else 0
     finally:
         subprocess.run(["systemctl", "stop", unit], stdout=subprocess.DEVNULL, check=False)
         daemon.wait(timeout=25)
@@ -325,6 +348,9 @@ def exercise(data, runtime, model):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--gate", choices=("all", "interrupt", "pid-limit", "oom-recovery", "loaded-api"), default="all")
+    args = parser.parse_args()
     hardware = os.environ.get("SBOX_HARDWARE_DIR")
     if os.geteuid() or not hardware or os.environ.get("SBOX_NETWORK_ENABLED") != "1":
         print("UNAVAILABLE production workload qualification needs the physical network host")
@@ -343,7 +369,7 @@ def main():
             server.complete_turn = False
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
-                return exercise(Path(d), runtime, server)
+                return exercise(Path(d), runtime, server, args.gate)
             finally:
                 server.shutdown()
 

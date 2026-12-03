@@ -13,6 +13,7 @@ export async function serveFixture(dist) {
   const events = []
   const snapshots = []
   const log = Buffer.from(Array.from({ length: 1200 }, (_, index) => `line ${String(index).padStart(4, '0')} task output for byte range verification\n`).join(''))
+  let priced = true
   const counts = { terminal: 0, interrupt: 0, restore: 0, patch: 0, log: [], sent: 0, saturated: 0, replay: [], replayPages: [] }
   let task
   let tasksCreated = 0
@@ -70,7 +71,7 @@ export async function serveFixture(dist) {
           task = { ...config, id, state: 'IDLE', spent_usd: 0, nodes: config.nodes.map((node) => ({ ...node, state: 'READY', pss_bytes: 42 * 1024 ** 2 })) }
           event('task.created', task)
           json(response, 201, task)
-        } else json(response, 200, task ? [task] : [])
+        } else json(response, 200, task ? [task] : [], { 'X-Sbox-USD-Budget': priced ? 'configured' : 'unpriced' })
         return
       }
       const prefix = `/api/v1/tasks/${task?.id}`
@@ -196,6 +197,7 @@ export async function serveFixture(dist) {
       event('task.state', task)
       event('budget.exceeded', { spent_usd: task.spent_usd, text: quota === 'tokens' ? 'Token limit reached' : 'Budget limit reached' })
     },
+    useUnpricedModel() { priced = false },
     initialize() {
       event('telemetry', { cpu_percent: 34, ram_bytes: 1.8 * 1024 ** 3, ram_limit: 48 * 1024 ** 3, quota_bytes: 1.2 * 1024 ** 3, quota_limit: 4 * 1024 ** 3, node_pss_bytes: { 'worker-a': 43 * 1024 ** 2, 'worker-b': null } })
       event('exec.started', { exec_id: 'build-1', argv: ['sbx', 'exec', 'worker-a', '--', 'make', '-j8'], node: 'worker-a' })

@@ -1,6 +1,7 @@
 mod control;
 mod socket;
 mod sys;
+mod trace;
 mod wire;
 
 use std::ffi::{CStr, OsString};
@@ -147,6 +148,7 @@ fn run(args: &[OsString]) -> io::Result<()> {
         return socket::serve_channel(gate, serve(sys::WORKSPACE, false, ""));
     }
     if args.is_empty() && process::id() == 1 {
+        let pid1 = trace::uptime_us();
         boot_mounts().map_err(|error| io::Error::other(format!("VM mounts: {error}")))?;
         let cmdline = fs::read_to_string("/proc/cmdline")?;
         if let Some(ip) = kernel_option(&cmdline, "sbox.ipv4") {
@@ -155,6 +157,11 @@ fn run(args: &[OsString]) -> io::Result<()> {
         }
         let listener = socket::vsock_listener()?;
         socket::listen(&listener)?;
+        if kernel_option(&cmdline, "sbox.trace") == Some("1") {
+            if let Err(error) = trace::boot(pid1) {
+                eprintln!("SBOX profile unavailable: {error}");
+            }
+        }
         socket::accept_clients(listener, true, serve(sys::WORKSPACE, true, &cmdline))
     } else if (2..=3).contains(&args.len()) && args[0] == unix_mode {
         let path = sys::c_string(&args[1])?;

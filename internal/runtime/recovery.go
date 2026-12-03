@@ -15,7 +15,23 @@ import (
 // Recover exclusively claims the runtime directory and reaps command groups
 // recorded there by a previous daemon. Call it before exposing the API.
 func (m *Manager) Recover(ctx context.Context) error {
+	return m.recover(ctx, nil)
+}
+
+// RecoverWithWorkspaces replays interrupted restores after stopping stale
+// execution domains and before the daemon lets Pi or a guest open a workspace.
+func (m *Manager) RecoverWithWorkspaces(ctx context.Context, data string, committed func(task, operation string) (bool, error)) error {
+	if !filepath.IsAbs(data) || committed == nil {
+		return errors.New("workspace recovery requires a data directory and a commit resolver")
+	}
+	return m.recover(ctx, func() error { return recoverWorkspaceRestores(ctx, data, committed) })
+}
+
+func (m *Manager) recover(ctx context.Context, recoverWorkspaces func() error) error {
 	if os.Geteuid() != 0 {
+		if recoverWorkspaces != nil {
+			return recoverWorkspaces()
+		}
 		return nil
 	}
 	if err := m.stateRoot(); err != nil {
@@ -35,7 +51,11 @@ func (m *Manager) Recover(ctx context.Context) error {
 		return fmt.Errorf("runtime state already has an owner: %w", err)
 	}
 	m.lease = lock
-	if err := m.reapStale(ctx); err != nil {
+	err = m.reapStale(ctx)
+	if err == nil && recoverWorkspaces != nil {
+		err = recoverWorkspaces()
+	}
+	if err != nil {
 		m.lease = nil
 		return errors.Join(err, lock.Close())
 	}
