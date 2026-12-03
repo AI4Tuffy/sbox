@@ -164,14 +164,14 @@ EOF_SLICE
 }
 
 restore_vm_cache() {
-    local work=$1 vsock=$2 file files=(virtiofsd vmlinux l2-kernel.config)
+    local work=$1 vsock=$2 file files=(virtiofsd vmlinux l2-bzImage l2-kernel.config)
     if [[ $vsock == true ]]; then files+=(bzImage l3-kernel.config); fi
     for file in "${files[@]}" SHA256SUMS; do
         [[ -f $cache/$file && ! -L $cache/$file ]] || return 1
     done
     (cd -- "$cache" && sha256sum -- "${files[@]}" | cmp -s - SHA256SUMS) || return 1
     install -m 0755 "$cache/virtiofsd" "$work/bin/virtiofsd" || return 1
-    install -m 0644 "$cache/vmlinux" "$work/vmlinux" || return 1
+    install -m 0644 "$cache/vmlinux" "$cache/l2-bzImage" "$work/" || return 1
     install -m 0644 "$cache/l2-kernel.config" "$evidence/l2-kernel.config" || return 1
     if [[ $vsock == true ]]; then
         install -m 0644 "$cache/bzImage" "$work/bzImage" || return 1
@@ -182,11 +182,11 @@ restore_vm_cache() {
 }
 
 save_vm_cache() {
-    local work=$1 vsock=$2 files=(virtiofsd vmlinux l2-kernel.config)
+    local work=$1 vsock=$2 files=(virtiofsd vmlinux l2-bzImage l2-kernel.config)
     if [[ $vsock == true && ! -f $work/bzImage ]]; then return 0; fi
     mkdir -p -- "$cache" || return 1
     install -m 0755 "$work/bin/virtiofsd" "$cache/virtiofsd" || return 1
-    install -m 0644 "$work/vmlinux" "$evidence/l2-kernel.config" "$cache/" || return 1
+    install -m 0644 "$work/vmlinux" "$work/l2-bzImage" "$evidence/l2-kernel.config" "$cache/" || return 1
     if [[ $vsock == true ]]; then
         files+=(bzImage l3-kernel.config)
         install -m 0644 "$work/bzImage" "$evidence/l3-kernel.config" "$cache/" || return 1
@@ -240,6 +240,7 @@ prepare_vms() {
     fi
     tail -n 4 "$evidence/l2-kernel.log"
     cp -- "$profile/vmlinux" "$work/vmlinux" || return 1
+    cp -- "$profile/arch/x86/boot/bzImage" "$work/l2-bzImage" || return 1
     cp -- "$profile/.config" "$evidence/l2-kernel.config" || return 1
     rm -rf -- "$profile"
     if [[ $vsock == true ]] && ! prepare_l3_kernel "$work" "$source" "$baseline"; then
@@ -505,7 +506,7 @@ full() {
         "SBOX_GUEST=$guest" "SBOX_SBX=$sbx" "SBOX_BASE_IMAGE=$stage/base.erofs"
         "SBOX_TARGETS_CGROUP=/sys/fs/cgroup/$target_slice" "SBOX_AGENT_CGROUP=/sys/fs/cgroup/$agent_slice"
         "SBOX_CLOUD_HYPERVISOR=$stage/bin/cloud-hypervisor" "SBOX_VIRTIOFSD=$stage/bin/virtiofsd"
-        "SBOX_KERNEL=$stage/vmlinux" "SBOX_L3_KERNEL=$stage/bzImage" SBOX_NETWORK_ENABLED=1)
+        "SBOX_KERNEL=$stage/l2-bzImage" "SBOX_L3_KERNEL=$stage/bzImage" SBOX_NETWORK_ENABLED=1)
     if [[ $selected == workloads ]]; then
         record_status VM 'NOT SELECTED (qualification-workloads branch omits VM assets and gates)'
     elif [[ $kvm == true ]]; then

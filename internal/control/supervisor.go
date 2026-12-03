@@ -282,10 +282,18 @@ func (c *Core) unix(b *live, path string, h http.Handler) error {
 	}()
 	return nil
 }
-func (c *Core) start(ctx context.Context, t state.Task, b *live) error {
+func (c *Core) start(ctx context.Context, t state.Task, b *live, restoring bool) error {
 	workspace := c.workspace(t.ID)
 	if err := rt.CheckRestoreResolved(workspace); err != nil {
 		return conflict(err.Error())
+	}
+	var piSession string
+	if t.Engine == "pi" && !restoring {
+		var err error
+		piSession, err = c.selectedPiSession(t.ID, workspace)
+		if err != nil {
+			return err
+		}
 	}
 	if err := c.startNodes(ctx, t, b, workspace); err != nil {
 		return err
@@ -323,7 +331,7 @@ func (c *Core) start(ctx context.Context, t state.Task, b *live) error {
 		}
 	}
 	life, cancel := context.WithCancel(c.ctx)
-	cmd, e := c.Runtime.AgentCommand(life, rt.AgentSpec{TaskID: t.ID, Workspace: workspace, ControlSocket: ctl, ModelSocket: model, Argv: agent.Argv(t.Engine, c.Proxy.Tariff.Model), Env: []string{"PI_CODING_AGENT_DIR=/tmp/sbox-pi", "SBOX_TASK_TOKEN=" + fake, "ANTHROPIC_BASE_URL=http://127.0.0.1:8174", "OPENAI_BASE_URL=http://127.0.0.1:8174/v1", "ANTHROPIC_API_KEY=" + fake, "OPENAI_API_KEY=" + fake}})
+	cmd, e := c.Runtime.AgentCommand(life, rt.AgentSpec{TaskID: t.ID, Workspace: workspace, ControlSocket: ctl, ModelSocket: model, Argv: agent.Argv(t.Engine, c.Proxy.Tariff.Model, piSession), Env: []string{"PI_CODING_AGENT_DIR=/tmp/sbox-pi", "SBOX_TASK_TOKEN=" + fake, "ANTHROPIC_BASE_URL=http://127.0.0.1:8174", "OPENAI_BASE_URL=http://127.0.0.1:8174/v1", "ANTHROPIC_API_KEY=" + fake, "OPENAI_API_KEY=" + fake}})
 	if e != nil {
 		cancel()
 		return e
@@ -537,7 +545,7 @@ func (c *Core) consume(id string, b *live, s *agent.Session) {
 				if e != nil {
 					panic(e)
 				}
-				if t.State == "RUNNING" && ev.CheckpointTimestamp != 0 && l2CheckpointTask(t) {
+				if t.State == "RUNNING" && ev.CheckpointTimestamp != 0 && t.Engine == "pi" {
 					b.checkpointing = true
 					c.workers.Go(func() { c.saveCompletedTurn(id, b, s, ev.CheckpointTimestamp) })
 				} else if t.State == "RUNNING" && len(b.jobs) == 0 {
@@ -615,7 +623,7 @@ func (c *Core) message(ctx context.Context, id, kind, msg string) error {
 		s = nil
 	}
 	if s == nil {
-		e = c.start(boot, t, b)
+		e = c.start(boot, t, b, false)
 		b.mu.Lock()
 		s = b.agent
 		b.mu.Unlock()

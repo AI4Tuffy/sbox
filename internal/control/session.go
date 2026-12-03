@@ -9,9 +9,33 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	rt "sbox/internal/runtime"
 )
 
 const sessionPrefix = "/workspace/.sbox/sessions/"
+
+func (c *Core) selectedPiSession(id, workspace string) (string, error) {
+	file, restored, err := c.Store.PiSession(id)
+	if err != nil {
+		return "", err
+	}
+	if file == "" && restored != "" {
+		_, file = rt.RestoredSessionPaths(restored)
+	}
+	if file == "" {
+		return "", nil
+	}
+	path := sessionPrefix + file
+	if _, ok := checkpointSessionName(path); !ok {
+		return "", errors.New("invalid selected Pi session")
+	}
+	info, err := os.Lstat(filepath.Join(filepath.Dir(workspace), "agent-sessions", file))
+	if err != nil || !info.Mode().IsRegular() {
+		return "", errors.Join(errors.New("selected Pi session is unavailable"), err)
+	}
+	return path, nil
+}
 
 func archivedSession(checkpoint, path string) (*os.File, error) {
 	rel, ok := strings.CutPrefix(path, sessionPrefix)

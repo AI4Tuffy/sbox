@@ -92,6 +92,7 @@ func TestPhysicalRestoreQuotaAccounting(t *testing.T) {
 				t.Log("the candidate alone reflinks successfully under identical hard limits in a fresh project")
 			})
 		}
+		t.Run("ForeignProject", testPhysicalForeignQuota)
 		t.Run("AlternateRoot", testPhysicalAlternateRestoreProject)
 		t.Run("DurableFallback", testPhysicalAlternateQuotaFallback)
 		t.Run("LegacySymlink", testPhysicalRestoreLegacySymlink)

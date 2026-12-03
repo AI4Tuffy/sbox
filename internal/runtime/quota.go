@@ -218,7 +218,14 @@ func (m *Manager) configureQuota(ctx context.Context, taskID, path string, file 
 	if err := os.MkdirAll(registry, 0700); err != nil {
 		return err
 	}
-	lock, err := os.OpenFile(filepath.Join(registry, "lock"), os.O_CREATE|os.O_RDWR, 0600)
+	info, err := os.Lstat(registry)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || info.Mode().Perm()&0077 != 0 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+		return errors.New("project registry must be a private host-owned directory")
+	}
+	lock, err := os.OpenFile(filepath.Join(registry, "lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return err
 	}
@@ -239,25 +246,43 @@ func (m *Manager) configureQuota(ctx context.Context, taskID, path string, file 
 	if err != nil {
 		return err
 	}
-	for {
+	for ; id != 0; id++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		filePath := filepath.Join(registry, strconv.FormatUint(uint64(id), 10))
 		existing, err := os.ReadFile(filePath)
-		if errors.Is(err, os.ErrNotExist) {
-			if err := os.WriteFile(filePath, record, 0600); err != nil {
-				return err
+		if err == nil {
+			if string(record) == string(existing) {
+				break
 			}
-			break
+			if attrs.Project != 0 {
+				return errors.New("quota path is assigned to another task project")
+			}
+			continue
 		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		// Project IDs are filesystem-wide. A fresh local registry must never
+		// adopt a quota assigned by an administrator or another data root.
+		if attrs.Project != 0 {
+			return errors.New("preassigned XFS project has no SBOX ownership record")
+		}
+		available, err := unusedXFSProject(file, id)
 		if err != nil {
 			return err
 		}
-		if string(record) == string(existing) {
-			break
+		if !available {
+			continue
 		}
-		if attrs.Project != 0 {
-			return errors.New("quota path is assigned to another task project")
+		if err := registerXFSProject(registry, filePath, record); err != nil {
+			return err
 		}
-		id++
+		break
+	}
+	if id == 0 {
+		return errors.New("XFS project identifiers exhausted")
 	}
 	if attrs.Project != id || attrs.Flags&projectInherit == 0 {
 		if err := m.assignProject(ctx, file, id); err != nil {
@@ -276,6 +301,35 @@ func (m *Manager) configureQuota(ctx context.Context, taskID, path string, file 
 		return errors.New("XFS did not enforce the configured project limits")
 	}
 	return nil
+}
+
+func unusedXFSProject(file *os.File, id uint32) (bool, error) {
+	var q diskQuota
+	err := quotaCall(file, quotaGet, uintptr(id), unsafe.Pointer(&q))
+	if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH) {
+		return true, nil
+	}
+	return q.Blocks == 0 && q.Inodes == 0 && q.BlockHard == 0 && q.InodeHard == 0 && q.BlockSoft == 0 && q.InodeSoft == 0, err
+}
+
+// The caller holds the registry lock. Publish ownership durably before
+// changing XFS attributes, so a restart can complete an interrupted assignment.
+func registerXFSProject(registry, path string, record []byte) error {
+	f, err := os.CreateTemp(registry, ".project-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(record); err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	if err := os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	return syncDirectories(registry)
 }
 
 func (m *Manager) assignProject(ctx context.Context, dir *os.File, id uint32) error {

@@ -122,6 +122,7 @@ func Open(path string) (*Store, error) {
  CREATE TABLE IF NOT EXISTS revoked_sessions(digest BLOB PRIMARY KEY, expires INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id), body BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS restore_commits(task TEXT PRIMARY KEY REFERENCES tasks(id), operation TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS pi_active_sessions(task TEXT PRIMARY KEY REFERENCES tasks(id), file TEXT NOT NULL);
  `)
 	if err != nil {
 		db.Close()
@@ -535,14 +536,14 @@ func (s *Store) Snapshots(id string) ([]Snapshot, error) {
 	return items, rows.Err()
 }
 func (s *Store) RecordSnapshot(id string, sn Snapshot, restore bool) error {
-	return s.recordSnapshot(id, sn, restore, "")
+	return s.recordSnapshot(id, sn, restore, "", "")
 }
 
-func (s *Store) CommitRestore(id string, sn Snapshot, operation string) error {
-	if operation == "" {
-		return errors.New("restore commit requires an operation identifier")
+func (s *Store) CommitRestore(id string, sn Snapshot, operation, file string) error {
+	if operation == "" || file == "" {
+		return errors.New("restore commit requires an operation identifier and a Pi session file")
 	}
-	return s.recordSnapshot(id, sn, true, operation)
+	return s.recordSnapshot(id, sn, true, operation, file)
 }
 
 func (s *Store) RestoreIsCommitted(id, operation string) (bool, error) {
@@ -554,7 +555,26 @@ func (s *Store) RestoreIsCommitted(id, operation string) (bool, error) {
 	return current == operation, err
 }
 
-func (s *Store) recordSnapshot(id string, sn Snapshot, restore bool, operation string) error {
+// PiSession returns the explicitly selected conversation, with the restore
+// operation available for databases created before explicit tracking.
+func (s *Store) PiSession(id string) (file, restore string, err error) {
+	err = s.db.QueryRow(`SELECT COALESCE(a.file,''),COALESCE(r.operation,'')
+		FROM tasks t LEFT JOIN pi_active_sessions a ON a.task=t.id LEFT JOIN restore_commits r ON r.task=t.id
+		WHERE t.id=?`, id).Scan(&file, &restore)
+	return
+}
+
+func savePiSession(q interface {
+	Exec(string, ...any) (sql.Result, error)
+}, id, file string) error {
+	_, err := q.Exec(`INSERT INTO pi_active_sessions(task,file) VALUES(?,?)
+		ON CONFLICT(task) DO UPDATE SET file=excluded.file WHERE pi_active_sessions.file<>excluded.file`, id, file)
+	return err
+}
+
+func (s *Store) SetPiSession(id, file string) error { return savePiSession(s.db, id, file) }
+
+func (s *Store) recordSnapshot(id string, sn Snapshot, restore bool, operation, file string) error {
 	return s.transaction(id, true, func(tx *sql.Tx) error {
 		t, e := get(tx, id)
 		if e != nil {
@@ -583,6 +603,9 @@ func (s *Store) recordSnapshot(id string, sn Snapshot, restore bool, operation s
 		}
 		if operation != "" {
 			if _, e = tx.Exec("INSERT INTO restore_commits(task,operation) VALUES(?,?) ON CONFLICT(task) DO UPDATE SET operation=excluded.operation", id, operation); e != nil {
+				return e
+			}
+			if e = savePiSession(tx, id, file); e != nil {
 				return e
 			}
 		}

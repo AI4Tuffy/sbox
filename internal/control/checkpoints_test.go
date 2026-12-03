@@ -86,6 +86,53 @@ func TestColdPiRestoreKeepsAccounting(t *testing.T) {
 	}
 }
 
+func TestSelectedPiSessionCanAdvanceAfterRestore(t *testing.T) {
+	root := t.TempDir()
+	db, err := state.Open(filepath.Join(root, "sbox.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	c := &Core{Data: root, Store: db}
+	id := "task"
+	if err := db.Create(state.Task{ID: id, Engine: "pi", State: "IDLE"}); err != nil {
+		t.Fatal(err)
+	}
+	workspace := c.workspace(id)
+	sessions := filepath.Join(filepath.Dir(workspace), "agent-sessions")
+	if err := os.MkdirAll(sessions, 0700); err != nil {
+		t.Fatal(err)
+	}
+	assertSelected := func(want string) {
+		t.Helper()
+		if got, err := c.selectedPiSession(id, workspace); err != nil || got != want {
+			t.Fatalf("selected Pi session = %q, error %v, want %q", got, err, want)
+		}
+	}
+	assertSelected("")
+	operation := state.ID()
+	_, fork := rt.RestoredSessionPaths(operation)
+	for _, file := range []string{fork, "later-native.jsonl"} {
+		if err := os.WriteFile(filepath.Join(sessions, file), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.CommitRestore(id, state.Snapshot{ID: "checkpoint"}, operation, fork); err != nil {
+		t.Fatal(err)
+	}
+	assertSelected(sessionPrefix + fork)
+	if err := db.SetPiSession(id, "later-native.jsonl"); err != nil {
+		t.Fatal(err)
+	}
+	assertSelected(sessionPrefix + "later-native.jsonl")
+	if err := os.Remove(filepath.Join(sessions, "later-native.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.selectedPiSession(id, workspace); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing selection silently fell back to another Pi conversation: %v", err)
+	}
+}
+
 func TestRealPiCompletedTurnMatchesArchivedLeaf(t *testing.T) {
 	pi := os.Getenv("SBOX_PI_BIN")
 	if pi == "" {
@@ -183,6 +230,29 @@ func TestRealPiCompletedTurnMatchesArchivedLeaf(t *testing.T) {
 				t.Fatalf("published Pi fork lost the archived leaf: %q %v", actual, err)
 			}
 			t.Log("real Pi cloned inside the staged directory and reopened the synced canonical fork")
+			later := time.Now().Add(time.Minute)
+			if err := os.Chtimes(path, later, later); err != nil {
+				t.Fatal(err)
+			}
+			canonical := filepath.Join(sessions, final)
+			args := agent.Argv("pi", "fixture", canonical)
+			restart, stop := context.WithCancel(ctx)
+			relaunch := exec.CommandContext(restart, pi, append(args[1:], "--no-tools", "--session-dir", sessions)...)
+			relaunch.Dir, relaunch.Env = cmd.Dir, cmd.Env
+			reopened := agent.New(relaunch, "pi")
+			defer stop()
+			if err := reopened.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				stop()
+				for range reopened.Events() {
+				}
+			}()
+			if actual, err := reopened.SessionPath(ctx); err != nil || actual != canonical {
+				t.Fatalf("restarted Pi opened %q, expected committed fork %q: %v", actual, canonical, err)
+			}
+			t.Log("real restarted Pi opened the committed fork despite the abandoned session's newer modification time")
 			return
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())

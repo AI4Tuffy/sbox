@@ -51,7 +51,7 @@ func ConfigFromEnv() Config {
 		Guest: setting("SBOX_GUEST", "/opt/sbox/bin/sbox-guest"), SBX: setting("SBOX_SBX", "/opt/sbox/bin/sbx"),
 		RootFS: setting("SBOX_ROOTFS", "/opt/sbox/rootfs"), AgentRootFS: setting("SBOX_AGENT_ROOTFS", "/opt/sbox/agent-rootfs"),
 		RuntimesDir: os.Getenv("SBOX_RUNTIMES_DIR"), BaseImage: setting("SBOX_BASE_IMAGE", "/opt/sbox/base.erofs"),
-		Kernel: setting("SBOX_KERNEL", "/opt/sbox/vmlinux"), L3Kernel: setting("SBOX_L3_KERNEL", "/opt/sbox/bzImage"),
+		Kernel: setting("SBOX_KERNEL", "/opt/sbox/l2-bzImage"), L3Kernel: setting("SBOX_L3_KERNEL", "/opt/sbox/bzImage"),
 		RuntimesImage: os.Getenv("SBOX_RUNTIMES_IMAGE"),
 		TargetsCgroup: setting("SBOX_TARGETS_CGROUP", "/sys/fs/cgroup/sbox.slice/sbox-targets.slice"),
 		AgentCgroup:   setting("SBOX_AGENT_CGROUP", "/sys/fs/cgroup/sbox.slice/sbox-control.slice"),
@@ -632,12 +632,46 @@ func dialUnix(path string) func(context.Context) (net.Conn, error) {
 
 type lines struct {
 	mu          sync.Mutex
-	ring        [200]string
+	ring        [200][]byte
 	count       uint64
 	pending     []byte
 	subscribers map[chan []byte]struct{}
 	panicked    bool
+	panicPrefix int
 	onPanic     func()
+}
+
+const kernelPanic = "Kernel panic - not syncing"
+
+// Detect across writes even when a long console line exceeds its replay cap.
+func (l *lines) detectPanic(p []byte) {
+	if l.panicked || len(p) == 0 {
+		return
+	}
+	if l.panicPrefix > 0 {
+		n := min(len(p), len(kernelPanic)-l.panicPrefix)
+		if bytes.Equal(p[:n], []byte(kernelPanic[l.panicPrefix:l.panicPrefix+n])) {
+			l.panicPrefix += n
+			if l.panicPrefix != len(kernelPanic) {
+				return
+			}
+			l.panicked = true
+		}
+		l.panicPrefix = 0
+	}
+	if !l.panicked {
+		l.panicked = bytes.Contains(p, []byte(kernelPanic))
+	}
+	if l.panicked {
+		if l.onPanic != nil {
+			go l.onPanic()
+		}
+		return
+	}
+	end := p[max(0, len(p)-len(kernelPanic)+1):]
+	if start := bytes.LastIndexByte(end, kernelPanic[0]); start >= 0 && bytes.HasPrefix([]byte(kernelPanic), end[start:]) {
+		l.panicPrefix = len(end) - start
+	}
 }
 
 func (l *lines) Write(p []byte) (int, error) {
@@ -654,24 +688,23 @@ func (l *lines) Write(p []byte) (int, error) {
 			}
 		}
 	}
+	l.detectPanic(p)
 	for rest := p; len(rest) > 0; {
 		end := bytes.IndexByte(rest, '\n')
-		part := rest
-		if end >= 0 {
-			part = rest[:end]
-		}
-		l.pending = append(l.pending, part[:min(len(part), 4096-len(l.pending))]...)
 		if end < 0 {
+			l.pending = append(l.pending, rest[:min(len(rest), 4096-len(l.pending))]...)
 			break
 		}
-		line := strings.TrimSuffix(string(l.pending), "\r")
-		l.ring[l.count%uint64(len(l.ring))] = line
-		if !l.panicked && strings.Contains(line, "Kernel panic - not syncing") {
-			l.panicked = true
-			if l.onPanic != nil {
-				go l.onPanic()
-			}
+		part := rest[:min(end, 4096-len(l.pending))]
+		index := l.count % uint64(len(l.ring))
+		line := l.ring[index][:0]
+		// Release previously large slots after short output has displaced them.
+		if cap(line) > 1024 && 4*(len(l.pending)+len(part)) < cap(line) {
+			line = nil
 		}
+		line = append(line, l.pending...)
+		line = append(line, part...)
+		l.ring[index] = bytes.TrimSuffix(line, []byte{'\r'})
 		l.count++
 		l.pending = l.pending[:0]
 		rest = rest[end+1:]
@@ -693,7 +726,7 @@ func (l *lines) listLocked() []string {
 	length := min(count, uint64(len(l.ring)))
 	out := make([]string, 0, length)
 	for i := count - length; i < l.count; i++ {
-		out = append(out, l.ring[i%uint64(len(l.ring))])
+		out = append(out, string(l.ring[i%uint64(len(l.ring))]))
 	}
 	if count > l.count {
 		out = append(out, string(l.pending))
