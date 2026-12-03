@@ -10,11 +10,13 @@ export async function serveFixture(dist) {
   const sockets = new Set()
   const stream = new WebSocketServer({ noServer: true })
   const terminal = new WebSocketServer({ noServer: true })
+  const liveLog = new WebSocketServer({ noServer: true })
+  const liveLogs = new Map()
   const events = []
   const snapshots = []
   const log = Buffer.from(Array.from({ length: 1200 }, (_, index) => `line ${String(index).padStart(4, '0')} task output for byte range verification\n`).join(''))
   let priced = true
-  const counts = { terminal: 0, interrupt: 0, restore: 0, patch: 0, log: [], sent: 0, saturated: 0, replay: [], replayPages: [] }
+  const counts = { terminal: 0, interrupt: 0, restore: 0, patch: 0, log: [], liveLog: [], sent: 0, saturated: 0, replay: [], replayPages: [] }
   let task
   let tasksCreated = 0
   let loadTimer
@@ -198,7 +200,19 @@ export async function serveFixture(dist) {
       channel.send(Buffer.from(serial ? '[sbox fixture] serial console connected\r\n' : '\x1b[32mworker-a\x1b[0m\r\n$ '))
       if (!serial) channel.on('message', (bytes) => channel.send(bytes, { binary: true }))
     })
-    else socket.destroy()
+    else {
+      const entry = liveLogs.get(url.pathname)
+      if (!entry) { socket.destroy(); return }
+      liveLog.handleUpgrade(request, socket, head, (channel) => {
+        const requested = Number(url.searchParams.get('offset'))
+        const offset = Math.max(0, entry.bytes.length - 32768, Math.min(requested, entry.bytes.length))
+        counts.liveLog.push({ requested, offset })
+        entry.channels.add(channel)
+        channel.once('close', () => entry.channels.delete(channel))
+        channel.send(JSON.stringify({ offset }))
+        for (let cursor = offset; cursor < entry.bytes.length; cursor += 8192) channel.send(entry.bytes.subarray(cursor, cursor + 8192))
+      })
+    }
   })
   await new Promise((ready) => server.listen(0, '127.0.0.1', ready))
   return {
@@ -222,6 +236,25 @@ export async function serveFixture(dist) {
       event('telemetry', { cpu_percent: 34, ram_bytes: 1.8 * 1024 ** 3, ram_limit: 48 * 1024 ** 3, quota_bytes: 1.2 * 1024 ** 3, quota_limit: 4 * 1024 ** 3, node_pss_bytes: { 'worker-a': 43 * 1024 ** 2, 'worker-b': null } })
       event('exec.started', { exec_id: 'build-1', argv: ['sbx', 'exec', 'worker-a', '--', 'make', '-j8'], node: 'worker-a' })
       event('exec.finished', { exec_id: 'build-1', argv: ['sbx', 'exec', 'worker-a', '--', 'make', '-j8'], node: 'worker-a', exit_code: 0, duration_ms: 1428, output: '[info] building targets…\n\nCompiling packages\nLinking executable\nWriting build manifest\nBuild completed successfully.' })
+    },
+    startLiveLog() {
+      const id = 'visible-live-log'
+      const entry = { bytes: Buffer.alloc(0), channels: new Set() }
+      liveLogs.set(`/api/v1/tasks/${task.id}/logs/${id}/stream`, entry)
+      event('exec.started', { exec_id: id, argv: ['sbx', 'exec', 'worker-a', '--', 'log-tail'], node: 'worker-a', live_log: true })
+      return {
+        active: () => entry.channels.size,
+        append(text) {
+          const bytes = Buffer.from(text)
+          entry.bytes = Buffer.concat([entry.bytes, bytes])
+          for (const channel of entry.channels) if (channel.readyState === 1) channel.send(bytes)
+        },
+        drop() { for (const channel of entry.channels) channel.terminate() },
+        finish() {
+          event('exec.finished', { exec_id: id, exit_code: 0, duration_ms: 100, output: entry.bytes.toString() })
+          for (const channel of entry.channels) channel.close(1000)
+        },
+      }
     },
     backlog(count) {
       const start = sequence
@@ -274,9 +307,10 @@ export async function serveFixture(dist) {
     },
     async close() {
       clearTimeout(loadTimer)
-      for (const channel of [...stream.clients, ...terminal.clients]) channel.terminate()
+      for (const channel of [...stream.clients, ...terminal.clients, ...liveLog.clients]) channel.terminate()
       stream.close()
       terminal.close()
+      liveLog.close()
       await new Promise((done) => server.close(done))
     },
   }

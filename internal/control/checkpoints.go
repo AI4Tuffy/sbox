@@ -236,18 +236,32 @@ func (c *Core) restoreCheckpoint(ctx context.Context, id string, b *live, s *age
 	operation := state.ID()
 	stage, final := rt.RestoredSessionPaths(operation)
 	workspace := c.workspace(id)
+	sessions := filepath.Join(filepath.Dir(workspace), "agent-sessions")
 	switchAttempted := false
-	err = c.Runtime.RestoreWithJournal(ctx, nodes, checkpoint, operation, func() error {
-		dir, err := os.OpenRoot(filepath.Join(filepath.Dir(workspace), "agent-sessions"))
+	directPiFork := false
+	prepare := func() error {
+		dir, err := os.OpenRoot(sessions)
 		if err != nil {
 			return err
 		}
 		defer dir.Close()
-		published, err := persistPiFork(ctx, dir, checkpoint, sn.Session, sn.Leaf, final)
+		directPiFork, err = persistPiFork(ctx, dir, checkpoint, sn.Session, sn.Leaf, final)
 		if err != nil {
 			return err
 		}
-		if !published {
+		if directPiFork {
+			rt.ObserveRestorePhase(ctx, "Pi canonical fork published and synced")
+		}
+		return nil
+	}
+	err = c.Runtime.RestoreWithPreparation(ctx, nodes, checkpoint, operation, prepare, func() error {
+		rt.ObserveRestorePhase(ctx, "Pi commit callback entered")
+		if !directPiFork {
+			dir, err := os.OpenRoot(sessions)
+			if err != nil {
+				return err
+			}
+			defer dir.Close()
 			archive, err := stageSession(dir, stage, checkpoint, sn.Session)
 			if err != nil {
 				return err
@@ -270,8 +284,8 @@ func (c *Core) restoreCheckpoint(ctx context.Context, id string, b *live, s *age
 			if err := publishSession(dir, stage, path, final); err != nil {
 				return err
 			}
+			rt.ObserveRestorePhase(ctx, "Pi canonical fork published and synced")
 		}
-		rt.ObserveRestorePhase(ctx, "Pi canonical fork published and synced")
 		switchAttempted = true
 		if err := s.Switch(ctx, sessionPrefix+final); err != nil {
 			return err
@@ -308,7 +322,7 @@ func (c *Core) restoreCheckpoint(ctx context.Context, id string, b *live, s *age
 			return errors.Join(err, switchErr, c.release(id, b, true), c.set(id, "FAILED"))
 		}
 	}
-	if finishErr := rt.FinalizeManagedRestore(workspace, operation, committed); finishErr != nil {
+	if finishErr := rt.FinalizePreparedRestore(ctx, workspace, operation, committed, directPiFork); finishErr != nil {
 		err = errors.Join(err, finishErr)
 		if !committed && !cold {
 			err = errors.Join(err, c.release(id, b, true), c.set(id, "FAILED"))

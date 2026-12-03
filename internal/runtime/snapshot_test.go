@@ -168,7 +168,7 @@ func TestRestoreRollbackQuiescesEveryModifiedVMBeforeWorkspaceSwap(t *testing.T)
 		}
 		nodes = append(nodes, n)
 	}
-	if err := New(Config{}).rollbackRestore(t.Context(), nodes, nodes, journal, root); err == nil {
+	if err := New(Config{}).rollbackRestore(t.Context(), nodes, nodes, journal, root, false); err == nil {
 		t.Fatal("expected an error reloading the rollback checkpoint")
 	}
 	want := []string{"first:vm.delete:target", "second:vm.delete:target", "first:vm.restore:original", "second:vm.restore:original"}
@@ -185,6 +185,35 @@ func TestRestoreMemoryMode(t *testing.T) {
 		options := restoreMemoryOptions("/checkpoint", tc.ram, tc.demand)
 		if options["source_url"] != fileURL("/checkpoint") || (options["memory_restore_mode"] == "OnDemand") != tc.onDemand {
 			t.Errorf("RAM file %q demand %t: %v", tc.ram, tc.demand, options)
+		}
+	}
+}
+
+func TestStageFilesystemBindsOnlyManagedWorkspace(t *testing.T) {
+	const old = `[{"id":"workspace","tag":"workspace","socket":"/stale/socket","num_queues":1}]`
+	const private = "/run/sbox/next/private.sock"
+	for _, tc := range []struct {
+		config, socket string
+		ok             bool
+	}{
+		{old, private, true}, {"null", "", true}, {"[]", "", true},
+		{old, "", false}, {"[]", private, false}, {old, "relative", false},
+		{strings.Replace(old, `"tag":"workspace"`, `"tag":"foreign"`, 1), private, false},
+		{"[" + old[1:len(old)-1] + "," + old[1:], private, false},
+	} {
+		config := map[string]json.RawMessage{"fs": json.RawMessage(tc.config)}
+		err := stageFilesystem(config, tc.socket)
+		if (err == nil) != tc.ok {
+			t.Fatalf("stageFilesystem(%s,%q): %v", tc.config, tc.socket, err)
+		}
+		if err == nil && tc.socket != "" {
+			var fs []struct {
+				Socket string
+				Queues int `json:"num_queues"`
+			}
+			if err := json.Unmarshal(config["fs"], &fs); err != nil || fs[0].Socket != private || fs[0].Queues != 1 {
+				t.Fatalf("invalid rewritten device: %s (%v)", config["fs"], err)
+			}
 		}
 	}
 }

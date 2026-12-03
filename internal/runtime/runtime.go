@@ -41,7 +41,7 @@ type Config struct {
 	HostUID, HostGID                                    int
 	BootTimeout                                         time.Duration
 	L3Debug                                             bool
-	DiskRollback, AnonymousRAM                          bool
+	DiskRollback, AnonymousRAM, LegacyFSSnapshots       bool
 	demandPaging                                        bool // Hardware comparison only, pending end-to-end vhost-user negotiation.
 }
 
@@ -58,7 +58,7 @@ func ConfigFromEnv() Config {
 		TargetsCgroup: setting("SBOX_TARGETS_CGROUP", "/sys/fs/cgroup/sbox.slice/sbox-targets.slice"),
 		AgentCgroup:   setting("SBOX_AGENT_CGROUP", "/sys/fs/cgroup/sbox.slice/sbox-control.slice"),
 		XFSQuota:      setting("SBOX_XFS_QUOTA", "xfs_quota"), QuotaRegistry: setting("SBOX_QUOTA_REGISTRY", "/var/lib/sbox/project-ids"),
-		HostUID: 166000, HostGID: 166000, BootTimeout: 10 * time.Second, L3Debug: os.Getenv("SBOX_L3_GDB") == "1", DiskRollback: os.Getenv("SBOX_DISK_ROLLBACK") == "1", AnonymousRAM: os.Getenv("SBOX_CHV_FILE_RAM") != "1",
+		HostUID: 166000, HostGID: 166000, BootTimeout: 10 * time.Second, L3Debug: os.Getenv("SBOX_L3_GDB") == "1", DiskRollback: os.Getenv("SBOX_DISK_ROLLBACK") == "1", LegacyFSSnapshots: os.Getenv("SBOX_CHV_UNPLUG_FS") == "1", AnonymousRAM: os.Getenv("SBOX_CHV_FILE_RAM") != "1",
 	}
 }
 
@@ -87,6 +87,8 @@ type AgentSpec struct {
 }
 
 type Manager struct {
+	fsCheck     sync.Once
+	fsTransfer  bool
 	pagingCheck sync.Once
 	pagingError error
 	netMu       sync.Mutex
@@ -469,8 +471,11 @@ func createGroup(parent, id string, agent bool) (string, error) {
 	if agent {
 		memory = "805306368"
 	}
+	// Keep the same one-core ceiling. A shorter CFS period prevents a VMM
+	// and its I/O threads from spending a 100 ms allowance on several
+	// cores and then stalling guest control until the next period.
 	for _, limit := range []struct{ name, value string }{
-		{"cpu.max", "100000 100000"}, {"memory.max", memory}, {"memory.swap.max", "0"}, {"pids.max", "256"}, {"memory.oom.group", "1"},
+		{"cpu.max", "10000 10000"}, {"memory.max", memory}, {"memory.swap.max", "0"}, {"pids.max", "256"}, {"memory.oom.group", "1"},
 	} {
 		if err := os.WriteFile(filepath.Join(path, limit.name), []byte(limit.value), 0); err != nil {
 			return "", errors.Join(unavailable("cannot configure %s: %v", limit.name, err), os.Remove(path))

@@ -150,6 +150,7 @@ func (c *Core) HTTP(assets fs.FS) http.Handler {
 		jsonOut(w, 201, t)
 	})
 	mux.HandleFunc("/api/v1/tasks/{id}", c.task)
+	mux.HandleFunc("GET /api/v1/tasks/{id}/logs/{exec}/stream", c.liveLog)
 	mux.HandleFunc("/api/v1/tasks/{id}/{rest...}", c.task)
 	mux.Handle("/", http.FileServerFS(assets))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -315,7 +316,7 @@ func (c *Core) task(w http.ResponseWriter, r *http.Request) {
 		return
 	default:
 		if name, ok := strings.CutPrefix(rest, "logs/"); ok && r.Method == "GET" && safeName.MatchString(name) {
-			e = c.read(w, r, id, ".sbox/logs/"+name+".log")
+			e = c.readCommandLog(w, r, id, name)
 			if e == nil {
 				return
 			}
@@ -372,6 +373,17 @@ func (c *Core) read(w http.ResponseWriter, r *http.Request, id, name string) err
 	if !fs.ValidPath(name) || name == "." {
 		return invalid("invalid artifact path")
 	}
+	return c.readRange(w, r, id, func(workspace string) (*os.File, error) {
+		root, err := os.OpenRoot(workspace)
+		if err != nil {
+			return nil, err
+		}
+		defer root.Close()
+		return root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	})
+}
+
+func (c *Core) readRange(w http.ResponseWriter, r *http.Request, id string, open func(string) (*os.File, error)) error {
 	offset, e := integer(r, "offset", 0, 0, 1<<60)
 	if e != nil {
 		return e
@@ -385,16 +397,12 @@ func (c *Core) read(w http.ResponseWriter, r *http.Request, id, name string) err
 	if e != nil {
 		return e
 	}
-	f, e := func() (*os.File, error) {
-		defer unlock()
-		root, err := os.OpenRoot(workspace)
-		if err != nil {
-			return nil, err
-		}
-		defer root.Close()
-		return root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	}()
+	f, e := open(workspace)
+	unlock()
 	if e != nil {
+		if errors.Is(e, errInvalid) {
+			return e
+		}
 		return fmt.Errorf("%w: unavailable file", fs.ErrNotExist)
 	}
 	defer f.Close()
@@ -606,42 +614,38 @@ func (c *Core) stream(w http.ResponseWriter, r *http.Request, id string, after i
 	}
 }
 func (c *Core) terminal(w http.ResponseWriter, r *http.Request, id string) {
-	b := c.box(id)
 	name, mode := r.URL.Query().Get("node"), r.URL.Query().Get("mode")
 	if mode != "shell" && mode != "serial" {
 		fail(w, invalid("invalid terminal mode"))
 		return
 	}
-	b.mu.Lock()
-	n := b.nodes[name]
-	if n == nil || b.stopping != nil || b.checkpointing {
+	b := c.box(id)
+	if !websocket.IsWebSocketUpgrade(r) {
+		// Browsers only expose a generic connection failure for a rejected upgrade.
+		// Their subsequent diagnostic GET must never launch another node.
+		b.mu.Lock()
+		err := b.nodeStartErrors[name]
 		b.mu.Unlock()
-		fail(w, conflict("node is unavailable"))
+		if err == nil {
+			err = invalid("terminal requires a WebSocket connection")
+		}
+		fail(w, err)
 		return
 	}
 	ctx, end := context.WithCancel(r.Context())
 	endOnShutdown := context.AfterFunc(c.ctx, end)
 	defer endOnShutdown()
 	defer end()
-	jid := state.ID()
+	n, jid, shell, err := c.admitTerminal(ctx, id, name, b, mode == "shell")
+	if err != nil {
+		fail(w, err)
+		return
+	}
 	var ch <-chan []byte
 	var conn io.ReadWriteCloser
 	var e error
 	if mode == "shell" {
-		t, err := c.Store.Get(id)
-		if err != nil || (t.State != "RUNNING" && t.State != "IDLE") {
-			b.mu.Unlock()
-			if err == nil {
-				err = conflict("interactive shell requires a running or idle task")
-			}
-			fail(w, err)
-			return
-		}
-		// Register before the guest handshake so Interrupt can revoke a pending PTY.
-		j := &job{n, make(chan struct{})}
-		b.jobs[jid] = j
-		b.mu.Unlock()
-		defer c.finishJob(id, b, jid, j)
+		defer c.finishJob(id, b, jid, shell)
 		conn, e = n.Terminal(ctx, jid)
 		if e != nil {
 			fail(w, e)
@@ -649,7 +653,6 @@ func (c *Core) terminal(w http.ResponseWriter, r *http.Request, id string) {
 		}
 		defer conn.Close()
 	} else {
-		b.mu.Unlock()
 		ch = n.Serial(ctx)
 	}
 	ws, e := upgrade.Upgrade(w, r, nil)
@@ -657,6 +660,8 @@ func (c *Core) terminal(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	defer ws.Close()
+	closeOnRevocation := context.AfterFunc(ctx, func() { ws.Close() })
+	defer closeOnRevocation()
 	peer := watchPeer(ctx, ws, conn)
 	if conn != nil {
 		closed := context.AfterFunc(peer, func() { conn.Close() })

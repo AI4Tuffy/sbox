@@ -15,6 +15,7 @@ ExecStart=/opt/sbox/bin/sboxd -data /var/lib/sbox
 RuntimeDirectory=sbox
 RuntimeDirectoryMode=0700
 UMask=0077
+LimitCORE=0
 NoNewPrivileges=yes
 KillMode=control-group
 Restart=on-failure

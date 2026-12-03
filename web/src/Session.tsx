@@ -11,6 +11,7 @@ import { Marked, Renderer } from 'marked'
 import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useStore } from 'zustand'
 import { clock, errorMessage, request, taskPath } from './api'
+import { LiveLog } from './LiveLog'
 import type { Block, Feed } from './stream'
 
 for (const [name, grammar] of Object.entries({ bash, go, json: jsonLanguage, python, typescript })) highlight.registerLanguage(name, grammar)
@@ -177,7 +178,10 @@ const BlockRow = memo(function BlockRow({ feed, id, task, visible }: { feed: Fee
       if (event.target === event.currentTarget && event.propertyName === 'grid-template-rows' && !expanded) mountBody(false)
     }}><div className="disclosure-inner">
       {bodyMounted && (exec ? <div className="exec-content">
-        {block.text && <LogText text={block.text} label="Command output" />}
+        {block.live && block.liveLog && block.execId
+          ? <LiveLog key={block.execId} task={task} execution={block.execId} enabled={expanded && visible}
+            render={(text) => <LogText text={text} label="Live command output" />} />
+          : block.text && <LogText text={block.text} label="Command output" />}
         {block.serial && <><div className="serial-label">Serial diagnostics</div><LogText text={block.serial} label="Serial diagnostics" /></>}
         {block.execId && <ByteLog exec={block.execId} task={task} truncated={block.truncated} />}
       </div> : <div className="thinking-content"><Markdown text={block.text} live={block.live} /></div>)}

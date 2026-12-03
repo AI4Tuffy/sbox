@@ -320,7 +320,7 @@ func (s *Store) Update(id, kind string, f func(*Task) error) error {
 
 // RecordNodeFailure publishes the serial diagnostic and failed topology
 // together; a restart between them must not resurrect a READY node.
-func (s *Store) RecordNodeFailure(id, node string, agentAlive bool, diagnostic any) error {
+func (s *Store) RecordNodeFailure(id, node string, taskAlive bool, diagnostic any) error {
 	return s.transaction(id, true, func(tx *sql.Tx) error {
 		task, err := get(tx, id)
 		if err != nil {
@@ -331,7 +331,7 @@ func (s *Store) RecordNodeFailure(id, node string, agentAlive bool, diagnostic a
 			return fmt.Errorf("failed node %q absent from persisted task", node)
 		}
 		task.Nodes[index].State, task.Nodes[index].PSS = "FAILED", nil
-		if !agentAlive {
+		if !taskAlive && task.State != "INTERRUPTING" && task.State != "PAUSED" {
 			task.State = "FAILED"
 		}
 		if err := save(tx, task); err != nil {

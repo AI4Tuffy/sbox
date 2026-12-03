@@ -14,6 +14,8 @@ import (
 	"slices"
 	"syscall"
 	"time"
+
+	rt "sbox/internal/runtime"
 )
 
 const piForkVersion = 3
@@ -154,6 +156,7 @@ func persistPiFork(ctx context.Context, dir *os.Root, checkpoint, source, leaf, 
 		return false, err
 	}
 	defer archive.Close()
+	rt.ObserveRestorePhase(ctx, "Pi archive opened")
 	cwd, branch, err := indexPiArchiveFork(ctx, archive, leaf)
 	if errors.Is(err, errPiForkFormat) || errors.Is(err, bufio.ErrTooLong) {
 		return false, nil
@@ -161,6 +164,7 @@ func persistPiFork(ctx context.Context, dir *os.Root, checkpoint, source, leaf, 
 	if err != nil {
 		return false, err
 	}
+	rt.ObserveRestorePhase(ctx, "Pi archive branch indexed")
 	info, err := archive.Stat()
 	if err != nil {
 		return false, err
@@ -180,10 +184,12 @@ func persistPiFork(ctx context.Context, dir *os.Root, checkpoint, source, leaf, 
 		err = dst.Chown(int(owner.Uid), int(owner.Gid))
 	}
 	if err == nil {
+		rt.ObserveRestorePhase(ctx, "Pi canonical fork data written")
 		err = dst.Sync()
 	}
 	if err = errors.Join(err, dst.Close()); err != nil {
 		return false, err
 	}
+	rt.ObserveRestorePhase(ctx, "Pi canonical file synced")
 	return true, syncPiSessionDirectories(dir, ".")
 }

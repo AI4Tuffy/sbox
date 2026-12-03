@@ -2,8 +2,45 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::process::{Command, Stdio};
 
 const PROFILE_PHASES: usize = 8;
+
+#[derive(Clone, Copy)]
+pub struct BootTiming {
+    pub pid1: u64,
+    pub ready: u64,
+}
+
+#[derive(serde::Serialize)]
+pub struct BootReport {
+    ok: bool,
+    head: String,
+}
+
+pub fn inspect(timing: BootTiming) -> io::Result<BootReport> {
+    // The only caller is the host transport after PID 1 serves heartbeats.
+    // A diagnostic fault is then confined to a separate process.
+    let output = Command::new("/sbin/sbox-guest")
+        .arg("--boot-inspect")
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "boot diagnostic process {}",
+            output.status
+        )));
+    }
+    let messages = String::from_utf8(output.stdout).map_err(io::Error::other)?;
+    Ok(BootReport {
+        ok: true,
+        head: format!(
+            "SBOX profile guest PID1={} us, mounts/network/listener ready={} us\n{messages}",
+            timing.pid1, timing.ready
+        ),
+    })
+}
 
 #[derive(Clone, Copy)]
 struct Phase {
@@ -34,25 +71,6 @@ pub fn uptime_us() -> u64 {
     }
 }
 
-pub fn progress(line: &[u8]) {
-    let fd = unsafe {
-        libc::open(
-            c"/dev/ttyS0".as_ptr(),
-            libc::O_WRONLY | libc::O_NOCTTY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    unsafe {
-        libc::write(
-            if fd < 0 { libc::STDERR_FILENO } else { fd },
-            line.as_ptr().cast(),
-            line.len(),
-        );
-        if fd >= 0 {
-            libc::close(fd);
-        }
-    }
-}
-
 fn initcall(record: &[u8]) -> Option<(&str, u64)> {
     let (_, message) = std::str::from_utf8(record).ok()?.split_once(";initcall ")?;
     let (name, tail) = message.split_once(" returned ")?;
@@ -72,11 +90,7 @@ fn initcall(record: &[u8]) -> Option<(&str, u64)> {
     ))
 }
 
-fn collect(serial: &mut File, start: u64, ready: u64) -> io::Result<()> {
-    writeln!(
-        serial,
-        "SBOX profile guest PID1={start} us, mounts/network/listener ready={ready} us"
-    )?;
+pub fn collect(output: &mut impl Write) -> io::Result<()> {
     if cfg!(target_arch = "x86_64") {
         // The x86 decompressor sets KASLR_FLAG in the boot header's loadflags byte.
         let mut flags = [0];
@@ -84,16 +98,16 @@ fn collect(serial: &mut File, start: u64, ready: u64) -> io::Result<()> {
             .and_then(|params| params.read_exact_at(&mut flags, 0x211))
         {
             Ok(()) => writeln!(
-                serial,
+                output,
                 "SBOX profile kernel KASLR enabled={}",
                 flags[0] & 2 != 0
             )?,
-            Err(error) => writeln!(serial, "SBOX profile kernel KASLR unavailable: {error}")?,
+            Err(error) => writeln!(output, "SBOX profile kernel KASLR unavailable: {error}")?,
         }
         if let Ok(status) =
             std::fs::read_to_string("/sys/devices/system/cpu/vulnerabilities/spec_rstack_overflow")
         {
-            writeln!(serial, "SBOX profile kernel SRSO {}", status.trim())?;
+            writeln!(output, "SBOX profile kernel SRSO {}", status.trim())?;
         }
     }
     let mut log = OpenOptions::new()
@@ -123,9 +137,9 @@ fn collect(serial: &mut File, start: u64, ready: u64) -> io::Result<()> {
     }
     for phase in top.iter().take_while(|phase| phase.len != 0) {
         let name = std::str::from_utf8(&phase.name[..phase.len]).expect("ASCII initcall name");
-        writeln!(serial, "SBOX profile initcall {name} {} us", phase.us)?;
+        writeln!(output, "SBOX profile initcall {name} {} us", phase.us)?;
     }
-    writeln!(serial, "SBOX profile complete")?;
+    writeln!(output, "SBOX profile complete")?;
     Ok(())
 }
 
@@ -144,41 +158,4 @@ mod tests {
             None
         );
     }
-}
-
-pub fn boot(start: u64) -> io::Result<()> {
-    let ready = uptime_us();
-    // The base image may have had no /dev/console when the kernel opened PID
-    // 1's initial descriptors. devtmpfs now exposes the actual serial port.
-    let mut serial = OpenOptions::new()
-        .write(true)
-        .custom_flags(libc::O_NOCTTY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open("/dev/ttyS0")?;
-    // Before accepting requests PID 1 is single-threaded. A fault while
-    // reading the optional kernel trace cannot terminate the guest daemon.
-    let pid = crate::sys::check(unsafe { libc::fork() })?;
-    if pid == 0 {
-        let result = collect(&mut serial, start, ready);
-        if let Err(error) = &result {
-            let _ = writeln!(serial, "SBOX profile read failed: {error}");
-        }
-        unsafe { libc::_exit(i32::from(result.is_err())) }
-    }
-    let mut status = 0;
-    loop {
-        match crate::sys::check(unsafe { libc::waitpid(pid, &mut status, 0) }) {
-            Ok(_) => break,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
-    }
-    let failure = if libc::WIFSIGNALED(status) {
-        format!("diagnostic process signal {}", libc::WTERMSIG(status))
-    } else if !libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != 0 {
-        "diagnostic process did not complete".to_owned()
-    } else {
-        return Ok(());
-    };
-    let _ = writeln!(serial, "SBOX profile unavailable: {failure}");
-    Err(io::Error::other(failure))
 }

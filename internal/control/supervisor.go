@@ -29,6 +29,7 @@ var errInvalid = errors.New("invalid request")
 type job struct {
 	node *rt.Node
 	done chan struct{}
+	log  bool
 }
 type interruption struct {
 	done  chan struct{}
@@ -36,21 +37,22 @@ type interruption struct {
 	err   error
 }
 type live struct {
-	op            sync.Mutex // admission to configuration, checkpoints and agent launch
-	workspace     sync.RWMutex
-	mu            sync.Mutex
-	nodes         map[string]*rt.Node
-	cleanup       map[string]*rt.Node
-	jobs          map[string]*job
-	agent         *agent.Session
-	cancel        context.CancelFunc
-	opCancel      context.CancelFunc
-	running       bool
-	turnDone      chan struct{}
-	stopping      *interruption
-	checkpointing bool
-	snapshotQuota bool // guarded by op
-	servers       []*http.Server
+	op              sync.Mutex // admission to configuration, checkpoints and compute/agent launch
+	workspace       sync.RWMutex
+	mu              sync.Mutex
+	nodes           map[string]*rt.Node
+	cleanup         map[string]*rt.Node
+	nodeStartErrors map[string]error
+	jobs            map[string]*job
+	agent           *agent.Session
+	cancel          context.CancelFunc
+	opCancel        context.CancelFunc
+	running         bool
+	turnDone        chan struct{}
+	stopping        *interruption
+	checkpointing   bool
+	snapshotQuota   bool // guarded by op
+	servers         []*http.Server
 }
 type Core struct {
 	workers sync.WaitGroup
@@ -365,7 +367,7 @@ func (c *Core) startNodes(ctx context.Context, t state.Task, b *live, workspace 
 			}
 		}
 		if active == nil {
-			pending <- rt.NodeSpec{TaskID: t.ID, Name: ns.Name, Level: ns.Level, SourceReadOnly: ns.SourceReadOnly, Network: t.Network, NetworkSlot: i + 2, Workspace: workspace}
+			pending <- taskNodeSpec(t, i, workspace)
 		}
 	}
 	width := min(8, len(pending))
@@ -383,9 +385,8 @@ func (c *Core) startNodes(ctx context.Context, t state.Task, b *live, workspace 
 				return
 			}
 			b.mu.Lock()
-			b.nodes[spec.Name] = n
+			c.trackNodeLocked(t.ID, spec.Name, b, n)
 			b.mu.Unlock()
-			c.workers.Go(func() { c.watchNode(t.ID, spec.Name, b, n) })
 		}
 	}
 	if width == 1 {
@@ -413,6 +414,18 @@ func (c *Core) startNodes(ctx context.Context, t state.Task, b *live, workspace 
 		}
 		return nil
 	})
+}
+
+func taskNodeSpec(t state.Task, index int, workspace string) rt.NodeSpec {
+	node := t.Nodes[index]
+	return rt.NodeSpec{TaskID: t.ID, Name: node.Name, Level: node.Level, SourceReadOnly: node.SourceReadOnly,
+		Network: t.Network, NetworkSlot: index + 2, Workspace: workspace}
+}
+
+func (c *Core) trackNodeLocked(id, name string, b *live, node *rt.Node) {
+	b.nodes[name] = node
+	delete(b.nodeStartErrors, name)
+	c.workers.Go(func() { c.watchNode(id, name, b, node) })
 }
 
 func (c *Core) instructions(t state.Task) error {
@@ -453,7 +466,7 @@ func (c *Core) watchNode(id, name string, b *live, n *rt.Node) {
 	delete(b.nodes, name)
 	b.cleanup[name] = n
 	diagnostic := map[string]any{"text": n.Err().Error(), "node": name, "serial": n.Diagnostics()}
-	if e := c.Store.RecordNodeFailure(id, name, b.agent != nil, diagnostic); e != nil {
+	if e := c.Store.RecordNodeFailure(id, name, b.agent != nil || len(b.nodes) != 0, diagnostic); e != nil {
 		panic(e)
 	}
 	if b.agent != nil && b.running && b.stopping == nil {
@@ -811,10 +824,10 @@ func (c *Core) exec(ctx context.Context, id, name string, argv []string, timeout
 		return rt.Result{}, errors.Join(conflict("node has no active execution lease"), e)
 	}
 	jid := state.ID()
-	j := &job{n, make(chan struct{})}
+	j := &job{node: n, done: make(chan struct{}), log: true}
 	b.jobs[jid] = j
 	b.mu.Unlock()
-	c.event(id, "exec.started", map[string]any{"exec_id": jid, "node": name, "argv": argv})
+	c.event(id, "exec.started", map[string]any{"exec_id": jid, "node": name, "argv": argv, "live_log": true})
 	defer c.finishJob(id, b, jid, j)
 	res, e := n.Exec(ctx, jid, argv, timeout)
 	if e != nil {

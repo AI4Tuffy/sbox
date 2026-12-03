@@ -33,14 +33,35 @@ type chvInstance struct {
 }
 
 func chvClient(socket string) *http.Client {
-	return &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return dialUnix(socket)(ctx) }}}
+	return &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		dial := dialUnix(socket)
+		conn, err := dial(ctx)
+		if !errors.Is(err, syscall.ECONNREFUSED) && !errors.Is(err, os.ErrNotExist) {
+			return conn, err
+		}
+		// bind(2) publishes the socket before listen(2). Retry only the
+		// connection, while no bytes of a mutating VM request have been sent.
+		retry, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+		defer cancel()
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-retry.Done():
+				return nil, err
+			case <-ticker.C:
+				conn, err = dial(retry)
+				if !errors.Is(err, syscall.ECONNREFUSED) && !errors.Is(err, os.ErrNotExist) {
+					return conn, err
+				}
+			}
+		}
+	}}}
 }
 
 type virtualMachine struct {
 	log              io.Writer
 	current          atomic.Pointer[chvInstance]
-	standbyDisabled  bool         // A spare VMM exceeded the aggregate idle PSS budget.
-	standby          *chvInstance // Empty VMM, accessed only under the node transition lock.
 	node             *Node
 	socket, fsSocket string
 	fsGroup          string
@@ -132,6 +153,9 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 	if n.spec.traceInitcalls {
 		cmdline += " initcall_debug"
 	}
+	if n.spec.traceBoot {
+		cmdline += " sbox.boot-report=1"
+	}
 	if n.network != nil {
 		networkArgs, err := guestNetworkArgs(c.BaseImage, n.network.addr)
 		if err != nil {
@@ -139,13 +163,11 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 		}
 		cmdline += networkArgs + " sbox.proxyport=" + n.network.port()
 	}
-	if n.spec.traceBoot {
-		// Linux passes arguments after -- directly to init so the guest can
-		// report its entry before it mounts /proc and reads the command line.
-		cmdline += " -- --boot-profile"
-	}
 	var cmd *exec.Cmd
 	if n.spec.Level == "L2" {
+		// This 128 MiB, 4 KiB-page VM often has free runs shorter than a
+		// 2 MiB pageblock after restore. Report 64 KiB runs to virtio-balloon.
+		cmdline += " page_reporting.page_reporting_order=4"
 		vhost := filepath.Join(n.dir, "vsock.sock")
 		vm.client = chvClient(vm.socket)
 		vm.log = &candidateLog{node: n, active: true}
