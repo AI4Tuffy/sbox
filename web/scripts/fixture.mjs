@@ -13,13 +13,14 @@ export async function serveFixture(dist) {
   const events = []
   const snapshots = []
   const log = Buffer.from(Array.from({ length: 1200 }, (_, index) => `line ${String(index).padStart(4, '0')} task output for byte range verification\n`).join(''))
-  const counts = { terminal: 0, interrupt: 0, restore: 0, patch: 0, log: [], sent: 0 }
+  const counts = { terminal: 0, interrupt: 0, restore: 0, patch: 0, log: [], sent: 0, saturated: 0, replay: [] }
   let task
   let loadTimer
   let sequence = 0
   let activeExec = false
   let activeMessage = false
   let loadNumber = 0
+  let rejectStream = false
   const send = (socket, value) => {
     if (socket.readyState === 1) socket.send(JSON.stringify(value))
   }
@@ -83,7 +84,12 @@ export async function serveFixture(dist) {
         json(response, 200, task)
         return
       }
-      if (resource === '/events') { json(response, 200, events.filter(({ seq }) => seq > Number(url.searchParams.get('since_seq')))); return }
+      if (resource === '/events') {
+        const cursor = Number(url.searchParams.get('since_seq'))
+        counts.replay.push(cursor)
+        json(response, 200, events.filter(({ seq }) => seq > cursor).slice(0, 128))
+        return
+      }
       if (resource === '/terminal') { json(response, 409, { error: 'Terminal requires a WebSocket connection' }); return }
       if (['/prompt', '/steer', '/follow-up'].includes(resource)) {
         counts.sent++
@@ -136,11 +142,17 @@ export async function serveFixture(dist) {
   server.on('upgrade', (request, socket, head) => {
     const url = new URL(request.url, 'http://127.0.0.1')
     if (!authenticated(request) || !task) { socket.destroy(); return }
-    if (url.pathname === `/api/v1/tasks/${task.id}/stream`) stream.handleUpgrade(request, socket, head, (channel) => {
-      sockets.add(channel)
-      channel.once('close', () => sockets.delete(channel))
-      for (const item of events) if (item.seq > Number(url.searchParams.get('since_seq'))) send(channel, item)
-    })
+    if (url.pathname === `/api/v1/tasks/${task.id}/stream`) {
+      if (rejectStream) { rejectStream = false; socket.destroy(); return }
+      stream.handleUpgrade(request, socket, head, (channel) => {
+        sockets.add(channel)
+        channel.once('close', (_code, reason) => {
+          sockets.delete(channel)
+          if (reason.toString() === 'replay after backpressure') counts.saturated++
+        })
+        for (const item of events) if (item.seq > Number(url.searchParams.get('since_seq'))) send(channel, item)
+      })
+    }
     else if (url.pathname === `/api/v1/tasks/${task.id}/terminal`) terminal.handleUpgrade(request, socket, head, (channel) => {
       counts.terminal++
       const serial = url.searchParams.get('mode') === 'serial'
@@ -161,12 +173,15 @@ export async function serveFixture(dist) {
       event('budget.exceeded', { spent_usd: task.spent_usd, text: 'Budget limit reached' })
     },
     initialize() {
-      event('telemetry', { cpu_percent: 34, ram_bytes: 1.8 * 1024 ** 3, ram_limit: 48 * 1024 ** 3, quota_bytes: 1.2 * 1024 ** 3, quota_limit: 4 * 1024 ** 3 })
+      event('telemetry', { cpu_percent: 34, ram_bytes: 1.8 * 1024 ** 3, ram_limit: 48 * 1024 ** 3, quota_bytes: 1.2 * 1024 ** 3, quota_limit: 4 * 1024 ** 3, node_pss_bytes: { 'worker-a': 43 * 1024 ** 2, 'worker-b': null } })
       event('exec.started', { exec_id: 'build-1', argv: ['sbx', 'exec', 'worker-a', '--', 'make', '-j8'], node: 'worker-a' })
       event('exec.finished', { exec_id: 'build-1', argv: ['sbx', 'exec', 'worker-a', '--', 'make', '-j8'], node: 'worker-a', exit_code: 0, duration_ms: 1428, output: '[info] building targets…\n\nCompiling packages\nLinking executable\nWriting build manifest\nBuild completed successfully.' })
     },
     backlog(count) {
+      const start = sequence
+      rejectStream = true
       for (let index = 0; index < count; index++) event('message', { role: index % 2 ? 'user' : 'assistant', text: `Replay message ${index + 1}` })
+      return { start, end: sequence }
     },
     startLoad() {
       const execId = `continuous-output-${++loadNumber}`

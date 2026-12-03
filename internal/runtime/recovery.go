@@ -77,6 +77,9 @@ func (m *Manager) reapStale(ctx context.Context) error {
 				return err
 			}
 		}
+		if err := recoverNamespaces(ctx, dir); err != nil {
+			return err
+		}
 		if err := os.RemoveAll(dir); err != nil {
 			return err
 		}

@@ -1,0 +1,94 @@
+{
+  "browser": "158.0.8127.0",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "workload": {
+    "logLines": 1420,
+    "tokens": 568,
+    "telemetry": 8,
+    "elapsedMs": 7001.481129
+  },
+  "frames": 417,
+  "fps": 59.28998532287816,
+  "frameP95Ms": 16.799999999999272,
+  "maxFrameMs": 83.39999999999964,
+  "interruptedFrames": [
+    {
+      "atMs": 4933.062,
+      "gapMs": 83.39999999999964
+    },
+    {
+      "atMs": 5133.062,
+      "gapMs": 33.29999999999927
+    }
+  ],
+  "interactions": [
+    {
+      "atMs": 786.2619999997205,
+      "type": "click"
+    },
+    {
+      "atMs": 840.4619999999068,
+      "type": "wheel"
+    },
+    {
+      "atMs": 937.5619999999999,
+      "type": "click"
+    },
+    {
+      "atMs": 941.9619999999068,
+      "type": "keydown",
+      "key": "Alt"
+    },
+    {
+      "atMs": 942.4619999999068,
+      "type": "keydown",
+      "key": "2"
+    },
+    {
+      "atMs": 1301.3619999998136,
+      "type": "keydown",
+      "key": "Alt"
+    },
+    {
+      "atMs": 1303.8619999998136,
+      "type": "keydown",
+      "key": "3"
+    },
+    {
+      "atMs": 1665.3619999998136,
+      "type": "keydown",
+      "key": "Alt"
+    },
+    {
+      "atMs": 1667.4619999999068,
+      "type": "keydown",
+      "key": "1"
+    }
+  ],
+  "longTaskCount": 1,
+  "maxLongTaskMs": 79,
+  "cls": 0.0013932934670781892,
+  "observedRates": {
+    "logLinesPerSecond": 202.81422942331264,
+    "tokensPerSecond": 81.12569176932506,
+    "telemetryPerSecond": 1.1426153770327474
+  },
+  "gates": {
+    "fps": false,
+    "longTasks": false,
+    "cls": false
+  },
+  "screenshots": [
+    "01-initial",
+    "02-streaming",
+    "03-exec-expanded",
+    "04-terminal-webgl",
+    "05-timeline-restore",
+    "06-interrupt",
+    "07-budget-cap",
+    "08-configuration"
+  ]
+}

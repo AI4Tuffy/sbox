@@ -127,11 +127,25 @@ func (m *Manager) prepareWorkspace(ctx context.Context, taskID, path string) err
 	if err := m.configureQuota(ctx, taskID, path, file); err != nil {
 		return err
 	}
-	if err := file.Chown(m.cfg.HostUID, sandboxRootUID); err != nil {
+	if err := file.Chown(sandboxRootUID, m.cfg.HostGID); err != nil {
 		return err
 	}
-	if err := file.Chmod(0750); err != nil {
+	if err := file.Chmod(os.ModeSticky | 0770); err != nil {
 		return err
+	}
+	for _, name := range []string{"src", "out"} {
+		sub, e := childDirectory(file, name)
+		if e != nil {
+			return e
+		}
+		e = sub.Chown(sandboxRootUID, m.cfg.HostGID)
+		if e == nil {
+			e = sub.Chmod(0770)
+		}
+		e = errors.Join(e, sub.Close())
+		if e != nil {
+			return e
+		}
 	}
 	metadata, err := childDirectory(file, ".sbox")
 	if err != nil {
@@ -141,7 +155,7 @@ func (m *Manager) prepareWorkspace(ctx context.Context, taskID, path string) err
 	if err := metadata.Chown(sandboxRootUID, m.cfg.HostGID); err != nil {
 		return err
 	}
-	if err := metadata.Chmod(0775); err != nil {
+	if err := metadata.Chmod(os.ModeSticky | 0775); err != nil {
 		return err
 	}
 	logs, err := childDirectory(metadata, "logs")

@@ -41,13 +41,13 @@ const Markdown = memo(function Markdown({ text, live }: { text: string; live: bo
       Object.assign(cache, { prefix: '', parts: [], processed: 0 })
     }
     let tail = text.slice(cache.processed)
-    if (tail.length > 2048) {
-      const split = tail.lastIndexOf('\n\n', tail.length - 512)
+    if (tail.length > 256 && tail.includes('\n\n')) {
+      const split = tail.lastIndexOf('\n\n')
       if (split > 0) {
         const tokens = markdown.lexer(tail.slice(0, split + 2))
         const stable = tokens.slice(0, -2)
         const raw = stable.map((token) => token.raw).join('')
-        if (raw && !stable.some((token) => token.type === 'code' && /^\s*[`~]{3}/.test(token.raw) && !/[\r\n]\s*[`~]{3,}\s*$/.test(token.raw))) {
+        if (raw && tail.startsWith(raw) && !stable.some((token) => token.type === 'code' && /^\s*[`~]{3}/.test(token.raw) && !/[\r\n]\s*[`~]{3,}\s*$/.test(token.raw))) {
           cache.parts.push(safeHtml(markdown.parser(stable)))
           cache.prefix += raw
           cache.processed += raw.length
@@ -72,8 +72,22 @@ const logWindowLines = 500
 const logLineHeight = 20
 
 function LogText({ text, label }: { text: string; label: string }) {
-  const lines = useMemo(() => text.split('\n'), [text])
-  return <pre className="log-preview numeric" aria-label={label}>{lines.length > logWindowLines && '…\n'}{lines.slice(-logWindowLines).join('\n')}</pre>
+  const [first, setFirst] = useState(0)
+  const lines = useMemo(() => {
+    const all = text.split('\n')
+    return all.length > logWindowLines ? ['…', ...all.slice(1 - logWindowLines)] : all
+  }, [text])
+  // The scroller owns the full line range. Only shape glyphs for visible
+  // rows plus overscan when the producer replaces its live preview.
+  const start = Math.max(0, Math.min(first, lines.length - 1) - 2)
+  return <div className="log-preview numeric" aria-label={label} tabIndex={0}
+    onScroll={(event) => setFirst(Math.floor(event.currentTarget.scrollTop / logLineHeight))}>
+    <div className="log-preview-track" style={{ height: lines.length * logLineHeight }}>
+      <pre style={{ transform: `translateY(${start * logLineHeight}px)` }}>
+        {lines.slice(start, start + 16).join('\n')}
+      </pre>
+    </div>
+  </div>
 }
 
 function LogPage({ text }: { text: string }) {
@@ -88,7 +102,7 @@ function LogPage({ text }: { text: string }) {
   </div>
 }
 
-function ByteLog({ task, exec }: { task: string; exec: string }) {
+function ByteLog({ task, exec, truncated }: { task: string; exec: string; truncated?: boolean }) {
   const [open, setOpen] = useState(false)
   const [offset, setOffset] = useState(0)
   const [next, setNext] = useState<number | undefined>()
@@ -128,7 +142,7 @@ function ByteLog({ task, exec }: { task: string; exec: string }) {
     <div className="log-actions"><button className="text-button" aria-expanded={open} onClick={() => {
       if (!open && !stay && !loading) void load(0)
       setOpen(!open)
-    }}><FileText size={14} /> Full log</button></div>
+    }}><FileText size={14} /> Full log</button>{truncated && <span className="muted">Output truncated</span>}</div>
     <div className={`disclosure ${open ? 'open' : ''}`} inert={!open}><div className="disclosure-inner log-page">
       <div className="byte-controls"><span className="numeric">Byte {offset.toLocaleString()}</span><button className="button" disabled={loading || offset === 0} onClick={() => void load(Math.max(0, offset - logPageBytes))}>Previous</button><button className="button" disabled={loading || next === undefined} onClick={() => { if (next !== undefined) void load(next) }}>Next</button></div>
       {loading && <div className="log-feedback"><LoaderCircle size={13} className="spin" /> Loading log bytes</div>}
@@ -162,9 +176,8 @@ const BlockRow = memo(function BlockRow({ feed, id, task }: { feed: Feed; id: st
     }}><div className="disclosure-inner">
       {bodyMounted && (exec ? <div className="exec-content">
         {block.text && <LogText text={block.text} label="Command output" />}
-        {block.truncated && <div className="log-feedback">Output truncated</div>}
         {block.serial && <><div className="serial-label">Serial diagnostics</div><LogText text={block.serial} label="Serial diagnostics" /></>}
-        {block.execId && <ByteLog exec={block.execId} task={task} />}
+        {block.execId && <ByteLog exec={block.execId} task={task} truncated={block.truncated} />}
       </div> : <div className="thinking-content"><Markdown text={block.text} live={block.live} /></div>)}
     </div></div>
   </article>
@@ -202,9 +215,8 @@ export function Session({ feed, task, visible }: { feed: Feed; task: string; vis
     getItemKey: getKey,
     estimateSize: () => 48,
     overscan: 10,
-    enabled: visible,
     useAnimationFrameWithResizeObserver: true,
-    onChange: (_instance, sync) => { if (!sync && pinned.current) scrollBottom() },
+    onChange: (_instance, sync) => { if (visible && !sync && pinned.current) scrollBottom() },
   })
   virtual.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => !pinned.current && item.start < (instance.scrollOffset ?? 0)
   const total = virtual.getTotalSize()

@@ -2,6 +2,8 @@ package runtime
 
 import (
 	"context"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -121,6 +123,28 @@ func (m *Manager) attachNetwork(ctx context.Context, n *Node) (err error) {
 	defer m.netMu.Unlock()
 	if m.networks == nil {
 		m.networks = map[string]*taskNetwork{}
+	}
+	taskNS := key(n.spec.TaskID, "network")
+	peerNS := ""
+	if n.spec.Level == "L1" {
+		peerNS = key(n.spec.TaskID, n.spec.Name, "netns")
+	}
+	for _, ns := range []string{taskNS, peerNS} {
+		if ns == "" || (ns == taskNS && m.networks[n.spec.TaskID] != nil) {
+			continue
+		}
+		if _, e := os.Stat(filepath.Join("/run/netns", ns)); e == nil {
+			return unavailable("network namespace already exists: %s", ns)
+		} else if !errors.Is(e, os.ErrNotExist) {
+			return e
+		}
+	}
+	encoded, e := json.Marshal([]string{peerNS, taskNS})
+	if e != nil {
+		return e
+	}
+	if e = os.WriteFile(filepath.Join(n.dir, "namespaces.json"), encoded, 0600); e != nil {
+		return e
 	}
 	t := m.networks[n.spec.TaskID]
 	if t == nil {
@@ -320,4 +344,39 @@ func newGateway(path string, h http.Handler) (*gateway, error) {
 	g := &gateway{UnixListener: ln, active: map[*tracked]bool{}, srv: &http.Server{Handler: h, ReadHeaderTimeout: 4 * time.Second, IdleTimeout: 12 * time.Second, MaxHeaderBytes: 8192}}
 	go func() { _ = g.srv.Serve(g) }()
 	return g, nil
+}
+
+func recoverNamespaces(ctx context.Context, dir string) error {
+	raw, e := os.ReadFile(filepath.Join(dir, "namespaces.json"))
+	if errors.Is(e, os.ErrNotExist) {
+		return nil
+	}
+	if e != nil {
+		return e
+	}
+	var names []string
+	if e = json.Unmarshal(raw, &names); e != nil {
+		return e
+	}
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		hexID, ok := strings.CutPrefix(name, "sbox-")
+		if !ok || len(hexID) != 20 {
+			return errors.New("invalid saved network namespace")
+		}
+		if _, e = hex.DecodeString(hexID); e != nil {
+			return e
+		}
+		if _, e = os.Stat(filepath.Join("/run/netns", name)); errors.Is(e, os.ErrNotExist) {
+			continue
+		} else if e != nil {
+			return e
+		}
+		if e = ip(ctx, "netns", "del", name); e != nil {
+			return e
+		}
+	}
+	return nil
 }

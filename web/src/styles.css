@@ -181,6 +181,8 @@ button.tree-row:hover:not(.selected) { background: var(--bg-surface-2); }
 .log-actions, .log-feedback { display: flex; align-items: center; gap: 8px; padding: 5px 0; font-size: 12px; }
 .log-feedback { color: var(--text-secondary); }
 .log-feedback.form-error { color: var(--status-danger); }
+.log-preview-track { position: relative; }
+.log-preview-track pre { margin: 0; font: inherit; width: max-content; }
 .log-page-scroll { position: relative; overflow: auto; max-height: 240px; font-size: 12px; line-height: 20px; color: var(--text-secondary); white-space: pre; }
 .log-page-content { position: relative; }
 .log-line { position: absolute; inset: 0 auto auto 0; }

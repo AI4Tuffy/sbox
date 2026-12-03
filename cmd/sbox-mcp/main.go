@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type tool struct {
@@ -126,6 +128,9 @@ func call(base, token, name string, in map[string]any) (any, error) {
 	out, e := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if e != nil {
 		return nil, e
+	}
+	if name == "artifact_read" && res.StatusCode < 300 && (!utf8.Valid(out) || bytes.IndexByte(out, 0) >= 0) {
+		return map[string]any{"isError": false, "content": []any{map[string]any{"type": "resource", "resource": map[string]string{"uri": "sbox://task" + strings.Split(path, "?")[0], "mimeType": "application/octet-stream", "blob": base64.StdEncoding.EncodeToString(out)}}}}, nil
 	}
 	msg := string(out)
 	if res.StatusCode == 204 {

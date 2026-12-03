@@ -132,7 +132,9 @@ func run() error {
 	}
 	deadline, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	return errors.Join(core.Close(), srv.Shutdown(deadline))
+	core.Quiesce()
+	err := srv.Shutdown(deadline)
+	return errors.Join(err, core.Close())
 }
 func main() {
 	if e := run(); e != nil {

@@ -2,7 +2,7 @@
 
 Use a dedicated Linux x86-64 host with cgroups v2, user and network namespaces, and a writable XFS filesystem mounted with `prjquota` and reflink support. Put the daemon data directory and snapshot destination on the same XFS filesystem. The runtime verifies project quota enforcement and installs a 4 GiB limit plus a 250,000-inode limit per task. XFS can report `EDQUOT` when a project reaches its quota.
 
-L1 and the Agent Box require crun, read-only root filesystems and libseccomp support. L2 requires hardware KVM, Cloud Hypervisor, and the Rust virtiofsd with namespace and UID mapping support. L3 requires KVM, QEMU and `/dev/vhost-vsock`. Use a guest kernel containing the built-in options in `kernel.config`. Cloud Hypervisor uses the kernel's `vmlinux`, while QEMU uses `arch/x86/boot/bzImage`. The base image boots `/sbin/sbox-guest` as PID 1 and mounts the writable workspace over virtio-fs. The optional EROFS runtime image mounts at `/opt/runtimes` over a separate pmem device.
+L1 and the Agent Box require crun, read-only root filesystems and libseccomp support. L2 requires hardware KVM, Cloud Hypervisor, and Rust virtiofsd 1.15 or a compatible release with namespace and UID translation support. L3 requires KVM, QEMU and `/dev/vhost-vsock`. Use a guest kernel containing the built-in options in `kernel.config`. Cloud Hypervisor uses the kernel's `vmlinux`, while QEMU uses `arch/x86/boot/bzImage`. The base image boots `/sbin/sbox-guest` as PID 1 and mounts the writable workspace over virtio-fs. The optional EROFS runtime image mounts at `/opt/runtimes` over a separate pmem device.
 
 ## Prepare the images and host
 
@@ -28,7 +28,7 @@ Asset and tool paths can be supplied as environment variables in `/etc/sbox/runt
 ## Verification
 
 ```bash
-sudo env SBOX_HARDWARE_DIR=/var/lib/sbox \
+sudo env SBOX_HARDWARE_DIR=/var/lib/sbox SBOX_NETWORK_ENABLED=1 \
   SBOX_HARDWARE_DAX_FILE=/opt/runtimes/benchmark-1g.bin deploy/verify-physical.sh
 ```
 
@@ -40,3 +40,11 @@ Upstream references
 - [Cloud Hypervisor snapshot and restore](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/main/docs/snapshot_restore.md)
 - [QEMU invocation](https://www.qemu.org/docs/master/system/invocation.html)
 - [virtiofsd namespace and UID mapping options](https://gitlab.com/virtio-fs/virtiofsd)
+
+## Network and failure measurements
+
+Use `SBOX_NETWORK_ENABLED=1` for the network physical tests. The guest qualification image needs Python 3, curl, ping, dd, fallocate, sh and the usual filesystem utilities. A canary test supplies a throwaway model key to the host environment, sends its digest to the guest auditors and scans readable regular files, process environments and command lines. Mounted virtual kernel state and live device nodes are excluded. Capture matches return failure without echoing file contents or the key.
+
+For a loaded API run, point `SBOX_LOAD_NETNS`, `SBOX_LOAD_IFACE` and `SBOX_LOAD_CGROUP` at the actual task network and compute cgroup. Set `SBOX_URL` and `SBOX_ADMIN_TOKEN` for the running service, then run `scripts/verify-loaded-api.py` while the designated CPU and RX packet workload runs. It validates measured CPU usage and PPS before grading latency.
+
+For a target limit event, set `SBOX_OBSERVE_TARGET`, `SBOX_OBSERVE_AGENT` and `SBOX_OBSERVE_CONTROL` to their cgroup paths. Run `scripts/verify-isolation-window.py` during a bounded, operator-controlled exercise. It reads `memory.events`, `pids.events`, `cpu.stat` and `memory.current`, verifies control process survival, and reports a missing event as unavailable. Device-accurate traffic generation, external-interface packet capture and vendor invoicing are separate host operations.

@@ -26,17 +26,25 @@ type Driver interface {
 	Events() <-chan Event
 }
 type Session struct {
-	cmd     *exec.Cmd
-	engine  string
-	input   io.WriteCloser
-	mu      sync.Mutex
-	pending map[string]chan reply
-	seq     uint64
-	events  chan Event
-	done    chan struct{}
-	err     error
+	cmd         *exec.Cmd
+	engine      string
+	input       io.WriteCloser
+	writer      sync.Mutex
+	mu          sync.Mutex
+	follow      []string
+	followBytes int
+	pending     map[string]chan reply
+	seq         uint64
+	events      chan Event
+	done        chan struct{}
+	err         error
 }
 type reply struct {
+	Response struct {
+		ID      string `json:"request_id"`
+		Subtype string
+		Error   string
+	} `json:"response"`
 	Type    string          `json:"type"`
 	ID      string          `json:"id"`
 	Success bool            `json:"success"`
@@ -47,11 +55,19 @@ type reply struct {
 func New(cmd *exec.Cmd, engine string) *Session {
 	return &Session{cmd: cmd, engine: engine, pending: map[string]chan reply{}, events: make(chan Event, 64), done: make(chan struct{})}
 }
-func Argv(engine string) []string {
+func Argv(engine, model string) []string {
 	if engine == "pi" {
-		return []string{"pi", "--mode", "rpc", "--session-dir", "/workspace/.sbox/sessions"}
+		args := []string{"pi", "--mode", "rpc", "--continue", "--no-extensions", "--no-skills", "--session-dir", "/workspace/.sbox/sessions"}
+		if model != "" {
+			args = append(args, "--provider", "sbox", "--model", model)
+		}
+		return args
 	}
-	return []string{"claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-mode", "bypassPermissions"}
+	args := []string{"claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-mode", "bypassPermissions"}
+	if model != "" {
+		args = append(args, "--model", model)
+	}
+	return args
 }
 func (s *Session) Events() <-chan Event  { return s.events }
 func (s *Session) Done() <-chan struct{} { return s.done }
@@ -102,12 +118,24 @@ func (s *Session) Start() error {
 					s.cmd.Process.Kill()
 					return
 				}
+				if res.Type == "control_response" {
+					res.Type = "response"
+					res.ID = res.Response.ID
+					res.Success = res.Response.Subtype == "success"
+					res.Error = res.Response.Error
+				}
 				if res.Type == "response" {
 					s.mu.Lock()
 					ch := s.pending[res.ID]
 					s.mu.Unlock()
 					if ch != nil {
-						ch <- res
+						select {
+						case ch <- res:
+						default:
+							bad <- errors.New("duplicate RPC acknowledgement")
+							s.cmd.Process.Kill()
+							return
+						}
 					}
 				}
 			} else {
@@ -144,8 +172,13 @@ func (s *Session) write(v any) error {
 	if e != nil {
 		return e
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.writer.Lock()
+	defer s.writer.Unlock()
+	if f, ok := s.input.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		if e = f.SetWriteDeadline(time.Now().Add(time.Second)); e != nil {
+			return e
+		}
+	}
 	_, e = s.input.Write(append(b, '\n'))
 	return e
 }
@@ -155,9 +188,34 @@ func (s *Session) send(kind, text string) error {
 	}
 	return s.write(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": text}})
 }
-func (s *Session) Prompt(text string) error   { return s.send("prompt", text) }
-func (s *Session) Steer(text string) error    { return s.send("steer", text) }
-func (s *Session) FollowUp(text string) error { return s.send("follow_up", text) }
+func (s *Session) Prompt(text string) error { return s.send("prompt", text) }
+func (s *Session) Steer(text string) error  { return s.send("steer", text) }
+func (s *Session) FollowUp(text string) error {
+	if s.engine == "pi" {
+		return s.send("follow_up", text)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.follow) >= 64 || s.followBytes+len(text) > 2<<20 {
+		return errors.New("follow-up queue is full")
+	}
+	s.follow = append(s.follow, text)
+	s.followBytes += len(text)
+	return nil
+}
+func (s *Session) NextFollowUp() (bool, error) {
+	s.mu.Lock()
+	if len(s.follow) == 0 {
+		s.mu.Unlock()
+		return false, nil
+	}
+	text := s.follow[0]
+	s.follow[0] = ""
+	s.follow = s.follow[1:]
+	s.followBytes -= len(text)
+	s.mu.Unlock()
+	return true, s.Prompt(text)
+}
 func (s *Session) rpc(ctx context.Context, kind string, fields map[string]string) (json.RawMessage, error) {
 	s.mu.Lock()
 	s.seq++
@@ -171,13 +229,17 @@ func (s *Session) rpc(ctx context.Context, kind string, fields map[string]string
 	}
 	fields["id"] = id
 	fields["type"] = kind
-	if e := s.write(fields); e != nil {
+	payload := any(fields)
+	if s.engine == "claude" {
+		payload = map[string]any{"type": "control_request", "request_id": id, "request": map[string]string{"subtype": kind}}
+	}
+	if e := s.write(payload); e != nil {
 		return nil, e
 	}
 	select {
 	case res := <-ch:
 		if !res.Success {
-			return nil, fmt.Errorf("Pi %s: %s", kind, res.Error)
+			return nil, fmt.Errorf("%s %s: %s", s.engine, kind, res.Error)
 		}
 		return res.Data, nil
 	case <-ctx.Done():
@@ -188,11 +250,13 @@ func (s *Session) rpc(ctx context.Context, kind string, fields map[string]string
 }
 func (s *Session) Abort(ctx context.Context) error {
 	if s.engine == "claude" {
-		return s.write(map[string]any{"type": "control_request", "request_id": fmt.Sprint(time.Now().UnixNano()), "request": map[string]string{"subtype": "interrupt"}})
+		_, e := s.rpc(ctx, "interrupt", nil)
+		return e
 	}
+	bash := make(chan error, 1)
+	go func() { _, e := s.rpc(ctx, "abort_bash", nil); bash <- e }()
 	_, e := s.rpc(ctx, "abort", nil)
-	_, b := s.rpc(ctx, "abort_bash", nil)
-	return errors.Join(e, b)
+	return errors.Join(e, <-bash)
 }
 func (s *Session) SessionPath(ctx context.Context) (string, error) {
 	if s.engine != "pi" {
@@ -224,4 +288,19 @@ func (s *Session) Switch(ctx context.Context, path string) error {
 		return errors.New("Pi cancelled session switch")
 	}
 	return nil
+}
+
+func (s *Session) Quiescent(ctx context.Context) bool {
+	if s.engine != "pi" {
+		return false
+	}
+	data, e := s.rpc(ctx, "get_state", nil)
+	if e != nil {
+		return false
+	}
+	var st struct {
+		IsStreaming         *bool
+		PendingMessageCount *int
+	}
+	return json.Unmarshal(data, &st) == nil && st.IsStreaming != nil && !*st.IsStreaming && st.PendingMessageCount != nil && *st.PendingMessageCount == 0
 }

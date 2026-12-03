@@ -8,6 +8,7 @@ export type Telemetry = {
   ram_limit: number | null
   quota_bytes: number | null
   quota_limit: number | null
+  node_pss_bytes: Readonly<Record<string, number | null>>
 }
 export type Block = {
   id: string
@@ -27,7 +28,7 @@ export type Branch = { id: string; parent?: string; label: string; at: string; s
 export type Connection = 'connecting' | 'live' | 'reconnecting' | 'unauthorized'
 
 const emptyTelemetry: Telemetry = {
-  cpu_percent: null, ram_bytes: null, ram_limit: null, quota_bytes: null, quota_limit: null,
+  cpu_percent: null, ram_bytes: null, ram_limit: null, quota_bytes: null, quota_limit: null, node_pss_bytes: {},
 }
 const maxPreview = 32 * 1024
 const maximumPending = 2048
@@ -86,6 +87,7 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
       ram_limit: numeric(data.ram_limit) ?? null,
       quota_bytes: numeric(data.quota_bytes) ?? null,
       quota_limit: numeric(data.quota_limit) ?? null,
+      node_pss_bytes: Object.fromEntries(Object.entries(object(data.node_pss_bytes)).map(([name, value]) => [name, numeric(value) ?? null])),
     }
     if (telemetryTimer !== undefined) return
     const wait = 1000 - (performance.now() - lastTelemetry)
@@ -227,7 +229,6 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
     if (event.task_id !== taskId || !Number.isSafeInteger(event.seq) || event.seq <= seq) return
     queue.push(event)
     if (frame === undefined) frame = requestAnimationFrame(flush)
-    if (queue.length >= maximumPending) socket?.close(1000, 'replay after backpressure')
   }
 
   function scheduleReconnect() {
@@ -246,10 +247,19 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
     if (replaying || closed) return
     replaying = true
     try {
-      const events = await json<WireEvent[]>(taskPath(taskId, `events?since_seq=${seq}`), { signal: abort.signal })
-      for (let offset = 0; offset < events.length && !closed; offset += maximumPending) {
-        if (offset > 0) await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
-        for (const event of events.slice(offset, offset + maximumPending)) push(event)
+      let cursor = queue.at(-1)?.seq ?? seq
+      while (!closed) {
+        const events = await json<WireEvent[]>(taskPath(taskId, `events?since_seq=${cursor}`), { signal: abort.signal })
+        const last = events.at(-1)
+        if (!last || closed) break
+        if (last.seq <= cursor) throw new Error('Event replay did not advance.')
+        if (queue.length + events.length > maximumPending) {
+          await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+          if (closed) break
+        }
+        for (const event of events) push(event)
+        cursor = last.seq
+        if (events.length < 128) break
       }
     } catch (error) {
       if (closed) return
@@ -266,15 +276,20 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
     if (closed) return
     const channel = webSocket(taskPath(taskId, `stream?since_seq=${seq}`))
     socket = channel
+    let saturated = false
     channel.onopen = () => {
       retries = 0
       feed.setState({ connection: 'live', connectionError: '' })
     }
     channel.onmessage = (message) => {
       // Keep accepting a bounded prefix. The next stream starts at the last committed sequence.
-      if (closed || queue.length >= maximumPending) return
+      if (closed || saturated) return
       try {
         push(JSON.parse(message.data) as WireEvent)
+        if (queue.length >= maximumPending) {
+          saturated = true
+          channel.close(1000, 'replay after backpressure')
+        }
       } catch (error) {
         feed.setState({ connectionError: errorMessage(error) })
         channel.close(1002, 'invalid event frame')

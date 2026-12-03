@@ -1,5 +1,5 @@
 import { ArrowUp, Box, ChevronRight, Command, Copy, LogOut, PanelLeft, PanelRight, Plus, RotateCcw, Square } from 'lucide-react'
-import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState } from 'react'
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { useStore } from 'zustand'
 import { ApiError, clock, errorMessage, json, taskPath, write } from './api'
@@ -96,7 +96,7 @@ function Workbench({ task, tasks, select, onCreate, onUpdate, onLogin }: {
   const [right, setRight] = useState(() => window.innerWidth >= 1040)
   const [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null)
   const [pendingCreate, setPendingCreate] = useState(false)
-  const [emptyFeed] = useState(createFeed)
+  const feed = useMemo(createFeed, [task?.id])
   const settings = useRef<{ interrupt?: () => void; send?: () => void }>({})
   const [nodeSelection, setNodeSelection] = useState<{ task?: string; node?: string }>({})
   const node = task?.nodes.find((item) => item.name === nodeSelection.node && task.id === nodeSelection.task)?.name ?? task?.nodes[0]?.name ?? ''
@@ -121,8 +121,8 @@ function Workbench({ task, tasks, select, onCreate, onUpdate, onLogin }: {
       if (dialog) return
       if (mod && key === 'b') { event.preventDefault(); setLeft((current) => !current); return }
       if (mod && event.key === 'Enter') { event.preventDefault(); settings.current.send?.(); return }
-      if (event.altKey && ['1', '2', '3'].includes(event.key)) {
-        const next = views[Number(event.key) - 1]
+      if (event.altKey && ['Digit1', 'Digit2', 'Digit3'].includes(event.code)) {
+        const next = views[Number(event.code.at(-1)) - 1]
         if (next) { event.preventDefault(); setView(next) }
         return
       }
@@ -146,7 +146,7 @@ function Workbench({ task, tasks, select, onCreate, onUpdate, onLogin }: {
       </div>
     </header>
     <div className={`workbench ${left ? 'left-open' : ''} ${right ? 'right-open' : ''}`}>
-      <div className="left-drawer" inert={!left}><Sidebar tasks={tasks} task={task} node={node} onTask={changeTask} onNode={selectNode} onCreate={newTask} /></div>
+      <div className="left-drawer" inert={!left}><Sidebar tasks={tasks} task={task} node={node} feed={feed} onTask={changeTask} onNode={selectNode} onCreate={newTask} /></div>
       <main className="center">
         <div className="center-toolbar">
           <div className="view-tabs" role="tablist" aria-label="Workbench view" onKeyDown={(event) => {
@@ -166,11 +166,11 @@ function Workbench({ task, tasks, select, onCreate, onUpdate, onLogin }: {
             <button className="button" disabled={!task} onClick={() => open('restore')}><RotateCcw size={14} /> <span>Restore</span></button>
           </div>
         </div>
-        {task ? <TaskView key={task.id} task={task} view={view} dialog={dialog} close={close} node={node} selectNode={selectNode} onUpdate={onUpdate} onLogin={onLogin} notify={notify} report={report} settings={settings} right={right} error={notice?.error ? notice.text : undefined} /> :
+        {task ? <TaskView key={task.id} task={task} view={view} dialog={dialog} close={close} node={node} selectNode={selectNode} onUpdate={onUpdate} onLogin={onLogin} notify={notify} report={report} settings={settings} feed={feed} right={right} error={notice?.error ? notice.text : undefined} /> :
           <div className="view-area"><div className="empty-state"><Box size={29} /><h1>Create a task</h1><button className="button primary" onClick={newTask}><Plus size={15} /> New task</button></div></div>}
       </main>
     </div>
-    {!task && <div className={`right-drawer empty-inspector ${right ? 'open' : ''}`} inert={!right}><Inspector feed={emptyFeed} pending={false} onConfig={() => {}} onTemplate={() => {}} /></div>}
+    {!task && <div className={`right-drawer empty-inspector ${right ? 'open' : ''}`} inert={!right}><Inspector feed={feed} pending={false} onConfig={() => {}} onTemplate={() => {}} /></div>}
     {notice && !(dialog && notice.error) && <div className={`toast ${notice.error ? 'toast-error' : ''}`} role={notice.error ? 'alert' : 'status'}><span>{notice.text}</span><button className="icon-button" onClick={() => setNotice(null)} aria-label="Dismiss notification">×</button></div>}
     {dialog === 'create' && <Modal title="New task" onClose={close} error={notice?.error ? notice.text : undefined}><NewTaskForm pending={pendingCreate} onCreate={(options) => {
       if (pendingCreate) return
@@ -190,7 +190,7 @@ function Workbench({ task, tasks, select, onCreate, onUpdate, onLogin }: {
 }
 
 type SettingsRef = { current: { interrupt?: () => void; send?: () => void } }
-function TaskView({ task, view, dialog, close, node, selectNode, onUpdate, onLogin, notify, report, settings, right, error }: {
+function TaskView({ task, view, dialog, close, node, selectNode, onUpdate, onLogin, notify, report, settings, feed, right, error }: {
   task: Task
   view: View
   dialog: Dialog
@@ -202,10 +202,10 @@ function TaskView({ task, view, dialog, close, node, selectNode, onUpdate, onLog
   notify: (message: string, error?: boolean) => void
   report: (error: unknown) => void
   settings: SettingsRef
+  feed: Feed
   right: boolean
   error?: string
 }) {
-  const [feed] = useState(createFeed)
   const taskUpdate = useStore(feed, (state) => state.taskUpdate)
   const state = useStore(feed, (item) => item.state) ?? task.state
   const spend = useStore(feed, (item) => item.spent)
@@ -283,7 +283,7 @@ function TaskView({ task, view, dialog, close, node, selectNode, onUpdate, onLog
         <Session feed={feed} task={taskId} visible={view === 'Session'} />
       </div>
       <div className={`view-layer ${view === 'Terminal' ? 'active' : ''}`} role="tabpanel" aria-labelledby="tab-Terminal" id="view-Terminal" inert={view !== 'Terminal'}>
-        {visitedTerminal && <Suspense fallback={<div className="empty-state">Loading terminal…</div>}><Terminal task={taskId} nodes={task.nodes} node={node} visible={view === 'Terminal'} onSelect={selectNode} /></Suspense>}
+        {visitedTerminal && <Suspense fallback={<div className="empty-state">Loading terminal…</div>}><Terminal task={taskId} nodes={task.nodes} node={node} onSelect={selectNode} /></Suspense>}
       </div>
       <div className={`view-layer ${view === 'Timeline' ? 'active' : ''}`} role="tabpanel" aria-labelledby="tab-Timeline" id="view-Timeline" inert={view !== 'Timeline'}>
         <Timeline snapshots={snapshots} feed={feed} error={snapshotError} pending={!!pending} restore={restore} />

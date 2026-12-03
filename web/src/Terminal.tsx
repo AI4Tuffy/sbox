@@ -14,26 +14,21 @@ type Mode = (typeof modes)[number]['value']
 const terminalBatch = 64 * 1024
 const maximumBuffered = 1024 * 1024
 
-export const Terminal = memo(function Terminal({ task, nodes, node, visible, onSelect }: {
+export const Terminal = memo(function Terminal({ task, nodes, node, onSelect }: {
   task: string
   nodes: readonly Node[]
   node: string
-  visible: boolean
   onSelect: (node: string) => void
 }) {
   const element = useRef<HTMLDivElement>(null)
   const xterm = useRef<Xterm | null>(null)
-  const resize = useRef<FitAddon | null>(null)
-  const [started, start] = useState(visible)
   const [mode, setMode] = useState<Mode>('shell')
   const [attempt, retry] = useState(0)
   const [renderer, renderWith] = useState<'WebGL' | 'Canvas' | 'DOM'>('DOM')
   const [status, setStatus] = useState('')
   const [connected, setConnected] = useState(false)
-  useEffect(() => { if (visible) start(true) }, [visible])
-
   useEffect(() => {
-    if (!started || !element.current) return
+    if (!element.current) return
     const host = element.current
     const fit = new FitAddon()
     const terminal = new Xterm({
@@ -42,7 +37,6 @@ export const Terminal = memo(function Terminal({ task, nodes, node, visible, onS
       theme: { background: '#090A0D', foreground: '#ECEEF2', cursor: '#ECEEF2', selectionBackground: '#353C4E', black: '#111318', brightBlack: '#8A92A6', red: '#EF4444', green: '#10B981', yellow: '#F59E0B', blue: '#6366F1' },
     })
     xterm.current = terminal
-    resize.current = fit
     terminal.loadAddon(fit)
     terminal.open(host)
     const canvas = () => {
@@ -72,12 +66,11 @@ export const Terminal = memo(function Terminal({ task, nodes, node, visible, onS
       observer.disconnect()
       terminal.dispose()
       xterm.current = null
-      resize.current = null
     }
-  }, [started])
+  }, [])
 
   useEffect(() => {
-    if (!started || !xterm.current || !node) return
+    if (!xterm.current || !node) return
     const terminal = xterm.current
     const path = taskPath(task, `terminal?node=${encodeURIComponent(node)}&mode=${mode}`)
     const channel = webSocket(path)
@@ -169,11 +162,7 @@ export const Terminal = memo(function Terminal({ task, nodes, node, visible, onS
       binaryInput.dispose()
       if (timer !== undefined) clearTimeout(timer)
     }
-  }, [started, task, node, mode, attempt])
-
-  useEffect(() => {
-    if (visible) resize.current?.fit()
-  }, [visible])
+  }, [task, node, mode, attempt])
 
   return <div className="terminal-view" data-renderer={renderer}>
     <div className="terminal-toolbar">

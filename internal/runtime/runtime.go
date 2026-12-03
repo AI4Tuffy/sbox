@@ -51,8 +51,8 @@ func ConfigFromEnv() Config {
 		RuntimesDir: os.Getenv("SBOX_RUNTIMES_DIR"), BaseImage: setting("SBOX_BASE_IMAGE", "/opt/sbox/base.erofs"),
 		Kernel: setting("SBOX_KERNEL", "/opt/sbox/vmlinux"), L3Kernel: setting("SBOX_L3_KERNEL", "/opt/sbox/bzImage"),
 		RuntimesImage: os.Getenv("SBOX_RUNTIMES_IMAGE"),
-		TargetsCgroup: setting("SBOX_TARGETS_CGROUP", "/sys/fs/cgroup/sbox-targets.slice"),
-		AgentCgroup:   setting("SBOX_AGENT_CGROUP", "/sys/fs/cgroup/sbox-control.slice"),
+		TargetsCgroup: setting("SBOX_TARGETS_CGROUP", "/sys/fs/cgroup/sbox.slice/sbox-targets.slice"),
+		AgentCgroup:   setting("SBOX_AGENT_CGROUP", "/sys/fs/cgroup/sbox.slice/sbox-control.slice"),
 		XFSQuota:      setting("SBOX_XFS_QUOTA", "xfs_quota"), QuotaRegistry: setting("SBOX_QUOTA_REGISTRY", "/var/lib/sbox/project-ids"),
 		HostUID: 166000, HostGID: 166000, BootTimeout: 10 * time.Second, L3Debug: os.Getenv("SBOX_L3_GDB") == "1",
 	}
@@ -66,6 +66,7 @@ func setting(key, fallback string) string {
 }
 
 type NodeSpec struct {
+	SourceReadOnly                          bool
 	TaskID, Name, Level, Workspace, Network string
 	// Kernel overrides the trusted L3 kernel. Do not populate from untrusted requests.
 	Kernel string
@@ -458,19 +459,45 @@ func (n *Node) start(cmd *exec.Cmd) (*sandboxProcess, error) {
 }
 
 func (n *Node) fail(err error) {
+	n.stopMu.Lock()
+	defer n.stopMu.Unlock()
+	if n.stopped {
+		return
+	}
+	killErr := os.WriteFile(filepath.Join(n.group, "cgroup.kill"), []byte("1"), 0)
+	if errors.Is(killErr, os.ErrNotExist) {
+		killErr = nil
+	}
 	n.stateMu.Lock()
-	n.err = errors.Join(n.err, err)
+	n.err = errors.Join(n.err, err, killErr)
 	n.stateMu.Unlock()
 	n.doneOnce.Do(func() { close(n.done) })
-	if err := os.WriteFile(filepath.Join(n.group, "cgroup.kill"), []byte("1"), 0); err != nil {
-		n.stateMu.Lock()
-		n.err = errors.Join(n.err, err)
-		n.stateMu.Unlock()
-	}
 }
 
 func (n *Node) Stop(ctx context.Context) error {
-	n.transition.Lock()
+	n.stopMu.Lock()
+	if n.stopped {
+		n.stopMu.Unlock()
+		return nil
+	}
+	n.stateMu.Lock()
+	n.stopping = true
+	n.stateMu.Unlock()
+	killErr := os.WriteFile(filepath.Join(n.group, "cgroup.kill"), []byte("1"), 0)
+	n.stopMu.Unlock()
+	if killErr != nil && !errors.Is(killErr, os.ErrNotExist) {
+		return killErr
+	}
+
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
+	for !n.transition.TryLock() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
 	defer n.transition.Unlock()
 	n.stopMu.Lock()
 	defer n.stopMu.Unlock()
@@ -478,15 +505,11 @@ func (n *Node) Stop(ctx context.Context) error {
 		return nil
 	}
 	n.stateMu.Lock()
-	n.stopping = true
 	processes := make([]*sandboxProcess, 0, len(n.processes))
 	for _, p := range n.processes {
 		processes = append(processes, p)
 	}
 	n.stateMu.Unlock()
-	if err := os.WriteFile(filepath.Join(n.group, "cgroup.kill"), []byte("1"), 0); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
 	for _, p := range processes {
 		select {
 		case <-p.done:
@@ -499,8 +522,8 @@ func (n *Node) Stop(ctx context.Context) error {
 		return err
 	}
 	if n.network != nil {
-		if e := n.network.close(ctx, n.spec.TaskID); e != nil {
-			return e
+		if err := n.network.close(ctx, n.spec.TaskID); err != nil {
+			return err
 		}
 	}
 	if err := os.RemoveAll(n.dir); err != nil {

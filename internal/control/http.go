@@ -413,6 +413,8 @@ func (c *Core) checkpoint(ctx context.Context, id, tag, snapID string) error {
 		nodes = append(nodes, n)
 	}
 	busy := b.retiring || len(b.jobs) > 0 || b.running
+	b.checkpointing = true
+	defer func() { b.mu.Lock(); b.checkpointing = false; b.mu.Unlock() }()
 	b.mu.Unlock()
 	t, e := c.Store.Get(id)
 	if e != nil {
@@ -440,6 +442,10 @@ func (c *Core) checkpoint(ctx context.Context, id, tag, snapID string) error {
 		if e = c.Runtime.Snapshot(ctx, nodes, target); e != nil {
 			return e
 		}
+		sn.Leaf, e = sessionLeaf(target, sn.Session)
+		if e != nil {
+			return errors.Join(e, os.RemoveAll(target))
+		}
 		if e = c.Store.RecordSnapshot(id, sn, false); e != nil {
 			return errors.Join(e, os.RemoveAll(target))
 		}
@@ -454,11 +460,33 @@ func (c *Core) checkpoint(ctx context.Context, id, tag, snapID string) error {
 		return sql.ErrNoRows
 	}
 	sn := ss[i]
-	if e = c.Runtime.Restore(ctx, nodes, filepath.Join(root, sn.ID)); e != nil {
+	previous, e := s.SessionPath(ctx)
+	if e != nil {
 		return e
 	}
-	if e = s.Switch(ctx, sn.Session); e != nil {
-		return errors.Join(e, c.release(id, b, true), c.set(id, "FAILED"))
+	checkpoint := filepath.Join(root, sn.ID)
+	restored, e := copySession(checkpoint, filepath.Dir(c.workspace(id)), sn.Session)
+	if e != nil {
+		return e
+	}
+	newPath := "/workspace/.sbox/sessions/" + restored
+	switched := false
+	e = c.Runtime.RestoreWithSession(ctx, nodes, checkpoint, func() error {
+		if e := s.Switch(ctx, newPath); e != nil {
+			return e
+		}
+		switched = true
+		return nil
+	})
+	if e != nil {
+		if switched {
+			recoverCtx, end := context.WithTimeout(context.Background(), 3*time.Second)
+			defer end()
+			if err := s.Switch(recoverCtx, previous); err != nil {
+				return errors.Join(e, err, c.release(id, b, true), c.set(id, "FAILED"))
+			}
+		}
+		return errors.Join(e, os.Remove(filepath.Join(filepath.Dir(c.workspace(id)), "agent-sessions", restored)))
 	}
 	return c.Store.RecordSnapshot(id, sn, true)
 }
@@ -539,12 +567,14 @@ func (c *Core) terminal(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	b.mu.Lock()
 	n := b.nodes[name]
-	if n == nil || b.retiring {
+	if n == nil || b.retiring || b.checkpointing {
 		b.mu.Unlock()
 		fail(w, conflict("node is unavailable"))
 		return
 	}
 	ctx, end := context.WithCancel(r.Context())
+	endOnShutdown := context.AfterFunc(c.ctx, end)
+	defer endOnShutdown()
 	defer end()
 	jid := state.ID()
 	var ch <-chan []byte
@@ -560,7 +590,7 @@ func (c *Core) terminal(w http.ResponseWriter, r *http.Request, id string) {
 		defer conn.Close()
 		j := &job{n, make(chan struct{})}
 		b.jobs[jid] = j
-		defer func() { b.mu.Lock(); delete(b.jobs, jid); close(j.done); b.mu.Unlock() }()
+		defer c.finishJob(id, b, jid, j)
 	} else {
 		ch = n.Serial(ctx)
 	}

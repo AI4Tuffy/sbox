@@ -1,0 +1,213 @@
+npm --prefix web ci
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options.
+
+added 102 packages in 6s
+npm warn install-scripts 1 package has install scripts not yet covered by allowScripts:
+npm warn install-scripts   esbuild@0.25.12 (postinstall: node install.js)
+npm warn install-scripts
+npm warn install-scripts Run `npm install-scripts ls` to review, or `npm install-scripts approve <pkg>` to allow.
+npm --prefix web run typecheck
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options.
+
+> typecheck
+> tsc --noEmit
+
+npm --prefix web run build
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options.
+
+> build
+> vite build
+
+vite v6.4.6 building for production...
+transforming...
+✓ 1620 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                                                     0.44 kB │ gzip:   0.28 kB
+dist/assets/jetbrains-mono-vietnamese-wght-normal-Bt-aOZkq.woff2    7.50 kB
+dist/assets/jetbrains-mono-greek-wght-normal-Bw9x6K1M.woff2         9.00 kB
+dist/assets/inter-vietnamese-wght-normal-CBcvBZtf.woff2            10.25 kB
+dist/assets/inter-greek-ext-wght-normal-DlzME5K_.woff2             11.23 kB
+dist/assets/jetbrains-mono-cyrillic-wght-normal-D73BlboJ.woff2     12.11 kB
+dist/assets/jetbrains-mono-latin-ext-wght-normal-DBQx-q_a.woff2    15.20 kB
+dist/assets/inter-cyrillic-wght-normal-DqGufNeO.woff2              18.75 kB
+dist/assets/inter-greek-wght-normal-CkhJZR-_.woff2                 19.00 kB
+dist/assets/inter-cyrillic-ext-wght-normal-BOeWTOD4.woff2          25.96 kB
+dist/assets/jetbrains-mono-latin-wght-normal-B9CIFXIH.woff2        40.40 kB
+dist/assets/inter-latin-wght-normal-Dx4kXJAl.woff2                 48.26 kB
+dist/assets/inter-latin-ext-wght-normal-DO1Apj_S.woff2             85.07 kB
+dist/assets/Terminal-LZoznX6r.css                                   4.08 kB │ gzip:   1.67 kB
+dist/assets/index-6T-tFBrw.css                                     35.20 kB │ gzip:   9.88 kB
+dist/assets/index-t2IB5DE5.js                                     428.69 kB │ gzip: 137.53 kB
+dist/assets/Terminal-DwThT7BE.js                                  490.24 kB │ gzip: 123.05 kB
+✓ built in 3.58s
+mkdir -p bin
+cc -std=gnu11 -O2 -Wall -Wextra -Werror -pthread -static -s cmd/sbox-guest/main.c -o bin/sbox-guest
+mkdir -p bin
+CGO_ENABLED=1 go build -trimpath -buildvcs=false -tags 'sqlite_omit_load_extension netgo osusergo' -ldflags '-s -w -linkmode external -extldflags -static' -o bin/sboxd ./cmd/sboxd
+CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags '-s -w' -o bin/sbx ./cmd/sbx
+CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags '-s -w' -o bin/sbox-mcp ./cmd/sbox-mcp
+
+$ go test -race -count=1 ./...
+?   	sbox/cmd/sbox-mcp	[no test files]
+?   	sbox/cmd/sboxd	[no test files]
+?   	sbox/cmd/sbx	[no test files]
+ok  	sbox/internal/agent	1.049s
+ok  	sbox/internal/control	1.041s
+ok  	sbox/internal/egress	1.021s
+ok  	sbox/internal/proxy	1.049s
+ok  	sbox/internal/runtime	1.026s
+ok  	sbox/internal/state	1.028s
+?   	sbox/web	[no test files]
+
+$ go vet ./...
+
+$ go test -v -count=1 -run TestStreamBudgetPrefixAndCredentialBoundary ./internal/proxy
+=== RUN   TestStreamBudgetPrefixAndCredentialBoundary
+    proxy_test.go:56: budget=$0.05 upstream_calls=5 accounted=$0.040 next_http=429 pauses=1
+--- PASS: TestStreamBudgetPrefixAndCredentialBoundary (0.01s)
+PASS
+ok  	sbox/internal/proxy	0.015s
+sboxd 11410656 bytes
+bin/sboxd: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, BuildID[sha1]=4eed72e158e20521a0d1fd7b668cbbb2c513fb12, for GNU/Linux 3.2.0, stripped
+	not a dynamic executable
+sbox-guest 823800 bytes
+bin/sbox-guest: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, BuildID[sha1]=5d3ff4aa61f7ae56c9aeb9be3aa8d46751961495, for GNU/Linux 3.2.0, stripped
+	not a dynamic executable
+sbx 2506936 bytes
+bin/sbx: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, BuildID[sha1]=eb8dfdb664044725f12f52d5c07b332bbad81f4f, stripped
+	not a dynamic executable
+sbox-mcp 6176952 bytes
+bin/sbox-mcp: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, BuildID[sha1]=58ffbe2efa3f8365f85f89f9c4b5627128fee2a6, stripped
+	not a dynamic executable
+
+$ python3 cmd/sbox-guest/testdata/verify.py
+PASS inherited Unix socket pairs (socket() restricted) framing and Unicode arguments
+PASS 130000-byte full log and 8192/24576-byte preview
+PASS timeout and descendant cancellation, guest-only p95 0.79 ms (24 samples)
+PASS cancel-before-exec race
+PASS binary PTY input and output
+PASS symlink target stayed outside the log sink
+
+$ scripts/verify-pi.py
+PASS Pi 0.73.1 get_state
+PASS Pi 0.73.1 get_fork_messages
+PASS Pi 0.73.1 abort
+PASS Pi 0.73.1 abort_bash
+
+$ scripts/verify-claude.py
+PASS 2.1.335 (Claude Code) stream-json initialize
+PASS 2.1.335 (Claude Code) stream-json interrupt
+
+$ python3 scripts/verify-daemon.py
+PASS unloaded sboxd RSS=10014720 bytes
+MEASURE unloaded task-list API P99=0.860 ms (100 calls)
+PASS eight-tool MCP discovery and task creation via running daemon
+PASS embedded workbench, HttpOnly login/logout, task creation, persisted selection, live replay, and fail-closed terminal
+
+$ npm --prefix web run verify
+npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options.
+
+> verify
+> node scripts/verify.mjs
+
+PASS disconnected full staging buffer resumed with contiguous 128-event REST pages
+PASS Chromium 1440×900 visual states 8/8, cold-start, keyboard, log byte ranges, persistent terminal, virtualization, and scroll latch
+{
+  "browser": "158.0.8127.0",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "workload": {
+    "logLines": 1420,
+    "tokens": 568,
+    "telemetry": 8,
+    "elapsedMs": 7003.864735000001
+  },
+  "frames": 421,
+  "fps": 60.00260582745308,
+  "frameP95Ms": 16.799999999999272,
+  "maxFrameMs": 16.80000000000109,
+  "interruptedFrames": [],
+  "interactions": [
+    {
+      "atMs": 741.796000000093,
+      "type": "click"
+    },
+    {
+      "atMs": 804.8960000001862,
+      "type": "wheel"
+    },
+    {
+      "atMs": 963.796000000093,
+      "type": "click"
+    },
+    {
+      "atMs": 981.9960000002793,
+      "type": "keydown",
+      "key": "Alt"
+    },
+    {
+      "atMs": 983.8960000001862,
+      "type": "keydown",
+      "key": "2"
+    },
+    {
+      "atMs": 1346.796000000093,
+      "type": "keydown",
+      "key": "Alt"
+    },
+    {
+      "atMs": 1347.696,
+      "type": "keydown",
+      "key": "3"
+    },
+    {
+      "atMs": 1713.796000000093,
+      "type": "keydown",
+      "key": "Alt"
+    },
+    {
+      "atMs": 1714.4960000002793,
+      "type": "keydown",
+      "key": "1"
+    }
+  ],
+  "longTaskCount": 0,
+  "maxLongTaskMs": 0,
+  "cls": 0,
+  "shiftSources": [],
+  "slowRendering": [],
+  "observedRates": {
+    "logLinesPerSecond": 202.74520621506545,
+    "tokensPerSecond": 81.09808248602619,
+    "telemetryPerSecond": 1.1422265138876928
+  },
+  "gates": {
+    "fps": true,
+    "longTasks": true,
+    "cls": true
+  },
+  "screenshots": [
+    "01-initial",
+    "02-streaming",
+    "03-exec-expanded",
+    "04-terminal-webgl",
+    "05-timeline-restore",
+    "06-interrupt",
+    "07-budget-cap",
+    "08-configuration"
+  ]
+}
+PASS xterm Canvas fallback with WebGL disabled
+
+$ deploy/verify-physical.sh
+UNAVAILABLE physical gates require host root and SBOX_HARDWARE_DIR on XFS with project quota and reflink
+
+$ scripts/verify-loaded-api.py
+UNAVAILABLE loaded API needs a running task, compute cgroup and 500k PPS lab workload
+
+$ scripts/verify-isolation-window.py
+UNAVAILABLE need target, Agent Box and daemon cgroup paths for a limit-event window
+UNAVAILABLE one or more gates

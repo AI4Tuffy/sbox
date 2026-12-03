@@ -30,18 +30,20 @@ type job struct {
 	done chan struct{}
 }
 type live struct {
-	op         sync.Mutex // admission to configuration, checkpoints and agent launch
-	mu         sync.Mutex
-	nodes      map[string]*rt.Node
-	jobs       map[string]*job
-	agent      *agent.Session
-	cancel     context.CancelFunc
-	bootCancel context.CancelFunc
-	running    bool
-	retiring   bool
-	servers    []*http.Server
+	op            sync.Mutex // admission to configuration, checkpoints and agent launch
+	mu            sync.Mutex
+	nodes         map[string]*rt.Node
+	jobs          map[string]*job
+	agent         *agent.Session
+	cancel        context.CancelFunc
+	bootCancel    context.CancelFunc
+	running       bool
+	retiring      bool
+	checkpointing bool
+	servers       []*http.Server
 }
 type Core struct {
+	workers sync.WaitGroup
 	Store   *state.Store
 	Runtime *rt.Manager
 	Data    string
@@ -80,10 +82,14 @@ func validConfig(engine, network string) bool {
 	return (engine == "pi" || engine == "claude") && (network == "offline" || network == "lab-mesh" || network == "pull-only" || network == "audited")
 }
 
+type nodeInput struct {
+	Name, Level    string
+	SourceReadOnly bool `json:"source_read_only"`
+}
 type createInput struct {
 	Name, Engine, Network string
 	Budget                *float64 `json:"budget_usd"`
-	Nodes                 []struct{ Name, Level string }
+	Nodes                 []nodeInput
 }
 
 func (c *Core) create(in createInput) (state.Task, error) {
@@ -101,7 +107,7 @@ func (c *Core) create(in createInput) (state.Task, error) {
 		return t, invalid("invalid task configuration")
 	}
 	if len(in.Nodes) == 0 {
-		in.Nodes = append(in.Nodes, struct{ Name, Level string }{"worker-a", "L2"})
+		in.Nodes = append(in.Nodes, nodeInput{Name: "worker-a", Level: "L2"})
 	}
 	seen := map[string]bool{}
 	for _, n := range in.Nodes {
@@ -109,7 +115,7 @@ func (c *Core) create(in createInput) (state.Task, error) {
 			return t, invalid("invalid or duplicate node")
 		}
 		seen[n.Name] = true
-		t.Nodes = append(t.Nodes, state.Node{Name: n.Name, Level: n.Level, State: "STOPPED"})
+		t.Nodes = append(t.Nodes, state.Node{Name: n.Name, Level: n.Level, SourceReadOnly: n.SourceReadOnly, State: "STOPPED"})
 	}
 	dir := filepath.Dir(c.workspace(t.ID))
 	if e := os.MkdirAll(c.workspace(t.ID), 0700); e != nil {
@@ -133,6 +139,7 @@ func (c *Core) set(id, to string) error {
 		return nil
 	})
 }
+func (c *Core) Quiesce() { c.cancel() }
 func (c *Core) Close() error {
 	c.cancel()
 	c.mu.Lock()
@@ -147,6 +154,7 @@ func (c *Core) Close() error {
 		result = errors.Join(result, c.release(id, b, true))
 		b.op.Unlock()
 	}
+	c.workers.Wait()
 	return result
 }
 func (c *Core) release(id string, b *live, stopNodes bool) error {
@@ -207,7 +215,11 @@ func (c *Core) unix(b *live, path string, h http.Handler) error {
 		ln.Close()
 		return e
 	}
-	srv := &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c.workers.Add(1)
+		defer c.workers.Done()
+		h.ServeHTTP(w, r)
+	}), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
 	b.mu.Lock()
 	b.servers = append(b.servers, srv)
 	b.mu.Unlock()
@@ -227,14 +239,14 @@ func (c *Core) start(ctx context.Context, t state.Task, b *live) error {
 		if n != nil {
 			continue
 		}
-		n, e := c.Runtime.Start(ctx, rt.NodeSpec{TaskID: t.ID, Name: ns.Name, Level: ns.Level, Network: t.Network, Workspace: workspace})
+		n, e := c.Runtime.Start(ctx, rt.NodeSpec{TaskID: t.ID, Name: ns.Name, Level: ns.Level, SourceReadOnly: ns.SourceReadOnly, Network: t.Network, Workspace: workspace})
 		if e != nil {
 			return e
 		}
 		b.mu.Lock()
 		b.nodes[ns.Name] = n
 		b.mu.Unlock()
-		go c.watchNode(t.ID, ns.Name, b, n)
+		c.workers.Go(func() { c.watchNode(t.ID, ns.Name, b, n) })
 	}
 	if e := c.Store.Update(t.ID, "task.updated", func(v *state.Task) error {
 		for i := range v.Nodes {
@@ -250,14 +262,34 @@ func (c *Core) start(ctx context.Context, t state.Task, b *live) error {
 	if e := c.unix(b, ctl, c.local(t.ID)); e != nil {
 		return e
 	}
-	if e := c.unix(b, model, proxy.Handler{Store: c.Store, Task: t.ID, Token: fake, Config: c.Proxy, Client: proxy.Client(), Pause: func() { go c.pause(t.ID) }}); e != nil {
+	if e := c.unix(b, model, proxy.Handler{Store: c.Store, Task: t.ID, Token: fake, Config: c.Proxy, Client: proxy.Client(), Pause: func() { c.workers.Go(func() { c.pause(t.ID) }) }}); e != nil {
 		return e
 	}
 	if e := c.instructions(t); e != nil {
 		return e
 	}
+	if t.Engine == "pi" && c.Proxy.Tariff.Model != "" {
+		api := os.Getenv("SBOX_MODEL_API")
+		if api == "" {
+			api = "anthropic-messages"
+		}
+		base := "http://127.0.0.1:8174"
+		if api == "openai-completions" {
+			base += "/v1"
+		} else if api != "anthropic-messages" {
+			return errors.New("invalid SBOX_MODEL_API")
+		}
+		config := map[string]any{"providers": map[string]any{"sbox": map[string]any{"baseUrl": base, "api": api, "apiKey": "SBOX_TASK_TOKEN", "models": []any{map[string]any{"id": c.Proxy.Tariff.Model, "contextWindow": c.Proxy.Tariff.MaxInput, "maxTokens": min(8192, c.Proxy.Tariff.MaxInput)}}}}}
+		encoded, err := json.Marshal(config)
+		if err != nil {
+			return err
+		}
+		if err = os.WriteFile(filepath.Join(dir, "models.json"), encoded, 0444); err != nil {
+			return err
+		}
+	}
 	life, cancel := context.WithCancel(c.ctx)
-	cmd, e := c.Runtime.AgentCommand(life, rt.AgentSpec{TaskID: t.ID, Workspace: workspace, ControlSocket: ctl, ModelSocket: model, Argv: agent.Argv(t.Engine), Env: []string{"ANTHROPIC_BASE_URL=http://127.0.0.1:8174", "OPENAI_BASE_URL=http://127.0.0.1:8174/v1", "ANTHROPIC_API_KEY=" + fake, "OPENAI_API_KEY=" + fake}})
+	cmd, e := c.Runtime.AgentCommand(life, rt.AgentSpec{TaskID: t.ID, Workspace: workspace, ControlSocket: ctl, ModelSocket: model, Argv: agent.Argv(t.Engine, c.Proxy.Tariff.Model), Env: []string{"PI_CODING_AGENT_DIR=/tmp/sbox-pi", "SBOX_TASK_TOKEN=" + fake, "ANTHROPIC_BASE_URL=http://127.0.0.1:8174", "OPENAI_BASE_URL=http://127.0.0.1:8174/v1", "ANTHROPIC_API_KEY=" + fake, "OPENAI_API_KEY=" + fake}})
 	if e != nil {
 		cancel()
 		return e
@@ -271,8 +303,8 @@ func (c *Core) start(ctx context.Context, t state.Task, b *live) error {
 	b.agent = s
 	b.cancel = cancel
 	b.mu.Unlock()
-	go c.consume(t.ID, b, s)
-	go c.monitor(t.ID, b, s.Done())
+	c.workers.Go(func() { c.consume(t.ID, b, s) })
+	c.workers.Go(func() { c.monitor(t.ID, b, s.Done()) })
 	return nil
 }
 func (c *Core) instructions(t state.Task) error {
@@ -285,7 +317,11 @@ func (c *Core) instructions(t state.Task) error {
 	return os.WriteFile(filepath.Join(dir, "instructions.md"), []byte(body), 0444)
 }
 func (c *Core) watchNode(id, name string, b *live, n *rt.Node) {
-	<-n.Done()
+	select {
+	case <-n.Done():
+	case <-c.ctx.Done():
+		return
+	}
 	if n.Err() == nil {
 		return
 	}
@@ -295,9 +331,24 @@ func (c *Core) watchNode(id, name string, b *live, n *rt.Node) {
 		return
 	}
 	delete(b.nodes, name)
-	c.event(id, "runtime.error", map[string]any{"text": n.Err().Error(), "node": name, "serial": n.Diagnostics()})
+	diagnostic := map[string]any{"text": n.Err().Error(), "node": name, "serial": n.Diagnostics()}
+	c.event(id, "runtime.error", diagnostic)
+	if b.agent != nil && b.running && !b.retiring {
+		session := b.agent
+		encoded, e := json.Marshal(diagnostic)
+		if e != nil {
+			panic(e)
+		}
+		c.workers.Go(func() {
+			if e := session.Steer("Node failure. The following JSON contains diagnostic output from the node.\n" + string(encoded)); e != nil {
+				c.event(id, "runtime.error", textData(e.Error()))
+			}
+		})
+	}
 	if e := c.Store.Update(id, "task.state", func(t *state.Task) error {
-		t.State = "FAILED"
+		if b.agent == nil {
+			t.State = "FAILED"
+		}
 		for i := range t.Nodes {
 			if t.Nodes[i].Name == name {
 				t.Nodes[i].State = "FAILED"
@@ -308,13 +359,13 @@ func (c *Core) watchNode(id, name string, b *live, n *rt.Node) {
 	}); e != nil {
 		panic(e)
 	}
-	go func() {
+	c.workers.Go(func() {
 		ctx, end := context.WithTimeout(context.Background(), 5*time.Second)
 		defer end()
 		if e := n.Stop(ctx); e != nil {
 			c.event(id, "runtime.error", textData(e.Error()))
 		}
-	}()
+	})
 }
 func (c *Core) consume(id string, b *live, s *agent.Session) {
 	for ev := range s.Events() {
@@ -324,11 +375,26 @@ func (c *Core) consume(id string, b *live, s *agent.Session) {
 		}
 		var v struct {
 			Type    string
+			Command string
+			IsError bool `json:"is_error"`
 			Success *bool
 			Error   string
 		}
 		if e := json.Unmarshal(ev.Data, &v); e != nil {
 			panic(e)
+		}
+		failed := v.Type == "result" && v.IsError || (v.Type == "response" && v.Command == "prompt" && v.Success != nil && !*v.Success)
+		if failed {
+			b.mu.Lock()
+			if b.agent == s && !b.retiring {
+				b.running = false
+				c.event(id, "runtime.error", textData("agent rejected or failed the turn"))
+				if e := c.set(id, "FAILED"); e != nil {
+					panic(e)
+				}
+			}
+			b.mu.Unlock()
+			continue
 		}
 		ended := v.Type == "agent_end" || v.Type == "result"
 		if !ended {
@@ -336,6 +402,19 @@ func (c *Core) consume(id string, b *live, s *agent.Session) {
 		}
 		b.mu.Lock()
 		if b.agent == s {
+			if !b.retiring {
+				pending, sendErr := s.NextFollowUp()
+				if sendErr != nil {
+					c.event(id, "runtime.error", textData(sendErr.Error()))
+					if e := c.set(id, "FAILED"); e != nil {
+						panic(e)
+					}
+				}
+				if pending && sendErr == nil {
+					b.mu.Unlock()
+					continue
+				}
+			}
 			b.running = false
 			t, e := c.Store.Get(id)
 			if e != nil {
@@ -397,6 +476,8 @@ func (c *Core) message(ctx context.Context, id, kind, msg string) error {
 	}
 	s := b.agent
 	boot, stop := context.WithCancel(ctx)
+	endBoot := context.AfterFunc(c.ctx, stop)
+	defer endBoot()
 	b.bootCancel = stop
 	b.running = true
 	e = c.set(id, "RUNNING")
@@ -421,6 +502,30 @@ func (c *Core) message(ctx context.Context, id, kind, msg string) error {
 		e = boot.Err()
 	}
 	if e == nil {
+		b.mu.Lock()
+		if b.retiring {
+			b.mu.Unlock()
+			return conflict("interrupt in progress")
+		}
+		// A steering request can arrive on the boundary between two agent turns.
+		// Admit it as a new prompt if the previous turn finished during dispatch.
+		latest, readErr := c.Store.Get(id)
+		if readErr != nil {
+			b.mu.Unlock()
+			return readErr
+		}
+		if latest.State == "IDLE" {
+			kind = "prompt"
+			if err := c.set(id, "RUNNING"); err != nil {
+				b.mu.Unlock()
+				return err
+			}
+		}
+		if latest.State == "FAILED" {
+			b.mu.Unlock()
+			return conflict("agent exited during startup")
+		}
+		b.running = true
 		c.event(id, "user."+kind, textData(msg))
 		switch kind {
 		case "prompt":
@@ -430,6 +535,7 @@ func (c *Core) message(ctx context.Context, id, kind, msg string) error {
 		case "follow-up":
 			e = s.FollowUp(msg)
 		}
+		b.mu.Unlock()
 	}
 	if e != nil {
 		e = errors.Join(e, c.release(id, b, true))
@@ -463,7 +569,7 @@ func (c *Core) interrupt(ctx context.Context, id string, pause bool) error {
 		b.mu.Unlock()
 		return conflict("interrupt in progress")
 	}
-	if t.State == "PAUSED" && pause {
+	if t.State == "PAUSED" {
 		b.mu.Unlock()
 		return nil
 	}
@@ -515,9 +621,17 @@ func (c *Core) interrupt(ctx context.Context, id string, pause bool) error {
 	for err := range errs {
 		e = errors.Join(e, err)
 	}
-	// Retire the controller process before acknowledging cancellation. The
-	// next Pi start resumes its saved session; no late tool calls survive.
-	e = errors.Join(e, c.release(id, b, e != nil))
+	// Keep a quiescent Pi process, including its current branch, warm.
+	check, endCheck := context.WithTimeout(ctx, 80*time.Millisecond)
+	keep := e == nil && s != nil && s.Quiescent(check)
+	endCheck()
+	if !keep {
+		e = errors.Join(e, c.release(id, b, e != nil))
+	} else {
+		b.mu.Lock()
+		b.running = false
+		b.mu.Unlock()
+	}
 	next := "IDLE"
 	if pause {
 		next = "PAUSED"
@@ -532,7 +646,7 @@ func (c *Core) exec(ctx context.Context, id, name string, argv []string, timeout
 	b.mu.Lock()
 	n := b.nodes[name]
 	t, e := c.Store.Get(id)
-	if e != nil || b.retiring || n == nil || t.State != "RUNNING" {
+	if e != nil || b.retiring || b.checkpointing || n == nil || t.State != "RUNNING" {
 		b.mu.Unlock()
 		return rt.Result{}, errors.Join(conflict("node has no active execution lease"), e)
 	}
@@ -541,7 +655,7 @@ func (c *Core) exec(ctx context.Context, id, name string, argv []string, timeout
 	b.jobs[jid] = j
 	b.mu.Unlock()
 	c.event(id, "exec.started", map[string]any{"exec_id": jid, "node": name, "argv": argv})
-	defer func() { b.mu.Lock(); delete(b.jobs, jid); close(j.done); b.mu.Unlock() }()
+	defer c.finishJob(id, b, jid, j)
 	res, e := n.Exec(ctx, jid, argv, timeout)
 	if e != nil {
 		c.event(id, "runtime.error", map[string]string{"text": e.Error(), "exec_id": jid})
@@ -551,3 +665,21 @@ func (c *Core) exec(ctx context.Context, id, name string, argv []string, timeout
 	return res, nil
 }
 func equal(a, b string) bool { return a != "" && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
+
+func (c *Core) finishJob(id string, b *live, jid string, j *job) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.jobs, jid)
+	close(j.done)
+	if len(b.jobs) == 0 && !b.running && !b.retiring {
+		t, e := c.Store.Get(id)
+		if e != nil {
+			panic(e)
+		}
+		if t.State == "RUNNING" {
+			if e = c.set(id, "IDLE"); e != nil {
+				panic(e)
+			}
+		}
+	}
+}

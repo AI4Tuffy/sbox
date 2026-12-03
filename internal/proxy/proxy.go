@@ -3,7 +3,6 @@
 package proxy
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/subtle"
@@ -129,7 +128,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(w, 401, "invalid task credential")
 		return
 	}
-	if r.Method != "POST" || (r.URL.Path != "/v1/messages" && r.URL.Path != "/v1/chat/completions") || r.URL.RawQuery != "" {
+	if r.Method != "POST" || (r.URL.Path != "/v1/messages" && r.URL.Path != "/v1/chat/completions") || (r.URL.RawQuery != "" && !(r.URL.Path == "/v1/messages" && r.URL.RawQuery == "beta=true")) {
 		reject(w, 404, "unsupported model endpoint")
 		return
 	}
@@ -142,6 +141,10 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var in request
 	if e != nil || json.Unmarshal(raw, &in) != nil || in.Model != c.Tariff.Model || in.N > 1 || in.N < 0 {
 		reject(w, 400, "invalid request or unpriced model")
+		return
+	}
+	if !tokenPriced(raw) {
+		reject(w, 400, "unpriced provider service or tool")
 		return
 	}
 	maxOutput := max(in.Max, in.Completion)
@@ -166,8 +169,9 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// On ambiguous upstream disconnect, the reserved charge remains conservative.
 	actual := held
+	var booked int64
 	defer func() {
-		if e := h.Store.Settle(h.Task, held, actual); e != nil {
+		if e := h.Store.Settle(h.Task, held-booked, actual-booked); e != nil {
 			panic(e)
 		}
 		t, e := h.Store.Get(h.Task)
@@ -180,7 +184,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}()
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	upstream, e := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(c.Origin, "/")+r.URL.Path, bytes.NewReader(raw))
+	upstream, e := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(c.Origin, "/")+r.URL.RequestURI(), bytes.NewReader(raw))
 	if e != nil {
 		panic(e)
 	}
@@ -217,41 +221,64 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		flush := http.NewResponseController(w)
-		reader := bufio.NewReaderSize(res.Body, 64<<10)
-		var line []byte
+		buf := make([]byte, 16<<10)
+		var pending []byte
 		for {
-			piece, part, err := reader.ReadLine()
-			if err != nil {
-				if err != io.EOF {
+			n, readErr := res.Body.Read(buf)
+			chunk := buf[:n]
+			rest := chunk
+			for len(rest) > 0 {
+				line, end, complete := bytes.Cut(rest, []byte{'\n'})
+				if len(pending)+len(line) > 2<<20 {
+					return
+				}
+				if !complete {
+					pending = append(pending, line...)
+					break
+				}
+				if len(pending) > 0 {
+					pending = append(pending, line...)
+					line = pending
+				}
+				if bytes.HasPrefix(line, []byte("data:")) {
+					if m.parse(bytes.TrimSpace(line[5:])) != nil {
+						return
+					}
+					cost := m.u.cost(p)
+					if cost < booked {
+						return
+					}
+					if cost > held {
+						actual = cost
+						fmt.Fprint(w, "event: error\ndata: {\"error\":\"SBOX_BUDGET_EXCEEDED\"}\n\n")
+						flush.Flush()
+						h.Pause()
+						return
+					}
+					if delta := cost - booked; delta > 0 {
+						if e := h.Store.Settle(h.Task, delta, delta); e != nil {
+							panic(e)
+						}
+						booked = cost
+					}
+				}
+				pending = pending[:0]
+				rest = end
+			}
+			if n > 0 {
+				if _, e = w.Write(chunk); e != nil {
+					return
+				}
+				if e = flush.Flush(); e != nil {
+					return
+				}
+			}
+			if readErr != nil {
+				if readErr != io.EOF {
 					return
 				}
 				break
 			}
-			if len(line)+len(piece) > 2<<20 {
-				return
-			}
-			line = append(line, piece...)
-			if part {
-				continue
-			}
-			if bytes.HasPrefix(line, []byte("data:")) {
-				if m.parse(bytes.TrimSpace(line[5:])) != nil {
-					return
-				}
-				if m.u.cost(p) > held {
-					fmt.Fprint(w, "event: error\ndata: {\"error\":\"SBOX_BUDGET_EXCEEDED\"}\n\n")
-					flush.Flush()
-					h.Pause()
-					return
-				}
-			}
-			if _, e = w.Write(append(line, '\n')); e != nil {
-				return
-			}
-			if e = flush.Flush(); e != nil {
-				return
-			}
-			line = line[:0]
 		}
 	} else {
 		b, e := io.ReadAll(io.LimitReader(res.Body, (8<<20)+1))
@@ -270,4 +297,36 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			actual = cost
 		}
 	}
+}
+
+// Provider-run tools and non-token tariffs require separate pricing. User-defined
+// functions execute inside the task and do not introduce a provider-side fee.
+func tokenPriced(raw []byte) bool {
+	var request struct {
+		Tools       []struct{ Type string }
+		WebSearch   json.RawMessage `json:"web_search_options"`
+		ServiceTier string          `json:"service_tier"`
+		Modalities  []string
+	}
+	if json.Unmarshal(raw, &request) != nil || len(request.WebSearch) > 0 {
+		return false
+	}
+	switch request.ServiceTier {
+	case "", "auto", "default", "standard_only":
+	default:
+		return false
+	}
+	for _, tool := range request.Tools {
+		switch tool.Type {
+		case "", "custom", "function":
+		default:
+			return false
+		}
+	}
+	for _, mode := range request.Modalities {
+		if mode != "text" {
+			return false
+		}
+	}
+	return true
 }

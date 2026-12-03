@@ -48,6 +48,8 @@ try {
   fixture.initialize()
   await expect(execRow).toBeVisible()
   await expect(page.getByRole('meter', { name: 'CPU' })).toHaveAttribute('aria-valuenow', '34')
+  await expect(page.getByRole('button', { name: /worker-a L2 43 MB/ })).toBeVisible()
+  await expect(page.getByRole('button', { name: /worker-b L2 —/ })).toBeVisible()
   await page.evaluate(() => document.fonts.ready)
   assert.equal(await page.getByRole('navigation', { name: 'Projects and compute' }).evaluate((el) => el.getBoundingClientRect().width), 240)
   assert.equal(await page.getByRole('complementary', { name: 'Resources and configuration' }).evaluate((el) => el.getBoundingClientRect().width), 280)
@@ -132,8 +134,23 @@ try {
   await page.keyboard.press('Control+b')
   await expect(page.getByRole('button', { name: 'Toggle projects' })).toHaveAttribute('aria-pressed', 'true')
 
-  fixture.backlog(2400)
+  await page.evaluate(() => {
+    const nativeFrame = window.requestAnimationFrame.bind(window)
+    const hold = performance.now() + 500
+    window.requestAnimationFrame = (callback) => nativeFrame((time) => {
+      if (time >= hold) callback(time)
+      else setTimeout(() => callback(performance.now()), hold - time)
+    })
+    setTimeout(() => { window.requestAnimationFrame = nativeFrame }, 500)
+  })
+  const backlog = fixture.backlog(2400)
   await expect(page.getByText('Replay message 2400', { exact: true })).toBeVisible({ timeout: 12_000 })
+  assert.equal(fixture.counts.saturated, 1, 'the connected stream exercised its staging limit')
+  assert.deepEqual(fixture.counts.replay, [backlog.start + 2048, backlog.start + 2176, backlog.start + 2304])
+  await expect(page.locator('.connection')).toHaveText('Live')
+  fixture.event('message', { text: 'Stream resumed' })
+  await expect(page.getByText('Stream resumed', { exact: true })).toBeVisible()
+  console.log('PASS disconnected full staging buffer resumed with contiguous 128-event REST pages')
   assert.ok(await page.locator('.event-slot').count() < 110, 'long session replays into a bounded DOM window')
   await page.locator('.session-scroll').hover()
   await page.mouse.wheel(0, -1200)
@@ -145,14 +162,29 @@ try {
 
   await page.waitForTimeout(700)
   await page.evaluate(() => {
-    const measurements = { times: [], tasks: [], shifts: [], running: true }
+    const measurements = { times: [], tasks: [], shifts: [], shiftSources: [], slowRendering: [], interactions: [], running: true }
     const tasks = new PerformanceObserver((list) => { measurements.tasks.push(...list.getEntries().map(({ duration }) => duration)) })
-    const shifts = new PerformanceObserver((list) => { measurements.shifts.push(...list.getEntries().filter(({ hadRecentInput }) => !hadRecentInput).map(({ value }) => value)) })
+    const shifts = new PerformanceObserver((list) => {
+      for (const shift of list.getEntries().filter(({ hadRecentInput }) => !hadRecentInput)) {
+        measurements.shifts.push(shift.value)
+        measurements.shiftSources.push({ time: shift.startTime, value: shift.value, sources: shift.sources.map(({ node, previousRect, currentRect }) => ({
+          selector: (node instanceof Element ? node : node?.parentElement)?.closest('[class]')?.className,
+          text: node?.textContent?.slice(0, 80), previous: previousRect.toJSON(), current: currentRect.toJSON(),
+        })) })
+      }
+    })
+    const rendering = new PerformanceObserver((list) => {
+      for (const frame of list.getEntries()) measurements.slowRendering.push({ time: frame.startTime, duration: frame.duration, blocking: frame.blockingDuration, scripts: frame.scripts.map(({ invoker, duration }) => ({ invoker, duration })) })
+    })
     tasks.observe({ type: 'longtask' })
     shifts.observe({ type: 'layout-shift' })
+    if (PerformanceObserver.supportedEntryTypes.includes('long-animation-frame')) rendering.observe({ type: 'long-animation-frame' })
     const tick = (time) => { if (measurements.running) { measurements.times.push(time); requestAnimationFrame(tick) } }
+    for (const type of ['click', 'keydown', 'wheel']) window.addEventListener(type, (event) => {
+      if (measurements.running) measurements.interactions.push({ time: event.timeStamp, type, key: event.key })
+    }, { capture: true, passive: true })
     requestAnimationFrame(tick)
-    window.sboxMeasurements = { measurements, tasks, shifts }
+    window.sboxMeasurements = { measurements, tasks, shifts, rendering }
   })
   const stopLoad = fixture.startLoad()
   const observeMilliseconds = 7000
@@ -175,22 +207,30 @@ try {
   await waiting
   const workload = stopLoad()
   const measurements = await page.evaluate(() => {
-    const { measurements, tasks, shifts } = window.sboxMeasurements
+    const { measurements, tasks, shifts, rendering } = window.sboxMeasurements
     measurements.running = false
     measurements.tasks.push(...tasks.takeRecords().map(({ duration }) => duration))
     measurements.shifts.push(...shifts.takeRecords().filter(({ hadRecentInput }) => !hadRecentInput).map(({ value }) => value))
     tasks.disconnect()
     shifts.disconnect()
+    rendering.disconnect()
     return measurements
   })
   const { times, tasks, shifts } = measurements
   const gaps = times.slice(1).map((duration, index) => duration - times[index]).sort((a, b) => a - b)
   const fps = gaps.length * 1000 / (times.at(-1) - times[0])
   const cls = shifts.reduce((sum, value) => sum + value, 0)
+  const interruptedFrames = times.flatMap((current, index) => {
+    const previous = times[index - 1]
+    return current - previous > 25 ? [{ atMs: previous - times[0], gapMs: current - previous }] : []
+  })
   const results = {
     browser: browser.version(), viewport, workload,
-    frames: times.length, fps, frameP95Ms: gaps[Math.ceil(gaps.length * 0.95) - 1], maxFrameMs: gaps.at(-1),
+    frames: times.length, fps, frameP95Ms: gaps[Math.ceil(gaps.length * 0.95) - 1], maxFrameMs: gaps.at(-1), interruptedFrames,
+    interactions: measurements.interactions.map(({ time, ...details }) => ({ atMs: time - times[0], ...details })),
     longTaskCount: tasks.length, maxLongTaskMs: Math.max(0, ...tasks), cls,
+    shiftSources: measurements.shiftSources.map(({ time, ...details }) => ({ atMs: time - times[0], ...details })),
+    slowRendering: measurements.slowRendering.map(({ time, ...details }) => ({ atMs: time - times[0], ...details })),
     observedRates: { logLinesPerSecond: workload.logLines * 1000 / workload.elapsedMs, tokensPerSecond: workload.tokens * 1000 / workload.elapsedMs, telemetryPerSecond: workload.telemetry * 1000 / workload.elapsedMs },
     gates: { fps: fps >= 60, longTasks: tasks.every((ms) => ms <= 50), cls: cls === 0 },
     screenshots: ['01-initial', '02-streaming', '03-exec-expanded', '04-terminal-webgl', '05-timeline-restore', '06-interrupt', '07-budget-cap', '08-configuration'],

@@ -209,6 +209,14 @@ func (m *Manager) Snapshot(ctx context.Context, nodes []*Node, destination strin
 	if err := cloneWorkspace(ctx, nodes[0].spec.Workspace, filepath.Join(staging, "workspace")); err != nil {
 		return err
 	}
+	sessions := filepath.Join(filepath.Dir(nodes[0].spec.Workspace), "agent-sessions")
+	if info, e := os.Lstat(sessions); e == nil && info.IsDir() {
+		if e = cloneWorkspace(ctx, sessions, filepath.Join(staging, "sessions")); e != nil {
+			return e
+		}
+	} else if e != nil && !errors.Is(e, os.ErrNotExist) {
+		return e
+	}
 	for _, n := range nodes {
 		if err := m.snapshotVM(ctx, n, filepath.Join(staging, n.id)); err != nil {
 			return err
@@ -272,7 +280,10 @@ func undoEntries(from, to string, moved []string) error {
 	return result
 }
 
-func (m *Manager) Restore(ctx context.Context, nodes []*Node, source string) (err error) {
+func (m *Manager) Restore(ctx context.Context, nodes []*Node, source string) error {
+	return m.RestoreWithSession(ctx, nodes, source, nil)
+}
+func (m *Manager) RestoreWithSession(ctx context.Context, nodes []*Node, source string, switchSession func() error) (err error) {
 	if !filepath.IsAbs(source) {
 		return errors.New("snapshot source must be absolute")
 	}
@@ -365,6 +376,22 @@ func (m *Manager) Restore(ctx context.Context, nodes []*Node, source string) (er
 		modified = append(modified, n)
 		if err := m.restoreVM(ctx, n, filepath.Join(source, n.id)); err != nil {
 			return err
+		}
+	}
+	if switchSession != nil {
+		if err := thaw(); err != nil {
+			return err
+		}
+		switchErr := switchSession()
+		freezeCtx, end := context.WithTimeout(context.Background(), 3*time.Second)
+		defer end()
+		thawAgain, freezeErr := m.freezeAgent(freezeCtx, expect.TaskID)
+		if freezeErr != nil {
+			return errors.Join(switchErr, freezeErr)
+		}
+		thaw = thawAgain
+		if switchErr != nil {
+			return switchErr
 		}
 	}
 	// Guest RAM and files are aligned at this point. A reattachment failure

@@ -1,9 +1,9 @@
 import { ChevronDown, ChevronRight, Command, Folder, Plus, Server, X } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { useStore } from 'zustand'
 import { bytes, engines, levels, money, networks } from './api'
-import type { Engine, Level, Network, Task } from './api'
+import type { Engine, Level, Network, Node, Task } from './api'
 import type { Feed } from './stream'
 
 export function Segments<T extends string>({ label, options, value, onChange, disabled = false }: {
@@ -25,10 +25,18 @@ export function Status({ state }: { state: string }) {
   return <span className={`status-dot ${style} ${state === 'RUNNING' ? 'pulse' : ''}`} role="img" aria-label={state} title={state} />
 }
 
-export function Sidebar({ tasks, task, node, onTask, onNode, onCreate }: {
+const NodeRow = memo(function NodeRow({ item, selected, feed, select }: { item: Node; selected: boolean; feed: Feed; select: (name: string) => void }) {
+  const pss = useStore(feed, (state) => Object.hasOwn(state.telemetry.node_pss_bytes, item.name) ? state.telemetry.node_pss_bytes[item.name] : item.pss_bytes)
+  return <button className={`tree-row node-row ${selected ? 'selected' : ''}`} onClick={() => select(item.name)} aria-pressed={selected}>
+    <div><div className="tree-title">{item.name}</div><div className="tree-meta"><span className="level">{item.level}</span><span className="numeric">{bytes(pss)}</span></div></div><Status state={item.state} />
+  </button>
+})
+
+export function Sidebar({ tasks, task, node, feed, onTask, onNode, onCreate }: {
   tasks: readonly Task[]
   task?: Task
   node: string
+  feed: Feed
   onTask: (id: string) => void
   onNode: (name: string) => void
   onCreate: () => void
@@ -57,9 +65,7 @@ export function Sidebar({ tasks, task, node, onTask, onNode, onCreate }: {
         <div className="disclosure-inner">
           {task ? <>
             <div className="tree-row agent-row"><div><div className="tree-title">{task.engine === 'pi' ? 'Agent Pi RPC' : 'Agent Claude'}</div><div className="tree-meta">{task.state}</div></div><Status state={task.state} /></div>
-            {task.nodes.map((item) => <button key={item.name} className={`tree-row node-row ${node === item.name ? 'selected' : ''}`} onClick={() => onNode(item.name)} aria-pressed={node === item.name}>
-              <div><div className="tree-title">{item.name}</div><div className="tree-meta"><span className="level">{item.level}</span><span className="numeric">{bytes(item.pss_bytes)}</span></div></div><Status state={item.state} />
-            </button>)}
+            {task.nodes.map((item) => <NodeRow key={item.name} item={item} selected={node === item.name} feed={feed} select={onNode} />)}
           </> : <div className="tree-empty">No compute nodes</div>}
         </div>
       </div>

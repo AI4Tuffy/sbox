@@ -132,10 +132,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if policy == "pull-only" {
 		if f, e := os.Open(name); e == nil {
 			defer f.Close()
-			if r.Method != "HEAD" {
-				io.Copy(w, f)
+			st, e := f.Stat()
+			if e == nil && time.Since(st.ModTime()) < time.Hour {
+				if r.Method != "HEAD" {
+					io.Copy(w, f)
+				}
+				return
 			}
-			return
 		}
 	}
 	req, e := http.NewRequestWithContext(r.Context(), r.Method, target.String(), nil)
@@ -208,8 +211,8 @@ func (p *Proxy) trim(limit int64) error {
 		total += st.Size()
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].ModTime().Before(files[j].ModTime()) })
-	for _, f := range files {
-		if total <= limit && time.Since(f.ModTime()) < time.Hour {
+	for i, f := range files {
+		if len(files)-i < 4096 && total <= limit && time.Since(f.ModTime()) < time.Hour {
 			break
 		}
 		if e := os.Remove(filepath.Join(p.Dir, f.Name())); e != nil {

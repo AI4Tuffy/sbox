@@ -127,10 +127,27 @@ func (m *Manager) startFilesystem(ctx context.Context, vm *virtualMachine) error
 			return err
 		}
 	}
-	cmd := trustedCommand(m.cfg.Virtiofsd, "--socket-path="+vm.fsSocket, "--shared-dir="+vm.node.spec.Workspace,
-		"--sandbox=namespace", "--cache=never", "--inode-file-handles=never", "--thread-pool-size=0", "--rlimit-nofile=4096",
-		fmt.Sprintf("--uid-map=:0:%d:1:", sandboxRootUID), fmt.Sprintf("--gid-map=:0:%d:1:", sandboxRootUID),
-		fmt.Sprintf("--uid-map=:1000:%d:1:", m.cfg.HostUID), fmt.Sprintf("--gid-map=:1000:%d:1:", m.cfg.HostGID))
+	// The privileged Rust daemon uses its own PID/mount/network namespaces.
+	// Use FUSE ID translation here because kernel uid-map flags are rootless-only.
+	args := []string{"--socket-path=" + vm.fsSocket, "--shared-dir=" + vm.node.spec.Workspace,
+		"--sandbox=namespace", "--cache=never", "--inode-file-handles=never", "--thread-pool-size=0", "--rlimit-nofile=4096"}
+	for _, item := range []struct {
+		flag   string
+		taskID int
+	}{{"--translate-uid", m.cfg.HostUID}, {"--translate-gid", m.cfg.HostGID}} {
+		args = append(args, fmt.Sprintf("%s=map:0:%d:1", item.flag, sandboxRootUID),
+			fmt.Sprintf("%s=map:1000:%d:1", item.flag, item.taskID), item.flag+"=forbid-guest:1:0:999",
+			item.flag+"=forbid-guest:1001:0:4294966294")
+	}
+	cmd := trustedCommand(m.cfg.Virtiofsd, args...)
+	if vm.node.spec.SourceReadOnly {
+		// A private mount namespace exposes this read-only submount only to
+		// this node's filesystem server. The workspace root is sticky and its
+		// src anchor is owned by the mapped supervisor, not compute users.
+		args = append([]string{"--mount", "--propagation", "private", "--", "sh", "-ec", `mount --bind "$1" "$1"; mount -o remount,bind,ro,nosuid,nodev "$1"; shift; exec "$@"`, "sbox-export", filepath.Join(vm.node.spec.Workspace, "src"), m.cfg.Virtiofsd}, args...)
+		cmd = trustedCommand("unshare", args...)
+	}
+
 	cmd.Stdout, cmd.Stderr = &vm.node.diagnostics, &vm.node.diagnostics
 	state, err := vm.node.start(cmd)
 	if err != nil {

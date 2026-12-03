@@ -4,6 +4,9 @@ package runtime
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -21,7 +24,7 @@ func requirePhysical(t *testing.T) (*Manager, string) {
 	t.Helper()
 	data := os.Getenv("SBOX_HARDWARE_DIR")
 	if data == "" || os.Geteuid() != 0 {
-		t.Skip("UNAVAILABLE: SBOX_HARDWARE_DIR on project-quoted XFS and host root required")
+		t.Skip("UNAVAILABLE: SBOX_HARDWARE_DIR on XFS with project quotas and host root required")
 	}
 	data, err := filepath.EvalSymlinks(data)
 	if err != nil {
@@ -327,4 +330,101 @@ func TestPhysical(t *testing.T) {
 	t.Run("L1", func(t *testing.T) { exercisePhysicalL1(t, m, stage) })
 	t.Run("L2", func(t *testing.T) { exercisePhysicalL2(t, m, stage) })
 	t.Run("DAX", func(t *testing.T) { exerciseSharedMemory(t, m, stage) })
+}
+
+func TestPhysicalNetworkBoundaries(t *testing.T) {
+	m, stage := requirePhysical(t)
+	if e := networkReady(); e != nil {
+		t.Skipf("UNAVAILABLE: %v", e)
+	}
+	spec := physicalSpec(t, stage, "L1", "peer-a")
+	spec.Network = "lab-mesh"
+	spec.SourceReadOnly = true
+	a, _ := startPhysical(t, m, spec)
+	spec.Name = "peer-b"
+	b, _ := startPhysical(t, m, spec)
+	ping := func(n *Node, tag, addr string) bool {
+		r := execPhysical(t, n, tag, "ping", "-c", "1", "-w", "1", addr)
+		if r.ExitCode == 127 {
+			t.Fatal("physical network fixture requires ping in rootfs")
+		}
+		return r.ExitCode == 0
+	}
+	// Some images restrict unprivileged echo sockets. TCP on an explicit peer
+	// listener is an alternative for such deployments.
+	if !ping(a, "mesh-connect", b.network.addr) {
+		t.Fatal("same-task mesh peer unreachable")
+	}
+	if e := b.SetNetwork(t.Context(), "offline"); e != nil {
+		t.Fatal(e)
+	}
+	if ping(a, "offline-peer", b.network.addr) {
+		t.Fatal("offline peer accepted mesh traffic")
+	}
+	if r := execPhysical(t, a, "src-lock", "sh", "-c", "touch /workspace/src/rejected"); r.ExitCode == 0 {
+		t.Fatal("source mount accepted write")
+	}
+	if r := execPhysical(t, a, "out-write", "touch", "/workspace/out/allowed"); r.ExitCode != 0 {
+		t.Fatal("output write failed", r)
+	}
+	if e := a.SetNetwork(t.Context(), "pull-only"); e != nil {
+		t.Fatal(e)
+	}
+	for i, method := range []string{"GET", "POST"} {
+		uri := "http://10.82.0.1:" + a.network.port() + "/sbox-test.invalid/pkg"
+		r := execPhysical(t, a, fmt.Sprintf("deny-%d", i), "curl", "--noproxy", "*", "--max-time", "2", "-s", "-o", "/dev/null", "-w", "%{http_code}", "-X", method, uri)
+		if r.ExitCode != 0 || r.Head != "403" {
+			t.Fatalf("pull policy %s: %+v", method, r)
+		}
+	}
+}
+
+func TestPhysicalCredentialCanary(t *testing.T) {
+	m, stage := requirePhysical(t)
+	data := make([]byte, 24)
+	if _, e := rand.Read(data); e != nil {
+		t.Fatal(e)
+	}
+	marker := "sbox-canary-" + hex.EncodeToString(data)
+	t.Setenv("SBOX_MODEL_KEY", marker)
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(marker)))
+	code, e := os.ReadFile("testdata/audit_credentials.py")
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, level := range []string{"L1", "L2", "L3"} {
+		t.Run(level, func(t *testing.T) {
+			spec := physicalSpec(t, stage, level, "canary")
+			n, _ := startPhysical(t, m, spec)
+			file := filepath.Join(spec.Workspace, "audit.py")
+			if e := os.WriteFile(file, code, 0444); e != nil {
+				t.Fatal(e)
+			}
+			argv := []string{"/usr/bin/python3", "/workspace/audit.py", digest}
+			r, e := n.Exec(t.Context(), "audit", argv, 4*time.Minute)
+			if e != nil || r.ExitCode != 0 || !strings.Contains(r.Head, "\"credential_matches\": 0") {
+				t.Fatalf("guest audit failed: exit %d, %v", r.ExitCode, e)
+			}
+			t.Logf("%s compute %s", level, r.Head)
+			if level == "L1" {
+				if e := os.WriteFile(filepath.Join(filepath.Dir(spec.Workspace), "instructions.md"), []byte("# SBOX verification\n"), 0444); e != nil {
+					t.Fatal(e)
+				}
+				cmd, e := m.AgentCommand(t.Context(), AgentSpec{TaskID: spec.TaskID, Workspace: spec.Workspace, Argv: argv, Env: []string{"ANTHROPIC_API_KEY=task-scoped-fixture"}})
+				if e != nil {
+					t.Fatal(e)
+				}
+				t.Cleanup(func() {
+					if e := m.CleanupAgent(t.Context(), spec.TaskID); e != nil {
+						t.Error(e)
+					}
+				})
+				out, e := cmd.Output()
+				if e != nil || !strings.Contains(string(out), "\"credential_matches\": 0") {
+					t.Fatal("Agent Box audit failed", e)
+				}
+				t.Logf("Agent Box %s", out)
+			}
+		})
+	}
 }

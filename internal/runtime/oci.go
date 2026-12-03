@@ -112,6 +112,9 @@ func (m *Manager) startOCI(n *Node) error {
 		return err
 	}
 	extra := []ociMount{bind(run, "/run/sbox", false), bind(m.cfg.Guest, "/run/sbox/guest", true)}
+	if n.spec.SourceReadOnly {
+		extra = append(extra, bind(filepath.Join(n.spec.Workspace, "src"), "/workspace/src", true))
+	}
 	if m.cfg.RuntimesDir != "" {
 		extra = append(extra, bind(m.cfg.RuntimesDir, "/opt/runtimes", true))
 	}
@@ -170,6 +173,9 @@ func (m *Manager) AgentCommand(ctx context.Context, spec AgentSpec) (*exec.Cmd, 
 	if err != nil {
 		return nil, err
 	}
+	if _, e := m.sessionDir(ctx, spec.Workspace); e != nil {
+		return nil, errors.Join(e, os.RemoveAll(dir))
+	}
 	if err := m.writeAgentBundle(spec, dir, id); err != nil {
 		return nil, errors.Join(err, os.RemoveAll(dir))
 	}
@@ -201,7 +207,18 @@ func (m *Manager) writeAgentBundle(spec AgentSpec, dir, id string) error {
 	}
 	extra := []ociMount{
 		bind(m.cfg.Guest, "/run/sbox/guest", true), bind(m.cfg.SBX, "/bin/sbx", true),
+		bind(filepath.Join(filepath.Dir(spec.Workspace), "agent-sessions"), "/workspace/.sbox/sessions", false),
 		bind(instructionSource, "/workspace/AGENTS.md", true), bind(instructionSource, "/workspace/CLAUDE.md", true),
+	}
+	if model := filepath.Join(filepath.Dir(spec.Workspace), "models.json"); spec.Argv[0] == "pi" {
+		if st, e := os.Lstat(model); e == nil {
+			if !st.Mode().IsRegular() || st.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) || st.Mode().Perm()&022 != 0 {
+				return errors.New("invalid model configuration")
+			}
+			extra = append(extra, ociMount{"/tmp/sbox-pi", "tmpfs", "tmpfs", []string{"nosuid", "nodev", "mode=0700", "uid=1000", "gid=1000", "size=16m"}}, bind(model, "/tmp/sbox-pi/models.json", true))
+		} else if !errors.Is(e, os.ErrNotExist) {
+			return e
+		}
 	}
 	if spec.ControlSocket != "" {
 		extra = append(extra, bind(spec.ControlSocket, "/run/sbox/control.sock", true))

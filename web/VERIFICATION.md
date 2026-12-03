@@ -14,7 +14,7 @@ SBOX_CHROMIUM=/path/to/chromium npm --prefix web run verify
 `web/assets.go` 将 Vite 的生产 `dist` 嵌入 `sboxd`。验收真实 daemon 时，先启动一个拥有独立数据目录的实例，使用同一个临时 `SBOX_ADMIN_TOKEN` 配置下列命令的 `SBOX_TOKEN`。
 
 ```bash
-SBOX_URL=http://127.0.0.1:18173 \
+SBOX_URL=http://127.0.0.1:18174 \
 SBOX_TOKEN="$SBOX_ADMIN_TOKEN" \
 SBOX_CHROMIUM=/path/to/chromium \
 SBOX_EVIDENCE_DIR=web/evidence node web/scripts/daemon-smoke.mjs
@@ -24,7 +24,7 @@ SBOX_EVIDENCE_DIR=web/evidence node web/scripts/daemon-smoke.mjs
 
 ```text
 PASS embedded workbench, HttpOnly login/logout, task creation, persisted selection, live replay, and fail-closed terminal
-2026/12/03 20:15:55 workbench http://127.0.0.1:18173
+2026/12/03 20:28:51 workbench http://127.0.0.1:18174
 ```
 
 Chromium 在 1440×900 下访问实际 Go 二进制提供的资源。测试使用临时 token，检查 HttpOnly 登录和退出、创建任务和重载页面后的持久化记录、同源 WebSocket 事件、无运行节点时的终端错误。截图见 [09-daemon-cold-start.png](evidence/09-daemon-cold-start.png)。测试 daemon 和临时数据目录已回收。联调发现 Go `ServeMux` 的静态 `GET /` 与 API 方法无约束模式冲突，修正静态路由后重跑通过。
@@ -46,7 +46,27 @@ Chromium 在 1440×900 下访问实际 Go 二进制提供的资源。测试使�
 | [07-budget-cap.png](evidence/07-budget-cap.png) | 预算触顶和 +$1.00 快捷编辑 |
 | [08-configuration.png](evidence/08-configuration.png) | 网络策略、引擎和预算更新 |
 
-浏览器额外通过快捷键、提示词模板注入、2,400 条历史事件虚拟渲染和向上滚动解绑测试。2,400 条事件突发测试抓到 TanStack 测量动态行高时与自动贴底竞争的问题。贴底状态由页面统一控制，只有解除贴底后才允许列表补偿偏移。机器测量保存在 [measurements.json](evidence/measurements.json)，包含原始帧数、速率、P95、最长帧和三项判定。
+浏览器额外通过快捷键、提示词模板注入、逐节点 PSS、2,400 条历史事件虚拟渲染和向上滚动解绑测试。PSS 走独立 1 Hz 遥测，数值变化只更新对应节点。2,400 条事件突发测试抓到 TanStack 测量动态行高时与自动贴底竞争的问题。贴底状态由页面统一控制，只有解除贴底后才允许列表补偿偏移。
+
+验收强制填满 2,048 条待提交事件并拒绝首次重连。进入背压状态的连接停止接收后续帧，保留最后已提交序号。REST 回放继续请求每页 128 条事件，浏览器断言请求依次从突发起点的 +2048、+2176、+2304 处继续，随后验证 WebSocket 恢复和下一条实时消息。
+
+Chrome 的布局偏移归因定位到日志从 500 行滚动切换时新插入的省略号文本节点，现场 CLS 为 0.001393293467。将省略号计入固定的 500 行窗口并合并到同一文本节点，同时将截断提示放入已有的操作行。修复后的两轮 CLS 均为 0。原始归因见 [measurements-layout-shift.json](evidence/measurements-layout-shift.json)。
+
+| 1440×900 流式压测 | 前一轮（含 PSS） | 最后一轮 | 门槛 |
+|---|---:|---:|---|
+| 执行时长 | 7,001.18 ms | 7,001.10 ms | — |
+| 输入流量 | 1,420 行、568 token、8 次遥测 | 1,420 行、568 token、8 次遥测 | 200 行/秒、80 token/秒、1 Hz |
+| 平均帧率 | 59.287628 FPS | 60.003189 FPS | ≥60 FPS |
+| P95 帧间距 | 16.8 ms | 16.8 ms | — |
+| 最长帧间距 | 66.7 ms | 16.8 ms | — |
+| 最长主线程长任务 | 51 ms | 0 ms | ≤50 ms |
+| CLS | 0.00 | 0.00 | 0.00 |
+
+最后一轮退出码为 0，上一轮在帧率和长任务门槛处失败。Chrome 长帧条目无脚本归因，保留原始值供独立复验。这次分项测试的原始测量位于 [measurements-before-final-optimization.json](evidence/measurements-before-final-optimization.json) 和 [measurements-pss-first.json](evidence/measurements-pss-first.json)。
+
+## 发布前整体验收
+
+在完整的 daemon、Guest、代理、浏览器验收流程中，用相同的流量再次测出了 56.725055 FPS、最长 80 ms 的长任务和 CLS 0。命令预览仍会提交大量不可见文本。保留 500 行数据，按可见行数和少量预渲染行切片提交到 DOM，并复用已解析的 Markdown 段落。复验发出 1,420 行日志、568 token 和 8 次遥测，持续 7.004 秒，录得 60.002606 FPS、最长帧间距 16.8 ms、0 次长任务和 CLS 0。两次运行均使用软件 WebGL。八张状态截图和实际 daemon 截图已经更新为这轮结果。[优化前](evidence/measurements-before-windowing.json) · [优化后](evidence/measurements.json)
 
 ## 未实测范围
 

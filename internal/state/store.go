@@ -17,10 +17,11 @@ import (
 )
 
 type Node struct {
-	Name  string `json:"name"`
-	Level string `json:"level"`
-	State string `json:"state"`
-	PSS   *int64 `json:"pss_bytes,omitempty"`
+	SourceReadOnly bool   `json:"source_read_only,omitempty"`
+	Name           string `json:"name"`
+	Level          string `json:"level"`
+	State          string `json:"state"`
+	PSS            *int64 `json:"pss_bytes,omitempty"`
 }
 type Task struct {
 	ID      string  `json:"id"`
@@ -42,6 +43,7 @@ type Event struct {
 	Data   json.RawMessage `json:"data"`
 }
 type Snapshot struct {
+	Leaf    string `json:"session_node_id,omitempty"`
 	ID      string `json:"id"`
 	Tag     string `json:"tag"`
 	At      string `json:"at"`

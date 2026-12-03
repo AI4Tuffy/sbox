@@ -1,0 +1,107 @@
+{
+  "browser": "158.0.8127.0",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "workload": {
+    "logLines": 1420,
+    "tokens": 568,
+    "telemetry": 8,
+    "elapsedMs": 7001.861852
+  },
+  "frames": 418,
+  "fps": 59.43279732646478,
+  "frameP95Ms": 16.700000000000728,
+  "maxFrameMs": 50,
+  "interruptedFrames": [
+    {
+      "atMs": 533.2280000000001,
+      "gapMs": 50
+    },
+    {
+      "atMs": 783.2280000000001,
+      "gapMs": 33.399999999999636
+    },
+    {
+      "atMs": 6283.027999999999,
+      "gapMs": 33.30000000000109
+    }
+  ],
+  "interactions": [
+    {
+      "atMs": 834.0279999999066,
+      "type": "click"
+    },
+    {
+      "atMs": 907.1279999999997,
+      "type": "wheel"
+    },
+    {
+      "atMs": 991.0279999999066,
+      "type": "click"
+    },
+    {
+      "atMs": 997.8279999997203,
+      "type": "keydown",
+      "key": "Alt"
+    },
+    {
+      "atMs": 998.2279999996272,
+      "type": "keydown",
+      "key": "2"
+    },
+    {
+      "atMs": 1368.6279999999997,
+      "type": "keydown",
+      "key": "Alt"
+    },
+    {
+      "atMs": 1369.1279999999997,
+      "type": "keydown",
+      "key": "3"
+    },
+    {
+      "atMs": 1727.8279999997203,
+      "type": "keydown",
+      "key": "Alt"
+    },
+    {
+      "atMs": 1728.8279999997203,
+      "type": "keydown",
+      "key": "1"
+    }
+  ],
+  "longTaskCount": 1,
+  "maxLongTaskMs": 53,
+  "cls": 0,
+  "shiftSources": [],
+  "slowRendering": [
+    {
+      "atMs": 539.5279999999066,
+      "duration": 54.299999999813735,
+      "blocking": 3.4,
+      "scripts": []
+    }
+  ],
+  "observedRates": {
+    "logLinesPerSecond": 202.80320149338473,
+    "tokensPerSecond": 81.12128059735389,
+    "telemetryPerSecond": 1.1425532478500549
+  },
+  "gates": {
+    "fps": false,
+    "longTasks": false,
+    "cls": true
+  },
+  "screenshots": [
+    "01-initial",
+    "02-streaming",
+    "03-exec-expanded",
+    "04-terminal-webgl",
+    "05-timeline-restore",
+    "06-interrupt",
+    "07-budget-cap",
+    "08-configuration"
+  ]
+}

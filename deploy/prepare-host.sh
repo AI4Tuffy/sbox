@@ -50,4 +50,9 @@ if [[ ! -e /etc/sbox/runtime.env ]]; then
 fi
 systemctl daemon-reload
 systemctl start sbox-control.slice sbox-targets.slice
+for unit in sbox-control.slice sbox-targets.slice; do
+    group=$(systemctl show --property=ControlGroup --value "$unit")
+    [[ $group == /sbox.slice/"$unit" ]] || { printf 'Unexpected systemd cgroup %s\n' "$group" >&2; exit 1; }
+    printf '+cpu +memory +pids\n' > "/sys/fs/cgroup$group/cgroup.subtree_control"
+done
 printf 'SBOX host slices prepared on CPU %s and CPUs %s\n' "$first_cpu" "$compute_cpus"

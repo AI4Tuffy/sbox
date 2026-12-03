@@ -1,0 +1,210 @@
+{
+  "browser": "158.0.8127.0",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "workload": {
+    "logLines": 1420,
+    "tokens": 568,
+    "telemetry": 8,
+    "elapsedMs": 7003.180401
+  },
+  "frames": 399,
+  "fps": 56.72505451591295,
+  "frameP95Ms": 16.799999999999272,
+  "maxFrameMs": 100,
+  "interruptedFrames": [
+    {
+      "atMs": 3216.5,
+      "gapMs": 33.29999999999927
+    },
+    {
+      "atMs": 3366.5,
+      "gapMs": 33.29999999999927
+    },
+    {
+      "atMs": 3633.2000000000007,
+      "gapMs": 33.29999999999927
+    },
+    {
+      "atMs": 4916.4,
+      "gapMs": 66.70000000000073
+    },
+    {
+      "atMs": 5016.4,
+      "gapMs": 66.70000000000073
+    },
+    {
+      "atMs": 5116.4,
+      "gapMs": 66.70000000000073
+    },
+    {
+      "atMs": 5216.4,
+      "gapMs": 100
+    },
+    {
+      "atMs": 5316.4,
+      "gapMs": 50
+    },
+    {
+      "atMs": 5366.4,
+      "gapMs": 33.30000000000109
+    },
+    {
+      "atMs": 5399.700000000001,
+      "gapMs": 50
+    },
+    {
+      "atMs": 5549.700000000001,
+      "gapMs": 33.399999999999636
+    }
+  ],
+  "interactions": [
+    {
+      "atMs": 788.4000000003725,
+      "type": "click"
+    },
+    {
+      "atMs": 837.3000000002794,
+      "type": "wheel"
+    },
+    {
+      "atMs": 937.9000000003725,
+      "type": "click"
+    },
+    {
+      "atMs": 943.1000000000931,
+      "type": "keydown",
+      "key": "Alt"
+    },
+    {
+      "atMs": 943.6000000000931,
+      "type": "keydown",
+      "key": "2"
+    },
+    {
+      "atMs": 1303,
+      "type": "keydown",
+      "key": "Alt"
+    },
+    {
+      "atMs": 1304,
+      "type": "keydown",
+      "key": "3"
+    },
+    {
+      "atMs": 1663.8000000002794,
+      "type": "keydown",
+      "key": "Alt"
+    },
+    {
+      "atMs": 1664.5,
+      "type": "keydown",
+      "key": "1"
+    }
+  ],
+  "longTaskCount": 4,
+  "maxLongTaskMs": 80,
+  "cls": 0,
+  "shiftSources": [],
+  "slowRendering": [
+    {
+      "atMs": 3200.5,
+      "duration": 55.10000000009313,
+      "blocking": 0,
+      "scripts": [
+        {
+          "invoker": "FrameRequestCallback",
+          "duration": 5.400000000372529
+        }
+      ]
+    },
+    {
+      "atMs": 3642.600000000093,
+      "duration": 54.3000000002794,
+      "blocking": 0,
+      "scripts": []
+    },
+    {
+      "atMs": 4916.9000000003725,
+      "duration": 64.89999999990687,
+      "blocking": 14.2,
+      "scripts": [
+        {
+          "invoker": "FrameRequestCallback",
+          "duration": 10.5
+        }
+      ]
+    },
+    {
+      "atMs": 5008.4000000003725,
+      "duration": 68.89999999990687,
+      "blocking": 11.4,
+      "scripts": []
+    },
+    {
+      "atMs": 5105.700000000186,
+      "duration": 73.79999999981374,
+      "blocking": 10.4,
+      "scripts": [
+        {
+          "invoker": "FrameRequestCallback",
+          "duration": 31.699999999720603
+        }
+      ]
+    },
+    {
+      "atMs": 5209.600000000093,
+      "duration": 90.60000000009313,
+      "blocking": 24.1,
+      "scripts": [
+        {
+          "invoker": "DOMWebSocket.onmessage",
+          "duration": 5.2999999998137355
+        },
+        {
+          "invoker": "FrameRequestCallback",
+          "duration": 16.100000000093132
+        }
+      ]
+    },
+    {
+      "atMs": 5306.200000000186,
+      "duration": 54.5,
+      "blocking": 0,
+      "scripts": [
+        {
+          "invoker": "FrameRequestCallback",
+          "duration": 22.59999999962747
+        }
+      ]
+    },
+    {
+      "atMs": 5534.700000000186,
+      "duration": 64.10000000009313,
+      "blocking": 0,
+      "scripts": []
+    }
+  ],
+  "observedRates": {
+    "logLinesPerSecond": 202.76501799057397,
+    "tokensPerSecond": 81.10600719622958,
+    "telemetryPerSecond": 1.1423381295243604
+  },
+  "gates": {
+    "fps": false,
+    "longTasks": false,
+    "cls": true
+  },
+  "screenshots": [
+    "01-initial",
+    "02-streaming",
+    "03-exec-expanded",
+    "04-terminal-webgl",
+    "05-timeline-restore",
+    "06-interrupt",
+    "07-budget-cap",
+    "08-configuration"
+  ]
+}

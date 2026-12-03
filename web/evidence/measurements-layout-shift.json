@@ -1,0 +1,148 @@
+{
+  "browser": "158.0.8127.0",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "workload": {
+    "logLines": 1420,
+    "tokens": 568,
+    "telemetry": 8,
+    "elapsedMs": 7000.799521000001
+  },
+  "frames": 415,
+  "fps": 59.14571303585801,
+  "frameP95Ms": 16.799999999999272,
+  "maxFrameMs": 66.70000000000073,
+  "interruptedFrames": [
+    {
+      "atMs": 966.5620000000008,
+      "gapMs": 33.29999999999927
+    },
+    {
+      "atMs": 1866.5620000000008,
+      "gapMs": 33.29999999999927
+    },
+    {
+      "atMs": 1916.4620000000004,
+      "gapMs": 66.70000000000073
+    },
+    {
+      "atMs": 2016.5620000000008,
+      "gapMs": 33.29999999999927
+    }
+  ],
+  "interactions": [
+    {
+      "atMs": 788.161999999721,
+      "type": "click"
+    },
+    {
+      "atMs": 837.3619999999073,
+      "type": "wheel"
+    },
+    {
+      "atMs": 938.7619999998142,
+      "type": "click"
+    },
+    {
+      "atMs": 943.2619999998142,
+      "type": "keydown",
+      "key": "Alt"
+    },
+    {
+      "atMs": 943.7619999998142,
+      "type": "keydown",
+      "key": "2"
+    },
+    {
+      "atMs": 1302.0620000000936,
+      "type": "keydown",
+      "key": "Alt"
+    },
+    {
+      "atMs": 1303.0620000000936,
+      "type": "keydown",
+      "key": "3"
+    },
+    {
+      "atMs": 1662.161999999721,
+      "type": "keydown",
+      "key": "Alt"
+    },
+    {
+      "atMs": 1662.9620000000004,
+      "type": "keydown",
+      "key": "1"
+    }
+  ],
+  "longTaskCount": 1,
+  "maxLongTaskMs": 58,
+  "cls": 0.0013932934670781892,
+  "shiftSources": [
+    {
+      "atMs": 2421.3619999999073,
+      "value": 0.0013932934670781892,
+      "sources": [
+        {
+          "selector": "log-preview numeric",
+          "text": "compiling target 2\ncompiling target 3\ncompiling target 4\ncompiling target 5\ncomp",
+          "previous": {
+            "x": 271,
+            "y": 119,
+            "width": 861,
+            "height": 151,
+            "top": 119,
+            "right": 1132,
+            "bottom": 270,
+            "left": 271
+          },
+          "current": {
+            "x": 271,
+            "y": 119,
+            "width": 861,
+            "height": 151,
+            "top": 119,
+            "right": 1132,
+            "bottom": 270,
+            "left": 271
+          }
+        }
+      ]
+    }
+  ],
+  "slowRendering": [
+    {
+      "atMs": 1914.8619999999073,
+      "duration": 69,
+      "blocking": 7.3,
+      "scripts": []
+    },
+    {
+      "atMs": 2001.161999999721,
+      "duration": 62.3000000002794,
+      "blocking": 0,
+      "scripts": []
+    }
+  ],
+  "observedRates": {
+    "logLinesPerSecond": 202.8339757109865,
+    "tokensPerSecond": 81.1335902843946,
+    "telemetryPerSecond": 1.1427266237238676
+  },
+  "gates": {
+    "fps": false,
+    "longTasks": false,
+    "cls": false
+  },
+  "screenshots": [
+    "01-initial",
+    "02-streaming",
+    "03-exec-expanded",
+    "04-terminal-webgl",
+    "05-timeline-restore",
+    "06-interrupt",
+    "07-budget-cap",
+    "08-configuration"
+  ]
+}
