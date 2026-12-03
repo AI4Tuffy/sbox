@@ -415,6 +415,7 @@ func (c *Core) read(w http.ResponseWriter, r *http.Request, id, name string) err
 }
 func (c *Core) patch(w http.ResponseWriter, r *http.Request, t state.Task) (result error) {
 	var in struct {
+		Resume          bool `json:"resume"`
 		Engine, Network *string
 		Budget          *float64 `json:"budget_usd"`
 		TokenLimit      *int64   `json:"token_limit"`
@@ -502,8 +503,11 @@ func (c *Core) patch(w http.ResponseWriter, r *http.Request, t state.Task) (resu
 			replenished = replenished || *in.Budget > v.Budget || (*in.Budget == 0 && v.Budget > 0)
 			v.Budget = *in.Budget
 		}
-		if replenished && v.State == "PAUSED" && !v.Exhausted() {
-			v.State = "IDLE"
+		if in.Resume && (v.State != "PAUSED" || !v.CanResumeBudget()) {
+			return conflict("the paused request still exceeds available budget or the task is not paused")
+		}
+		if (replenished || in.Resume) && v.State == "PAUSED" && v.CanResumeBudget() {
+			v.State, v.Blocked = "IDLE", nil
 		}
 		v.Engine = engine
 		v.Network = network

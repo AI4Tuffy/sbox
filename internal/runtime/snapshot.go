@@ -441,6 +441,9 @@ func (m *Manager) RestoreWithJournal(ctx context.Context, nodes []*Node, source,
 }
 
 func (m *Manager) restoreWithJournal(ctx context.Context, nodes []*Node, source, operation string, commitSession func() error) (err error) {
+	if err := m.checkDemandPaging(); err != nil {
+		return err
+	}
 	if !filepath.IsAbs(source) {
 		return errors.New("snapshot source must be absolute")
 	}

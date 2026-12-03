@@ -43,7 +43,14 @@ func (m *Manager) prepareRestoreTree(ctx context.Context, task, source string, j
 	}
 	// Check the private Pi store before moving any live workspace entry. The
 	// agent is frozen, so no regular session inode can acquire another alias.
-	if _, err := inspectRestoreSessions(j.sessionDirectory()); err != nil {
+	protected, err := inspectRestoreSessions(j.sessionDirectory())
+	if err != nil {
+		return errors.Join(firstErr, err)
+	}
+	if err := j.inspectAgentMountAnchors(&protected); err != nil {
+		return errors.Join(firstErr, err)
+	}
+	if err := verifyRestoreProject(ctx, protected.paths, attrs.Project); err != nil {
 		return errors.Join(firstErr, err)
 	}
 	if err = os.Mkdir(j.files.next, 0700); err != nil {
@@ -82,6 +89,26 @@ func (m *Manager) prepareRestoreTree(ctx context.Context, task, source string, j
 		return err
 	}
 	j.files.next = promoted
+	return nil
+}
+
+func verifyRestoreProject(ctx context.Context, paths []string, project uint32) error {
+	for _, path := range paths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return err
+		}
+		attrs, err := xfsAttrs(file)
+		if err := errors.Join(err, file.Close()); err != nil {
+			return err
+		}
+		if attrs.Project != project {
+			return errors.New("retained inode is outside the live workspace project")
+		}
+	}
 	return nil
 }
 

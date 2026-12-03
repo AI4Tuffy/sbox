@@ -41,7 +41,7 @@ type Config struct {
 	HostUID, HostGID                                    int
 	BootTimeout                                         time.Duration
 	L3Debug                                             bool
-	DiskRollback, AnonymousRAM                          bool
+	DiskRollback, AnonymousRAM, DemandPaging            bool
 }
 
 func ConfigFromEnv() Config {
@@ -57,7 +57,7 @@ func ConfigFromEnv() Config {
 		TargetsCgroup: setting("SBOX_TARGETS_CGROUP", "/sys/fs/cgroup/sbox.slice/sbox-targets.slice"),
 		AgentCgroup:   setting("SBOX_AGENT_CGROUP", "/sys/fs/cgroup/sbox.slice/sbox-control.slice"),
 		XFSQuota:      setting("SBOX_XFS_QUOTA", "xfs_quota"), QuotaRegistry: setting("SBOX_QUOTA_REGISTRY", "/var/lib/sbox/project-ids"),
-		HostUID: 166000, HostGID: 166000, BootTimeout: 10 * time.Second, L3Debug: os.Getenv("SBOX_L3_GDB") == "1", DiskRollback: os.Getenv("SBOX_DISK_ROLLBACK") == "1", AnonymousRAM: os.Getenv("SBOX_CHV_FILE_RAM") != "1",
+		HostUID: 166000, HostGID: 166000, BootTimeout: 10 * time.Second, L3Debug: os.Getenv("SBOX_L3_GDB") == "1", DiskRollback: os.Getenv("SBOX_DISK_ROLLBACK") == "1", AnonymousRAM: os.Getenv("SBOX_CHV_FILE_RAM") != "1", DemandPaging: os.Getenv("SBOX_CHV_DEMAND_PAGING") == "1",
 	}
 }
 
@@ -85,13 +85,15 @@ type AgentSpec struct {
 }
 
 type Manager struct {
-	netMu      sync.Mutex
-	networks   map[string]*networkSlot
-	cfg        Config
-	mu         sync.Mutex
-	nextCID    uint32
-	workspaces map[string]string
-	lease      *os.File
+	pagingCheck sync.Once
+	pagingError error
+	netMu       sync.Mutex
+	networks    map[string]*networkSlot
+	cfg         Config
+	mu          sync.Mutex
+	nextCID     uint32
+	workspaces  map[string]string
+	lease       *os.File
 }
 
 func New(cfg Config) *Manager {

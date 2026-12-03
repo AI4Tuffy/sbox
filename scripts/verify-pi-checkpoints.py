@@ -241,7 +241,7 @@ def reject_restore_without_archive(data, api, route, task_id, point):
         try:
             restore(api, route, point)
         except RuntimeError as error:
-            if "HTTP 500" not in str(error) or name not in str(error):
+            if "HTTP 404" not in str(error) or name not in str(error):
                 raise
         else:
             raise RuntimeError("restore unexpectedly committed without the archived Pi conversation")

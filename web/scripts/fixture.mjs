@@ -84,7 +84,7 @@ export async function serveFixture(dist) {
           task = { ...task, ...update }
           const funded = (!task.budget_usd || task.budget_usd > task.spent_usd) &&
             (!task.token_limit || task.token_limit > (task.used_tokens ?? 0) + (task.estimated_tokens ?? 0))
-          if (task.state === 'PAUSED' && funded) task = { ...task, state: 'IDLE' }
+          if (task.state === 'PAUSED' && funded) task = { ...task, state: 'IDLE', blocked_reservation: undefined }
           event('task.updated', task)
         }
         json(response, 200, task)
@@ -190,6 +190,10 @@ export async function serveFixture(dist) {
     counts,
     event,
     state,
+    blocked(reservation, available) {
+      task = { ...task, state: 'PAUSED', used_tokens: task.token_limit - available, estimated_tokens: 0, reserved_tokens: 0, blocked_reservation: { tokens: reservation } }
+      event('task.updated', task)
+    },
     exhaustion(quota = 'usd') {
       task = quota === 'tokens'
         ? { ...task, used_tokens: task.token_limit - 7000, estimated_tokens: 7000, state: 'PAUSED' }

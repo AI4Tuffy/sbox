@@ -253,7 +253,7 @@ func (s *chvSwitch) prepare(ctx context.Context, m *Manager, source, stage strin
 			s.next.client.CloseIdleConnections()
 		default:
 			restorePhase(ctx, "empty VMM reused")
-			return s.restoreRAM(ctx, stage)
+			return s.restoreRAM(ctx, stage, m.cfg.DemandPaging)
 		}
 	}
 	for _, path := range []string{s.next.socket, s.next.vsock} {
@@ -271,11 +271,15 @@ func (s *chvSwitch) prepare(ctx context.Context, m *Manager, source, stage strin
 		return err
 	}
 	restorePhase(ctx, "replacement VMM listening")
-	return s.restoreRAM(ctx, stage)
+	return s.restoreRAM(ctx, stage, m.cfg.DemandPaging)
 }
 
-func (s *chvSwitch) restoreRAM(ctx context.Context, stage string) error {
-	err := chvAPI(ctx, s.next.client, "vm.restore", map[string]any{"source_url": fileURL(stage)})
+func (s *chvSwitch) restoreRAM(ctx context.Context, stage string, demand bool) error {
+	options := map[string]any{"source_url": fileURL(stage)}
+	if demand && s.next.ramFile == "" {
+		options["memory_restore_mode"] = "OnDemand"
+	}
+	err := chvAPI(ctx, s.next.client, "vm.restore", options)
 	restorePhase(ctx, "replacement RAM restored")
 	return err
 }
@@ -482,16 +486,20 @@ func (s *chvSwitch) retireOld(ctx context.Context) error {
 	// vm.delete releases the guest and devices while retaining only an empty
 	// VMM listener. The standby never owns a live guest or a checkpoint.
 	recycled := false
-	if err := chvAPI(ctx, s.old.client, "vm.delete", nil); err == nil {
+	if !s.node.vm.standbyDisabled && chvAPI(ctx, s.old.client, "vm.delete", nil) == nil {
 		if err := killGroup(ctx, s.oldFS.fsGroup); err != nil {
 			return err
 		}
 		// The node's outer cgroup still caps both generations. Only keep a
 		// lightweight standby. If it cannot fit its own cap, start afresh.
 		if err := os.WriteFile(filepath.Join(s.old.group, "memory.max"), []byte("33554432"), 0); err == nil {
-			s.old.diagnostic.park()
-			s.node.vm.standby = s.old
-			recycled = true
+			if total := s.node.PSS(); total != nil && *total <= 45_000_000 {
+				s.old.diagnostic.park()
+				s.node.vm.standby = s.old
+				recycled = true
+			} else {
+				s.node.vm.standbyDisabled = true
+			}
 		}
 	}
 	if !recycled {
@@ -582,8 +590,24 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 		}
 		var clean error
 		if committed {
-			clean = runParallel(len(switches), func(i int) error { return switches[i].retireOld(recovery) })
-			restorePhase(ctx, "previous VM retired")
+			// The durable accept record already selected the new generation.
+			// File journal disposal has no dependency on the old paused VMM:
+			// its virtio-fs workspace was unmounted before journals moved.
+			// Wait for both and report committed cleanup failures explicitly.
+			clean = runParallel(2, func(i int) error {
+				if i == 0 {
+					e := runParallel(len(switches), func(i int) error { return switches[i].retireOld(recovery) })
+					restorePhase(ctx, "previous VM retired")
+					return e
+				}
+				e := errors.Join(os.RemoveAll(metadata), journal.cleanup())
+				restorePhase(ctx, "journal removed")
+				return e
+			})
+			if clean != nil {
+				err = errors.Join(err, fmt.Errorf("accepted restore cleanup: %w", clean))
+			}
+			return
 		} else {
 			if thaw == nil {
 				thaw, clean = m.freezeAgent(recovery, task)

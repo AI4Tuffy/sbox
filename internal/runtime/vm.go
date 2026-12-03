@@ -39,6 +39,7 @@ func chvClient(socket string) *http.Client {
 type virtualMachine struct {
 	log              io.Writer
 	current          atomic.Pointer[chvInstance]
+	standbyDisabled  bool         // A spare VMM exceeded the aggregate idle PSS budget.
 	standby          *chvInstance // Empty VMM, accessed only under the node transition lock.
 	node             *Node
 	socket, fsSocket string
@@ -139,7 +140,7 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 		vm.current.Store(&chvInstance{diagnostic: vm.log.(*candidateLog), group: primaryGroup, socket: vm.socket, vsock: vhost, client: vm.client, ramFile: ram})
 		n.transport = func(ctx context.Context) (net.Conn, error) { return dialCHV(dialUnix(vm.current.Load().vsock))(ctx) }
 		args := []string{"--api-socket", "path=" + vm.socket, "--kernel", c.Kernel, "--cmdline", cmdline,
-			"--cpus", "boot=1", "--serial", "tty", "--console", "off",
+			"--cpus", "boot=1", "--balloon", "size=0,free_page_reporting=on", "--serial", "tty", "--console", "off",
 			"--pmem", "file=" + c.BaseImage + ",discard_writes=on,id=base", "--vsock", fmt.Sprintf("cid=%d,socket=%s", cid, vhost),
 			"--fs", "tag=workspace,id=workspace,socket=" + vm.fsSocket + ",num_queues=1,queue_size=128"}
 		if ram == "" {

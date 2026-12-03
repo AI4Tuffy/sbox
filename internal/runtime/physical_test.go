@@ -302,6 +302,52 @@ func physicalBootPhases(t *testing.T, m *Manager, spec NodeSpec, expectedKASLR s
 	}
 }
 
+func comparePhysicalL2Compression(t *testing.T, gzip *Manager, gzipSpec NodeSpec, lz4Path string) {
+	t.Helper()
+	t.Setenv("SBOX_KERNEL", lz4Path)
+	lz4, stage := requirePhysical(t)
+	type variant struct {
+		name   string
+		m      *Manager
+		spec   NodeSpec
+		starts []time.Duration
+		pss    []int64
+	}
+	variants := [2]variant{
+		{name: "gzip", m: gzip, spec: gzipSpec},
+		{name: "LZ4", m: lz4, spec: physicalSpec(t, stage, "L2", "compressed-alternate")},
+	}
+	for sample := 0; sample < 20; sample++ {
+		// Alternate which compression runs first in each pair on this host.
+		for offset := range variants {
+			v := &variants[(sample+offset)%len(variants)]
+			node, duration := startPhysical(t, v.m, v.spec)
+			v.starts = append(v.starts, duration)
+			if pss := node.PSS(); pss != nil {
+				v.pss = append(v.pss, *pss)
+			}
+			stopPhysical(t, node)
+		}
+	}
+	for _, v := range variants {
+		t.Run(v.name, func(t *testing.T) {
+			info, err := os.Stat(v.m.cfg.Kernel)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("L2 %s image=%d bytes; paired heartbeat samples=%v", v.name, info.Size(), v.starts)
+			t.Logf("L2 %s idle VMM and filesystem PSS samples (bytes)=%v", v.name, v.pss)
+			measured(t, "L2 "+v.name+" paired cold heartbeat", v.starts, 200*time.Millisecond)
+			if len(v.pss) != len(v.starts) {
+				t.Error("UNAVAILABLE: missing paired idle VMM and filesystem PSS")
+			} else if peak := slices.Max(v.pss); peak > 45_000_000 {
+				t.Errorf("L2 %s peak idle VMM and filesystem PSS=%d bytes exceeds limit=45000000", v.name, peak)
+			}
+			physicalBootPhases(t, v.m, v.spec, "true")
+		})
+	}
+}
+
 func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
 	spec := physicalSpec(t, stage, "L2", "cold")
 	measured(t, "L2 cold heartbeat", physicalColdStarts(t, m, spec), 200*time.Millisecond)
@@ -317,6 +363,11 @@ func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
 			slices.Sort(samples)
 			t.Logf("L2 legacy PVH ELF cold heartbeat P95=%s, n=%d", samples[(95*len(samples)+99)/100-1], len(samples))
 			physicalBootPhases(t, comparison, pvh, "false")
+		})
+	}
+	if alternate := os.Getenv("SBOX_HARDWARE_L2_LZ4"); alternate != "" {
+		t.Run("CompressionComparison", func(t *testing.T) {
+			comparePhysicalL2Compression(t, m, spec, alternate)
 		})
 	}
 	n, _ := startPhysical(t, m, spec)

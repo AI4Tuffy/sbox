@@ -164,15 +164,15 @@ EOF_SLICE
 }
 
 restore_vm_cache() {
-    local work=$1 vsock=$2 file files=(virtiofsd vmlinux l2-bzImage l2-kernel.config)
+    local work=$1 vsock=$2 file files=(virtiofsd vmlinux l2-bzImage l2-bzImage-lz4 l2-kernel.config l2-kernel-lz4.config)
     if [[ $vsock == true ]]; then files+=(bzImage l3-kernel.config); fi
     for file in "${files[@]}" SHA256SUMS; do
         [[ -f $cache/$file && ! -L $cache/$file ]] || return 1
     done
     (cd -- "$cache" && sha256sum -- "${files[@]}" | cmp -s - SHA256SUMS) || return 1
     install -m 0755 "$cache/virtiofsd" "$work/bin/virtiofsd" || return 1
-    install -m 0644 "$cache/vmlinux" "$cache/l2-bzImage" "$work/" || return 1
-    install -m 0644 "$cache/l2-kernel.config" "$evidence/l2-kernel.config" || return 1
+    install -m 0644 "$cache/vmlinux" "$cache/l2-bzImage" "$cache/l2-bzImage-lz4" "$work/" || return 1
+    install -m 0644 "$cache/l2-kernel.config" "$cache/l2-kernel-lz4.config" "$evidence/" || return 1
     if [[ $vsock == true ]]; then
         install -m 0644 "$cache/bzImage" "$work/bzImage" || return 1
         install -m 0644 "$cache/l3-kernel.config" "$evidence/l3-kernel.config" || return 1
@@ -182,11 +182,13 @@ restore_vm_cache() {
 }
 
 save_vm_cache() {
-    local work=$1 vsock=$2 files=(virtiofsd vmlinux l2-bzImage l2-kernel.config)
+    local work=$1 vsock=$2 files=(virtiofsd vmlinux l2-bzImage l2-bzImage-lz4 l2-kernel.config l2-kernel-lz4.config)
+    [[ -f $work/l2-bzImage-lz4 && -f $evidence/l2-kernel-lz4.config ]] || return 0
     if [[ $vsock == true && ! -f $work/bzImage ]]; then return 0; fi
     mkdir -p -- "$cache" || return 1
     install -m 0755 "$work/bin/virtiofsd" "$cache/virtiofsd" || return 1
-    install -m 0644 "$work/vmlinux" "$work/l2-bzImage" "$evidence/l2-kernel.config" "$cache/" || return 1
+    install -m 0644 "$work/vmlinux" "$work/l2-bzImage" "$work/l2-bzImage-lz4" \
+        "$evidence/l2-kernel.config" "$evidence/l2-kernel-lz4.config" "$cache/" || return 1
     if [[ $vsock == true ]]; then
         files+=(bzImage l3-kernel.config)
         install -m 0644 "$work/bzImage" "$evidence/l3-kernel.config" "$cache/" || return 1
@@ -211,8 +213,8 @@ prepare_vms() {
     local work=$1 vsock=$2
     local source="$work/linux-6.8.12" profile="$work/l2-kernel" baseline="$work/l3-kernel"
     local free
-    verified_download 'https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v54.1/cloud-hypervisor-static' \
-        "$work/bin/cloud-hypervisor" f9ffb9646783233d1f0fb09e77db1fca66499d1041e63bc011b90683c0d49933 || return 1
+    verified_download 'https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v55.0/cloud-hypervisor-static' \
+        "$work/bin/cloud-hypervisor" ce7133bf535ed5a4e2a63ea1f26025445a5b1241f73ddfb81ff2fbcb2e803a59 || return 1
     chmod 0755 "$work/bin/cloud-hypervisor" || return 1
     "$work/bin/cloud-hypervisor" --version || return 1
     if restore_vm_cache "$work" "$vsock"; then return 0; fi
@@ -224,7 +226,7 @@ prepare_vms() {
     verified_download 'https://static.crates.io/crates/virtiofsd/virtiofsd-1.15.0.crate' \
         "$work/virtiofsd.crate" aeac41b813d490bb11941595b0ba09e49b8884dbe0d47f5df2fd891c8e0ecace || return 1
     tar -xzf "$work/virtiofsd.crate" -C "$work" || return 1
-    cargo install --locked --path "$work/virtiofsd-1.15.0" --root "$work" --target-dir "$work/virtiofs-build" || return 1
+    cargo install --locked --features postcopy --path "$work/virtiofsd-1.15.0" --root "$work" --target-dir "$work/virtiofs-build" || return 1
     "$work/bin/virtiofsd" --version || return 1
     "$work/bin/virtiofsd" --help > "$work/virtiofs-help.txt" || return 1
     grep -Fq -- '--translate-uid' "$work/virtiofs-help.txt" || return 1
@@ -242,6 +244,15 @@ prepare_vms() {
     cp -- "$profile/vmlinux" "$work/vmlinux" || return 1
     cp -- "$profile/arch/x86/boot/bzImage" "$work/l2-bzImage" || return 1
     cp -- "$profile/.config" "$evidence/l2-kernel.config" || return 1
+    printf 'Recompressing the same Linux 6.8.12 L2 kernel with LZ4; full output in l2-kernel-lz4.log\n'
+    if ! prepare_l2_lz4 "$work" "$source" "$profile" > "$evidence/l2-kernel-lz4.log" 2>&1; then
+        tail -n 30 "$evidence/l2-kernel-lz4.log" >&2
+        rm -f -- "$work/l2-bzImage-lz4"
+        record_status 'L2 gzip/LZ4 kernel comparison' 'FAIL (LZ4 kernel provisioning)'
+        failed=true
+    else
+        tail -n 4 "$evidence/l2-kernel-lz4.log"
+    fi
     rm -rf -- "$profile"
     if [[ $vsock == true ]] && ! prepare_l3_kernel "$work" "$source" "$baseline"; then
         record_status 'L3 kernel' 'FAIL (baseline kernel provisioning)'
@@ -251,6 +262,21 @@ prepare_vms() {
     if ! save_vm_cache "$work" "$vsock"; then
         printf 'Could not save the verification build cache\n' >&2
     fi
+}
+
+prepare_l2_lz4() {
+    local work=$1 source=$2 profile=$3
+    grep -qx CONFIG_KERNEL_GZIP=y "$evidence/l2-kernel.config" || return 1
+    "$source/scripts/config" --file "$profile/.config" --disable KERNEL_GZIP --enable KERNEL_LZ4 || return 1
+    make -C "$source" O="$profile" olddefconfig || return 1
+    grep -qx CONFIG_KERNEL_LZ4=y "$profile/.config" || return 1
+    diff -u <(sed -E '/^(# )?CONFIG_KERNEL_(GZIP|LZ4)(=| )/d' "$evidence/l2-kernel.config") \
+        <(sed -E '/^(# )?CONFIG_KERNEL_(GZIP|LZ4)(=| )/d' "$profile/.config") || return 1
+    make -C "$source" O="$profile" -j"$(nproc)" CFLAGS_security.o=-Wno-error=missing-prototypes \
+        CFLAGS_cpufreq.o=-Wno-error=address bzImage || return 1
+    cmp -- "$work/vmlinux" "$profile/vmlinux" || return 1
+    cp -- "$profile/arch/x86/boot/bzImage" "$work/l2-bzImage-lz4" || return 1
+    cp -- "$profile/.config" "$evidence/l2-kernel-lz4.config"
 }
 
 prepare_l3_kernel() {
@@ -452,7 +478,7 @@ full() {
         printf 'Selected scope: XFS-backed L1, daemon API, real Pi, interrupt, PID limit, OOM recovery and aggregate bridge load\n'
     fi
     if [[ $kvm == true ]]; then
-        packages+=(bc bison flex libelf-dev libssl-dev libseccomp-dev libcap-ng-dev pkg-config)
+        packages+=(bc bison flex libelf-dev libssl-dev libseccomp-dev libcap-ng-dev lz4 pkg-config)
         if [[ $vsock == true ]]; then packages+=(qemu-system-x86); fi
     fi
     sudo -n apt-get update
@@ -508,7 +534,7 @@ full() {
     printf 'Hosted CPU assignments: control=%s, compute=%s\n' "${cpus%% *}" "${cpus#* }"
     make_slice "$agent_slice" "${cpus%% *}"
     make_slice "$target_slice" "${cpus#* }"
-    runtime=("SBOX_HARDWARE_DIR=$mounts/data" "SBOX_ROOTFS=$mounts/root" "SBOX_AGENT_ROOTFS=$mounts/agent"
+    runtime=(SBOX_CHV_DEMAND_PAGING=1 "SBOX_HARDWARE_DIR=$mounts/data" "SBOX_ROOTFS=$mounts/root" "SBOX_AGENT_ROOTFS=$mounts/agent"
         "SBOX_GUEST=$guest" "SBOX_SBX=$sbx" "SBOX_BASE_IMAGE=$stage/base.erofs"
         "SBOX_TARGETS_CGROUP=/sys/fs/cgroup/$target_slice" "SBOX_AGENT_CGROUP=/sys/fs/cgroup/$agent_slice"
         "SBOX_CLOUD_HYPERVISOR=$stage/bin/cloud-hypervisor" "SBOX_VIRTIOFSD=$stage/bin/virtiofsd"
@@ -516,10 +542,11 @@ full() {
     if [[ $selected == workloads ]]; then
         record_status VM 'NOT SELECTED (qualification-workloads branch omits VM assets and gates)'
     elif [[ $kvm == true ]]; then
-        local vm_status=0 dax_status=0 dax_env=()
+        local vm_status=0 dax_status=0 dax_env=() compression_env=()
         prepare_vms "$stage" "$vsock" || vm_status=$?
         if (( vm_status == 0 )); then
             vm_ready=true
+            if [[ -f $stage/l2-bzImage-lz4 ]]; then compression_env+=("SBOX_HARDWARE_L2_LZ4=$stage/l2-bzImage-lz4"); fi
             build_dax_fixture "$stage" || dax_status=$?
             if (( dax_status == 0 )); then
                 dax_env=("SBOX_HARDWARE_DAX_IMAGE=$stage/runtimes.erofs" SBOX_HARDWARE_DAX_FILE=/opt/runtimes/benchmark-1g.bin)
@@ -528,7 +555,7 @@ full() {
                 unavailable=true
             fi
             run_suite VM '^(TestPhysical|TestPhysicalL2RAMFormats|TestPhysicalVirtiofsWorkspace|TestPhysicalCredentialCanary)$/^(L2|L3|DAX|L3RuntimeImage)$' \
-                "${dax_env[@]}" SBOX_HARDWARE_EXPECT_KASLR=true "SBOX_HARDWARE_L2_PVH_ELF=$stage/vmlinux"
+                "${dax_env[@]}" "${compression_env[@]}" SBOX_HARDWARE_EXPECT_KASLR=true "SBOX_HARDWARE_L2_PVH_ELF=$stage/vmlinux"
         elif (( vm_status == 2 )); then
             record_status VM 'UNAVAILABLE (kernel provisioning prerequisites)'
             unavailable=true

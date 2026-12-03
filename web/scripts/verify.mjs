@@ -290,6 +290,13 @@ try {
   await expect(page.getByLabel('Task token limit')).toHaveValue('1100000')
   await expect(addTokens).toHaveCount(0)
   await expect(page.getByText('993,000 confirmed · 7,000 estimated', { exact: true })).toBeVisible()
+  fixture.blocked(32000, 31000)
+  await expect(page.getByText('Request needs 32,000 tokens', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: '+1,000 tokens', exact: true }).click()
+  fixture.blocked(32000, 40000)
+  await expect(page.getByRole('button', { name: 'Resume', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Resume', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'Resume', exact: true })).toHaveCount(0)
   console.log('PASS token-only quota, confirmed and estimated usage, and quota replenishment')
   if (Object.values(results.gates).some((pass) => !pass)) process.exitCode = 1
 } finally {

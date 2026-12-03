@@ -47,7 +47,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/sbox-qualification-cache/
-          key: sbox-hosted-qualification-vm-v2-noble-x64-rust1.100.1-linux6.8.12-vfs1.15.0-vsock${{ steps.preflight.outputs.vsock }}-${{ hashFiles('deploy/guest-x86_64.defconfig', 'deploy/l2-chv.config', 'deploy/build-l2-kernel.sh') }}
+          key: sbox-hosted-qualification-vm-v4-postcopy-noble-x64-rust1.100.1-linux6.8.12-vfs1.15.0-vsock${{ steps.preflight.outputs.vsock }}-${{ hashFiles('deploy/guest-x86_64.defconfig', 'deploy/l2-chv.config', 'deploy/build-l2-kernel.sh') }}
       - name: Execute physical qualification
         id: full
         if: github.ref == 'refs/heads/qualification-full' && steps.preflight.outputs.base == 'true'

@@ -247,3 +247,51 @@ func TestLogoutRevokesOnlyThisBrowserAndDisconnectsStream(t *testing.T) {
 		t.Fatal("revocation failed to persist")
 	}
 }
+
+func TestRejectedReservationCanResumeAfterOtherRequestSettles(t *testing.T) {
+	root := t.TempDir()
+	db, err := state.Open(filepath.Join(root, "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	core := New(db, runtime.New(runtime.Config{}), root, "administrator", proxy.Config{})
+	defer core.Close()
+	task := state.Task{ID: "test", State: "RUNNING", Engine: "pi", Network: "offline", TokenLimit: 100}
+	if err := db.Create(task); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Reserve(task.ID, state.Usage{Tokens: 80}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Reserve(task.ID, state.Usage{Tokens: 50}); !errors.Is(err, state.ErrBudget) {
+		t.Fatal(err)
+	}
+	if err := db.Update(task.ID, "task.state", func(t *state.Task) error { t.State = "PAUSED"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	patch := func(body string) error {
+		req := httptest.NewRequest("PATCH", "/api/v1/tasks/test", strings.NewReader(body))
+		return core.patch(httptest.NewRecorder(), req, task)
+	}
+	if err := patch(`{"resume":true}`); !errors.Is(err, errConflict) {
+		t.Fatal(err)
+	}
+	if err := patch(`{"token_limit":110}`); err != nil {
+		t.Fatal(err)
+	}
+	paused, err := db.Get(task.ID)
+	if err != nil || paused.State != "PAUSED" || paused.Blocked == nil || paused.Blocked.Tokens != 50 || paused.HeldTokens != 80 {
+		t.Fatal(paused, err)
+	}
+	if err := db.FinishCharge(task.ID, state.Usage{Tokens: 80}, state.Usage{Tokens: 15}, "", state.Usage{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := patch(`{"resume":true}`); err != nil {
+		t.Fatal(err)
+	}
+	active, err := db.Get(task.ID)
+	if err != nil || active.State != "IDLE" || active.Blocked != nil || active.UsedTokens != 15 || active.HeldTokens != 0 || active.TokenLimit != 110 {
+		t.Fatal(active, err)
+	}
+}

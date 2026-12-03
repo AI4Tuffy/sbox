@@ -212,26 +212,38 @@ func TestRealPiCompletedTurnMatchesArchivedLeaf(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer dir.Close()
+			segment := time.Now()
 			staged, err := stageSession(dir, stage, root, sessionPrefix+filepath.Base(path))
 			if err != nil {
 				t.Fatal(err)
 			}
+			stageTime := time.Since(segment)
+			segment = time.Now()
 			if err := s.Switch(ctx, filepath.Join(sessions, staged)); err != nil {
 				t.Fatal(err)
 			}
+			firstSwitch := time.Since(segment)
+			segment = time.Now()
 			if err := s.Clone(ctx); err != nil {
 				t.Fatal(err)
 			}
+			cloneTime := time.Since(segment)
+			segment = time.Now()
 			fork, err := s.SessionPath(ctx)
 			if err != nil || filepath.Dir(fork) != filepath.Join(sessions, stage) {
 				t.Fatalf("Pi fork escaped the staged directory: %q %v", fork, err)
 			}
+			pathTime := time.Since(segment)
+			segment = time.Now()
 			if err := publishSession(dir, stage, sessionPrefix+stage+"/"+filepath.Base(fork), final); err != nil {
 				t.Fatal(err)
 			}
+			publishTime := time.Since(segment)
+			segment = time.Now()
 			if err := s.Switch(ctx, filepath.Join(sessions, final)); err != nil {
 				t.Fatal(err)
 			}
+			t.Logf("Pi native restore segments: stage=%s switchArchive=%s clone=%s sessionPath=%s publish=%s switchFork=%s", stageTime, firstSwitch, cloneTime, pathTime, publishTime, time.Since(segment))
 			if actual, err := s.SessionPath(ctx); err != nil || actual != filepath.Join(sessions, final) {
 				t.Fatalf("Pi did not reopen the published fork: %q %v", actual, err)
 			}

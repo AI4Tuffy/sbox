@@ -78,6 +78,7 @@ export function Sidebar({ tasks, task, node, feed, onTask, onNode, onCreate }: {
       <div className="meter-caption"><span>{tokenLimit ? 'Tokens' : 'Budget'}</span><span className="numeric budget-counter">{tokenLimit ? <><strong>{tokens.toLocaleString()}</strong> / {tokenLimit.toLocaleString()}</> : budget ? <><strong>{money(spent)}</strong> / {money(budget)}</> : '—'}</span></div>
       <Meter percent={task ? percent : null} tone={percent >= 100 ? 'danger' : undefined} label={tokenLimit ? "Token quota" : "Budget"} />
       {!!task?.estimated_tokens && <div className="tree-meta numeric">{(task.used_tokens ?? 0).toLocaleString()} confirmed · {task.estimated_tokens.toLocaleString()} estimated</div>}
+      {task?.state === 'PAUSED' && task.blocked_reservation && <div className="tree-meta numeric">Request needs {task.blocked_reservation.tokens.toLocaleString()} tokens{(task.blocked_reservation.usd ?? 0) > 0 && budget > 0 ? ` · ${money(task.blocked_reservation.usd!)}` : ''}</div>}
       {!!task?.reserved_tokens && <div className="tree-meta numeric">{task.reserved_tokens.toLocaleString()} reserved</div>}
       {!!tokenLimit && (spent > 0 || budget > 0) && <div className="tree-meta">Cost {money(spent)}{budget > 0 ? ` / ${money(budget)}` : ""}</div>}
     </div>
