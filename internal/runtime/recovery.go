@@ -1,10 +1,12 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -112,9 +114,19 @@ func (m *Manager) reapStale(ctx context.Context) error {
 	return nil
 }
 
-func killGroup(ctx context.Context, group string) error {
-	if _, err := os.Stat(group); errors.Is(err, os.ErrNotExist) {
+func killGroup(ctx context.Context, group string, known ...*sandboxProcess) error {
+	waitKnown := func() error {
+		for _, p := range known {
+			select {
+			case <-p.done:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
 		return nil
+	}
+	if _, err := os.Stat(group); errors.Is(err, os.ErrNotExist) {
+		return waitKnown()
 	} else if err != nil {
 		return err
 	}
@@ -125,17 +137,29 @@ func killGroup(ctx context.Context, group string) error {
 	if err := os.WriteFile(filepath.Join(group, "cgroup.kill"), []byte("1"), 0); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	// Join supervised processes via Wait notifications before checking for
+	// remaining descendants. Repeated cgroup reads during VMM teardown
+	// charge both the allocator and the control CPU.
+	if err := waitKnown(); err != nil {
+		return err
+	}
+	events, err := os.Open(filepath.Join(group, "cgroup.events"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer events.Close()
+	var storage [256]byte
 	ticker := time.NewTicker(time.Millisecond)
 	defer ticker.Stop()
 	for {
-		data, err := os.ReadFile(filepath.Join(group, "cgroup.events"))
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		if err != nil {
+		n, err := events.ReadAt(storage[:], 0)
+		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
-		if strings.Contains(string(data), "populated 0\n") {
+		if bytes.Contains(storage[:n], []byte("populated 0\n")) {
 			return removeGroupTree(group)
 		}
 		select {
@@ -147,6 +171,12 @@ func killGroup(ctx context.Context, group string) error {
 }
 
 func removeGroupTree(group string) error {
+	// Controller pseudo-files do not prevent rmdir. Most groups are leaves.
+	if err := os.Remove(group); err == nil || errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if !errors.Is(err, syscall.EBUSY) && !errors.Is(err, syscall.ENOTEMPTY) {
+		return err
+	}
 	if err := syscall.Rmdir(group); err == nil || errors.Is(err, syscall.ENOENT) {
 		return nil
 	} else if !errors.Is(err, syscall.ENOTEMPTY) && !errors.Is(err, syscall.EBUSY) {

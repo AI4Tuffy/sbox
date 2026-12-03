@@ -232,16 +232,23 @@ func (c *Core) local(id string) http.Handler {
 }
 func (c *Core) task(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	rest := r.PathValue("rest")
+	if r.Method == http.MethodGet && rest == "" {
+		doc, err := c.Store.TaskJSON(id)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(doc)
+		return
+	}
 	t, e := c.Store.Get(id)
 	if e != nil {
 		fail(w, e)
 		return
 	}
-	rest := r.PathValue("rest")
 	switch r.Method + " " + rest {
-	case "GET ":
-		jsonOut(w, 200, t)
-		return
 	case "PATCH ":
 		e = c.patch(w, r, t)
 		if e == nil {

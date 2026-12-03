@@ -40,9 +40,9 @@ dist/assets/Terminal-LZoznX6r.css                                   4.08 kB │ 
 dist/assets/index-DwvM57GV.css                                     36.64 kB │ gzip:  10.18 kB
 dist/assets/index-BALvb_7M.js                                     444.65 kB │ gzip: 142.83 kB
 dist/assets/Terminal-CF6fABhE.js                                  490.24 kB │ gzip: 123.05 kB
-✓ built in 3.19s
+✓ built in 2.92s
 cargo build --locked --release --manifest-path "cmd/sbox-guest/Cargo.toml" --target "x86_64-unknown-linux-musl" --target-dir "/workspace/scratch/a79210f47ccd/sbox/cmd/sbox-guest/target/production"
-    Finished `release` profile [optimized] target(s) in 0.02s
+    Finished `release` profile [optimized] target(s) in 0.01s
 install -D -m 0755 "/workspace/scratch/a79210f47ccd/sbox/cmd/sbox-guest/target/production/x86_64-unknown-linux-musl/release/sbox-guest" bin/sbox-guest
 mkdir -p bin
 CGO_ENABLED=1 go build -trimpath -buildvcs=false -tags 'sqlite_omit_load_extension netgo osusergo' -ldflags '-s -w -linkmode external -extldflags -static' -o bin/sboxd ./cmd/sboxd
@@ -50,16 +50,16 @@ CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags '-s -w' -o bin/sbx ./c
 CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags '-s -w' -o bin/sbox-mcp ./cmd/sbox-mcp
 
 $ go test -race -count=1 ./...
-ok  	sbox/cmd/sbox-mcp	1.026s
-?   	sbox/cmd/sboxd	[no test files]
+ok  	sbox/cmd/sbox-mcp	1.017s
+ok  	sbox/cmd/sboxd	1.017s
 ?   	sbox/cmd/sbx	[no test files]
-ok  	sbox/internal/agent	1.026s
-ok  	sbox/internal/control	1.093s
-ok  	sbox/internal/egress	1.015s
+ok  	sbox/internal/agent	1.024s
+ok  	sbox/internal/control	1.122s
+ok  	sbox/internal/egress	1.013s
 ?   	sbox/internal/launch	[no test files]
-ok  	sbox/internal/proxy	1.155s
-ok  	sbox/internal/runtime	1.140s
-ok  	sbox/internal/state	1.124s
+ok  	sbox/internal/proxy	1.139s
+ok  	sbox/internal/runtime	1.165s
+ok  	sbox/internal/state	1.098s
 ?   	sbox/web	[no test files]
 
 $ go vet ./...
@@ -73,8 +73,8 @@ $ go test -v -count=1 -run Test\(ExplicitFreeTariff\|StreamBudgetPrefixAndCreden
 --- PASS: TestStreamBudgetPrefixAndCredentialBoundary (0.01s)
 PASS
 ok  	sbox/internal/proxy	0.015s
-sboxd 12789776 bytes
-bin/sboxd: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, BuildID[sha1]=5ddb706c679214d733c85b9562734bb93c996c38, for GNU/Linux 3.2.0, stripped
+sboxd 12810256 bytes
+bin/sboxd: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, BuildID[sha1]=087935aac81951e208470dc33864babbeb75cdb4, for GNU/Linux 3.2.0, stripped
 	not a dynamic executable
 sbox-guest 619304 bytes
 bin/sbox-guest: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, BuildID[sha1]=9b2a557cf49f753a2ce6c8428c6bd02216b065b5, stripped
@@ -89,11 +89,11 @@ bin/sbox-mcp: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically li
 $ python3 cmd/sbox-guest/testdata/verify.py
 cargo build --locked --release --features qualification --manifest-path "cmd/sbox-guest/Cargo.toml" --target "x86_64-unknown-linux-musl" --target-dir "/workspace/scratch/a79210f47ccd/sbox/cmd/sbox-guest/target/qualification"
     Finished `release` profile [optimized] target(s) in 0.01s
-install -D -m 0755 "/workspace/scratch/a79210f47ccd/sbox/cmd/sbox-guest/target/qualification/x86_64-unknown-linux-musl/release/sbox-guest" "/tmp/sbox-guest-nv6ipsmw/guest"
+install -D -m 0755 "/workspace/scratch/a79210f47ccd/sbox/cmd/sbox-guest/target/qualification/x86_64-unknown-linux-musl/release/sbox-guest" "/tmp/sbox-guest-ji2civvh/guest"
 PASS inherited Unix socket pairs (socket() restricted) framing, malformed frames and Unicode arguments
 PASS command environment allowlist and configured proxy URL
 PASS 130000-byte full log and 8192/24576-byte preview, including binary receipts
-PASS timeout and descendant cancellation, guest-only p95 0.53 ms (24 samples)
+PASS timeout and descendant cancellation, guest-only p95 0.56 ms (24 samples)
 PASS cancel-before-exec race and L1 workspace transition rules
 PASS binary PTY input and output
 PASS terminal cancellation with unread output
@@ -108,7 +108,7 @@ test_receiver_counter_reset_fails (test_verify_loaded_api.TestQualification.test
 test_receiver_deltas_share_the_cpu_and_api_window (test_verify_loaded_api.TestQualification.test_receiver_deltas_share_the_cpu_and_api_window) ... ok
 
 ----------------------------------------------------------------------
-Ran 6 tests in 0.003s
+Ran 6 tests in 0.002s
 
 OK
 
@@ -129,15 +129,15 @@ $ env SBOX_PI_BIN=/tmp/sbox-qa-tools/node_modules/.bin/pi go test -race -count=1
     --- PASS: TestColdPiRestoreKeepsAccounting/funded (0.00s)
     --- PASS: TestColdPiRestoreKeepsAccounting/exhausted (0.00s)
 === RUN   TestRealPiCompletedTurnMatchesArchivedLeaf
-    checkpoints_test.go:215: real Pi turn 1796330778627 matches persisted entry a7699880
-    checkpoints_test.go:275: Pi native restore segments: stage=83.386µs switchArchive=3.21673ms clone=2.308573ms sessionPath=518.03µs publish=70.316µs switchFork=1.303444ms
+    checkpoints_test.go:215: real Pi turn 1796331465143 matches persisted entry e4750042
+    checkpoints_test.go:275: Pi native restore segments: stage=106.44µs switchArchive=3.222345ms clone=2.48732ms sessionPath=546.773µs publish=70.025µs switchFork=1.591907ms
     checkpoints_test.go:282: real Pi cloned inside the staged directory and reopened the synced canonical fork
     checkpoints_test.go:294: real Pi opened a migrated v2 archive as an independent v3 session
-    checkpoints_test.go:328: Pi direct native restore segments: publish=460.574µs switch=1.183468ms
+    checkpoints_test.go:328: Pi direct native restore segments: publish=304.819µs switch=1.087923ms
     checkpoints_test.go:363: real reopened Pi preserved the committed branch and later turns despite the abandoned session's newer modification time
---- PASS: TestRealPiCompletedTurnMatchesArchivedLeaf (1.67s)
+--- PASS: TestRealPiCompletedTurnMatchesArchivedLeaf (1.51s)
 PASS
-ok  	sbox/internal/control	2.700s
+ok  	sbox/internal/control	2.533s
 
 $ scripts/verify-claude.py
 PASS 2.1.335 (Claude Code) stream-json initialize
@@ -145,16 +145,16 @@ PASS 2.1.335 (Claude Code) stream-json interrupt
 
 $ scripts/verify-cloud.py
 cargo build --locked --release --features qualification --manifest-path "cmd/sbox-guest/Cargo.toml" --target "x86_64-unknown-linux-musl" --target-dir "/workspace/scratch/a79210f47ccd/sbox/cmd/sbox-guest/target/qualification"
-    Finished `release` profile [optimized] target(s) in 0.01s
-install -D -m 0755 "/workspace/scratch/a79210f47ccd/sbox/cmd/sbox-guest/target/qualification/x86_64-unknown-linux-musl/release/sbox-guest" "/tmp/sbox-chain-xvqy1zff/guest-root/guest"
+    Finished `release` profile [optimized] target(s) in 0.02s
+install -D -m 0755 "/workspace/scratch/a79210f47ccd/sbox/cmd/sbox-guest/target/qualification/x86_64-unknown-linux-musl/release/sbox-guest" "/tmp/sbox-chain-wvj4cv_q/guest-root/guest"
 === RUN   TestCloudCascade
-    cloud_test.go:217: real Pi + REST + Supervisor + guest namespace: n=24 interrupt P95=2.338503ms; budget 429 -> PAUSED and descendant reaped; TLS fixture calls=25
---- PASS: TestCloudCascade (1.20s)
+    cloud_test.go:217: real Pi + REST + Supervisor + guest namespace: n=24 interrupt P95=3.008414ms; budget 429 -> PAUSED and descendant reaped; TLS fixture calls=25
+--- PASS: TestCloudCascade (0.92s)
 PASS
 
 $ python3 scripts/verify-daemon.py
-PASS unloaded sboxd RSS=11448320 bytes
-MEASURE unloaded task-list API P99=0.478 ms (100 calls)
+PASS unloaded sboxd RSS=11399168 bytes
+MEASURE unloaded task-list API P99=0.853 ms (100 calls)
 PASS eight-tool MCP discovery and task creation via running daemon
 PASS real daemon and Chromium traversed 129 persisted Pi-format entries across two pages
 PASS embedded workbench, HttpOnly login/logout, task creation, persisted selection, live replay, and fail-closed terminal
@@ -177,53 +177,62 @@ PASS Chromium 1440×900 visual states 8/8, cold-start, keyboard, log byte ranges
     "logLines": 1420,
     "tokens": 568,
     "telemetry": 8,
-    "elapsedMs": 7002.439576000001
+    "elapsedMs": 7002.043254
   },
-  "frames": 421,
-  "fps": 60.00260582745308,
+  "frames": 417,
+  "fps": 59.43116941969177,
   "frameP95Ms": 16.700000000000728,
-  "maxFrameMs": 16.80000000000109,
-  "interruptedFrames": [],
+  "maxFrameMs": 50.100000000000364,
+  "interruptedFrames": [
+    {
+      "atMs": 2149.8939999999993,
+      "gapMs": 50.100000000000364
+    },
+    {
+      "atMs": 6249.793999999999,
+      "gapMs": 50
+    }
+  ],
   "interactions": [
     {
-      "atMs": 736.9959999992552,
+      "atMs": 786.4939999999997,
       "type": "click"
     },
     {
-      "atMs": 789.8959999977651,
+      "atMs": 837.1939999992546,
       "type": "wheel"
     },
     {
-      "atMs": 887.7960000000003,
+      "atMs": 905.3939999985096,
       "type": "click"
     },
     {
-      "atMs": 891.9959999992552,
+      "atMs": 909.9939999999997,
       "type": "keydown",
       "key": "Alt"
     },
     {
-      "atMs": 892.4959999992552,
+      "atMs": 910.8939999985096,
       "type": "keydown",
       "key": "2"
     },
     {
-      "atMs": 1259.0960000007453,
+      "atMs": 1274.4939999999997,
       "type": "keydown",
       "key": "Alt"
     },
     {
-      "atMs": 1260.0960000007453,
+      "atMs": 1275.1939999992546,
       "type": "keydown",
       "key": "3"
     },
     {
-      "atMs": 1621.9959999992552,
+      "atMs": 1634.6939999992546,
       "type": "keydown",
       "key": "Alt"
     },
     {
-      "atMs": 1622.5960000007453,
+      "atMs": 1635.2940000007447,
       "type": "keydown",
       "key": "1"
     }
@@ -232,14 +241,32 @@ PASS Chromium 1440×900 visual states 8/8, cold-start, keyboard, log byte ranges
   "maxLongTaskMs": 0,
   "cls": 0,
   "shiftSources": [],
-  "slowRendering": [],
+  "slowRendering": [
+    {
+      "atMs": 2138.9939999999997,
+      "duration": 58.399999998509884,
+      "blocking": 0,
+      "scripts": [
+        {
+          "invoker": "DIV.onscroll",
+          "duration": 7.200000002980232
+        }
+      ]
+    },
+    {
+      "atMs": 6240.0939999977645,
+      "duration": 57.30000000074506,
+      "blocking": 0,
+      "scripts": []
+    }
+  ],
   "observedRates": {
-    "logLinesPerSecond": 202.78646957081574,
-    "tokensPerSecond": 81.1145878283263,
-    "telemetryPerSecond": 1.1424589834975534
+    "logLinesPerSecond": 202.7979474689489,
+    "tokensPerSecond": 81.11917898757956,
+    "telemetryPerSecond": 1.1425236477123881
   },
   "gates": {
-    "fps": true,
+    "fps": false,
     "longTasks": true,
     "cls": true
   },
@@ -258,7 +285,7 @@ PASS live command log follows growth, visibility, reconnection and completion
 PASS xterm Canvas fallback with WebGL disabled
 PASS token-only quota, confirmed and estimated usage, and quota replenishment
 
-$ env SBOX_REPLAY_OUTPUT=/workspace/scratch/a79210f47ccd/sbox/../tooling/verification-stage3-final SBOX_VERIFY_DIST=/workspace/scratch/a79210f47ccd/sbox/web/dist node web/scripts/replay-verify.mjs
+$ env SBOX_REPLAY_OUTPUT=/workspace/scratch/a79210f47ccd/sbox/../tooling/verification-stage3-release SBOX_VERIFY_DIST=/workspace/scratch/a79210f47ccd/sbox/web/dist node web/scripts/replay-verify.mjs
 PASS 4 MiB UTF-8 staging cap, short pages with Has-More, lone oversized record, and exact terminal page
 {
   "browser": "158.0.8127.0",
@@ -301,7 +328,7 @@ PASS 4 MiB UTF-8 staging cap, short pages with Has-More, lone oversized record, 
   ]
 }
 
-$ env SBOX_HISTORY_OUTPUT=/workspace/scratch/a79210f47ccd/sbox/../tooling/verification-stage3-final node web/scripts/history-verify.mjs
+$ env SBOX_HISTORY_OUTPUT=/workspace/scratch/a79210f47ccd/sbox/../tooling/verification-stage3-release node web/scripts/history-verify.mjs
 {
   "browser": "158.0.8127.0",
   "viewport": {
@@ -317,12 +344,12 @@ $ env SBOX_HISTORY_OUTPUT=/workspace/scratch/a79210f47ccd/sbox/../tooling/verifi
   "measuredPageActions": 62,
   "session": {
     "entries": 8192,
-    "replayElapsedMs": 2100.2853990000003,
+    "replayElapsedMs": 2378.4523089999984,
     "mountedAtHead": 19,
     "mountedAtTail": 19
   },
-  "medianPageActionMs": 132.4756930000001,
-  "p95PageActionMs": 154.0683680000002,
+  "medianPageActionMs": 133.58745399999862,
+  "p95PageActionMs": 171.55295000000024,
   "checks": [
     "retry cursor",
     "DOM bound",
@@ -336,4 +363,4 @@ $ env SBOX_HISTORY_OUTPUT=/workspace/scratch/a79210f47ccd/sbox/../tooling/verifi
     "unknown task"
   ]
 }
-PASS selected gates
+FAIL one or more gates

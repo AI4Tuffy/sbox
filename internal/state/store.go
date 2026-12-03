@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"math"
 	"net/url"
 	"slices"
@@ -98,7 +99,16 @@ type taskIndex struct {
 	body       []byte
 }
 
+type taskDocument struct {
+	generation uint64
+	id         string
+	body       []byte
+}
+
+var statusHash = maphash.MakeSeed()
+
 type Store struct {
+	status       [16]atomic.Pointer[taskDocument]
 	sessions     browserSessions
 	indexMu      sync.Mutex
 	generation   atomic.Uint64
@@ -253,6 +263,31 @@ func get(q queryer, id string) (Task, error) {
 	return t, e
 }
 func (s *Store) Get(id string) (Task, error) { return get(s.db, id) }
+
+// TaskJSON serves polling clients from a bounded cache of committed views.
+// Event-only commits do not alter a Task. Business logic and all updates
+// still read the authoritative typed row inside the appropriate transaction.
+func (s *Store) TaskJSON(id string) ([]byte, error) {
+	gen := s.generation.Load()
+	slot := &s.status[maphash.String(statusHash, id)%uint64(len(s.status))]
+	if doc := slot.Load(); doc != nil && doc.generation == gen && doc.id == id {
+		return doc.body, nil
+	}
+	task, err := s.Get(id)
+	if err != nil {
+		return nil, err
+	}
+	body, err := json.Marshal(task)
+	if err != nil {
+		return nil, err
+	}
+	body = append(body, '\n')
+	if len(body) <= 16<<10 {
+		slot.Store(&taskDocument{generation: gen, id: id, body: body})
+	}
+	return body, nil
+}
+
 func (s *Store) List() ([]Task, error) {
 	rows, e := s.db.Query("SELECT body FROM tasks ORDER BY rowid DESC")
 	if e != nil {
