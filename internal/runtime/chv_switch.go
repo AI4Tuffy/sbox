@@ -158,13 +158,6 @@ func (d *candidateLog) Write(p []byte) (int, error) {
 	}
 	return d.pending.Write(p)
 }
-func (d *candidateLog) park() {
-	d.mu.Lock()
-	d.active = false
-	d.pending = lines{}
-	d.mu.Unlock()
-}
-
 func (d *candidateLog) check(activate bool) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -293,12 +286,7 @@ func newSwitch(n *Node) *chvSwitch {
 	}
 	next := &chvInstance{group: filepath.Join(n.group, group), diagnostic: &candidateLog{node: n}, socket: filepath.Join(n.dir, api), vsock: filepath.Join(n.dir, sock)}
 	next.client = chvClient(next.socket)
-	reused := n.vm.standby != nil
-	if reused {
-		next = n.vm.standby
-		n.vm.standby = nil
-	}
-	s := &chvSwitch{node: n, old: old, next: next, scopeCreated: reused}
+	s := &chvSwitch{node: n, old: old, next: next}
 	s.oldFS = &virtualMachine{node: n}
 	s.oldFS.useFS(n.vm)
 	s.nextFS = &virtualMachine{node: n, client: next.client, fsSocket: filepath.Join(n.dir, "standby-fs.sock"), fsGroup: filepath.Join(next.group, "virtiofs"), log: next.diagnostic}
@@ -344,16 +332,6 @@ func (s *chvSwitch) prepare(ctx context.Context, m *Manager, source, stage, fsSo
 		cmd = trustedCommand("ip", args...)
 	} else {
 		cmd = trustedCommand(m.cfg.CloudHypervisor, args...)
-	}
-	if s.next.state != nil {
-		select {
-		case <-s.next.state.done:
-			s.next.cmd, s.next.state = nil, nil
-			s.next.client.CloseIdleConnections()
-		default:
-			restorePhase(ctx, "empty VMM reused")
-			return nil
-		}
 	}
 	for _, path := range []string{s.next.socket, s.next.vsock} {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -578,38 +556,18 @@ func (s *chvSwitch) retireOld(ctx context.Context) error {
 	s.node.stateMu.Lock()
 	s.old.state.expected = true
 	s.node.stateMu.Unlock()
-	// vm.delete releases the guest and devices while retaining only an empty
-	// VMM listener. The standby never owns a live guest or a checkpoint.
-	recycled := false
-	if !s.node.vm.standbyDisabled && chvAPI(ctx, s.old.client, "vm.delete", nil) == nil {
-		if err := killGroup(ctx, s.oldFS.fsGroup); err != nil {
-			return err
-		}
-		// The node's outer cgroup still caps both generations. Only keep a
-		// lightweight standby. If it cannot fit its own cap, start afresh.
-		if err := os.WriteFile(filepath.Join(s.old.group, "memory.max"), []byte("33554432"), 0); err == nil {
-			if total := s.node.PSS(); total != nil && *total <= 45_000_000 {
-				s.old.diagnostic.park()
-				s.node.vm.standby = s.old
-				recycled = true
-			} else {
-				s.node.vm.standbyDisabled = true
-			}
-		}
+	// The checkpoint and the new generation are durable. Retire both
+	// old processes in one cgroup operation; keep no empty listener that
+	// could be killed asynchronously by its new memory cap.
+	s.old.client.CloseIdleConnections()
+	if err := killGroup(ctx, s.old.group); err != nil {
+		return err
 	}
-	if !recycled {
-		// Both the old VMM and its namespace filesystem server live under
-		// this generation. Signal them together and join both Wait calls.
-		s.old.client.CloseIdleConnections()
-		if err := killGroup(ctx, s.old.group); err != nil {
-			return err
-		}
-		for _, process := range []*sandboxProcess{s.old.state, s.oldFS.fsState} {
-			select {
-			case <-process.done:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
+	for _, process := range []*sandboxProcess{s.old.state, s.oldFS.fsState} {
+		select {
+		case <-process.done:
+		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
 	if err := retireRAM(s.old.ramFile); err != nil {

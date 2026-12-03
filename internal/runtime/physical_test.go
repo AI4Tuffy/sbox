@@ -319,7 +319,7 @@ func physicalKernelProtection(t *testing.T, node *Node, expectedKASLR string) {
 	t.Helper()
 	// Read only the x86 boot header loadflags byte. The decompressor sets bit 1
 	// when it randomizes the kernel, and the guest never emits a kernel address.
-	result := execPhysical(t, node, "kernel-protection", "/bin/sh", "-ec", `
+	result := execPhysical(t, node, "kernel-protection-"+strconv.FormatInt(time.Now().UnixNano(), 36), "/bin/sh", "-ec", `
 od -An -tu1 -j 529 -N 1 /sys/kernel/boot_params/data
 cat /sys/devices/system/cpu/vulnerabilities/spec_rstack_overflow
 `)
@@ -627,11 +627,11 @@ func savePhysicalRAMFormat(t *testing.T, m *Manager, nodes []*Node, path string,
 		t.Fatalf("checkpoint %s quiesced_fs=%t, want %t: %v", path, manifest.QuiescedFS, !legacy, err)
 	}
 	for _, n := range nodes {
-		file, err := os.Stat(filepath.Join(path, n.id, ramArchive))
+		file, err := os.Lstat(filepath.Join(path, n.id, ramArchive))
 		if legacy && !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("anonymous legacy checkpoint contains a linked RAM archive: %v", err)
 		}
-		if !legacy && (err != nil || file.Size() != guestRAMBytes) {
+		if !legacy && (err != nil || !file.Mode().IsRegular() || file.Size() != guestRAMBytes) {
 			t.Fatalf("native file-backed checkpoint needs a %d-byte XFS RAM archive: %v", guestRAMBytes, err)
 		}
 	}
@@ -678,6 +678,11 @@ func testPhysicalRAMFormats(t *testing.T) {
 			if err != nil || string(body) != branches[next].name {
 				return fmt.Errorf("mixed-format callback workspace=%q: %v", body, err)
 			}
+			probe, err := node.request(t.Context(), request{Op: "exec", ID: "candidate-workspace", TimeoutMS: 3000,
+				Argv: []string{"cat", "/workspace/checkpoint-format"}})
+			if err != nil || probe.ExitCode != 0 || probe.Head != branches[next].name {
+				return fmt.Errorf("mixed-format callback guest workspace=%+v: %v", probe, err)
+			}
 			return injected
 		})
 		if !called || !errors.Is(err, injected) || RestoreCommitted(err) {
@@ -699,9 +704,108 @@ func testPhysicalRAMFormats(t *testing.T) {
 	}
 }
 
+func testPhysicalNativeParkedGroup(t *testing.T) {
+	m, stage := requirePhysical(t)
+	if !m.canTransferFS() {
+		t.Skip("UNAVAILABLE: Cloud Hypervisor 55+ and a native-migration virtiofsd are required for the parked group")
+	}
+	m.cfg.DiskRollback, m.cfg.AnonymousRAM, m.cfg.LegacyFSSnapshots = false, false, false
+	spec := physicalSpec(t, stage, "L2", "writer")
+	writer, _ := startPhysical(t, m, spec)
+	spec.Name, spec.SourceReadOnly = "reader", true
+	reader, _ := startPhysical(t, m, spec)
+	nodes := []*Node{writer, reader}
+	setSource := func(value string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(spec.Workspace, "src", "branch"), []byte(value), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	verifySource := func(ctx context.Context, branch string) error {
+		for _, n := range nodes {
+			result, err := n.request(ctx, request{Op: "exec", ID: "parked-source", TimeoutMS: 3000,
+				Argv: []string{"/bin/sh", "-ec", `
+test "$(cat src/branch)" = "$1"
+if touch src/write-probe 2>/dev/null; then
+    rm src/write-probe
+    printf writable
+else
+    printf readonly
+fi`, "probe", branch}})
+			want := "writable"
+			if n.spec.SourceReadOnly {
+				want = "readonly"
+			}
+			if err != nil || result.ExitCode != 0 || result.Head != want {
+				return fmt.Errorf("%s source view=%+v, want %s: %v", n.spec.Name, result, want, err)
+			}
+		}
+		return nil
+	}
+	setSource("saved")
+	saved := seedPhysicalRAMBranch(t, nodes, "saved")
+	path := filepath.Join(stage, "native-group")
+	savePhysicalRAMFormat(t, m, nodes, path, false)
+	setSource("current")
+	current := seedPhysicalRAMBranch(t, nodes, "current")
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	old := make([]*chvInstance, len(nodes))
+	for i, n := range nodes {
+		old[i] = n.vm.current.Load()
+		space, err := n.stageBudget(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if space < minimumParkedBudget {
+			t.Skipf("UNAVAILABLE: %s has %d bytes of parked restore headroom, need %d", n.spec.Name, space, minimumParkedBudget)
+		}
+	}
+	injected := errors.New("reject parked native group")
+	called := false
+	err := m.RestoreWithSession(ctx, nodes, path, func() error {
+		called = true
+		for i, n := range nodes {
+			if n.vm.current.Load() == old[i] {
+				return fmt.Errorf("%s candidate did not replace the parked generation", n.spec.Name)
+			}
+			select {
+			case <-old[i].state.done:
+				return fmt.Errorf("%s original VM exited before commit", n.spec.Name)
+			default:
+			}
+		}
+		if err := verifySource(ctx, saved.name); err != nil {
+			return err
+		}
+		return injected
+	})
+	if !called || !errors.Is(err, injected) || RestoreCommitted(err) {
+		t.Fatalf("native parked group rejection did not preserve the original generation: %v", err)
+	}
+	for i, n := range nodes {
+		if n.vm.current.Load() != old[i] {
+			t.Fatalf("%s did not resume the same parked VM", n.spec.Name)
+		}
+	}
+	verifyPhysicalRAMBranch(t, nodes, current)
+	if err := verifySource(ctx, current.name); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Restore(ctx, nodes, path); err != nil {
+		t.Fatal(err)
+	}
+	verifyPhysicalRAMBranch(t, nodes, saved)
+	if err := verifySource(ctx, saved.name); err != nil {
+		t.Fatal(err)
+	}
+	t.Log("native group commit rejection resumed both parked VMs and preserved each RAM and source-write policy; later commit restored both nodes")
+}
+
 func TestPhysicalL2RAMFormats(t *testing.T) {
 	t.Run("L2", func(t *testing.T) {
 		t.Run("MixedDiskRestore", testPhysicalRAMFormats)
+		t.Run("NativeParkedGroup", testPhysicalNativeParkedGroup)
 	})
 }
 
