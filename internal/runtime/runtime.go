@@ -40,6 +40,7 @@ type Config struct {
 	HostUID, HostGID                                    int
 	BootTimeout                                         time.Duration
 	L3Debug                                             bool
+	DiskRollback                                        bool
 }
 
 func ConfigFromEnv() Config {
@@ -55,7 +56,7 @@ func ConfigFromEnv() Config {
 		TargetsCgroup: setting("SBOX_TARGETS_CGROUP", "/sys/fs/cgroup/sbox.slice/sbox-targets.slice"),
 		AgentCgroup:   setting("SBOX_AGENT_CGROUP", "/sys/fs/cgroup/sbox.slice/sbox-control.slice"),
 		XFSQuota:      setting("SBOX_XFS_QUOTA", "xfs_quota"), QuotaRegistry: setting("SBOX_QUOTA_REGISTRY", "/var/lib/sbox/project-ids"),
-		HostUID: 166000, HostGID: 166000, BootTimeout: 10 * time.Second, L3Debug: os.Getenv("SBOX_L3_GDB") == "1",
+		HostUID: 166000, HostGID: 166000, BootTimeout: 10 * time.Second, L3Debug: os.Getenv("SBOX_L3_GDB") == "1", DiskRollback: os.Getenv("SBOX_DISK_ROLLBACK") == "1",
 	}
 }
 
@@ -337,7 +338,13 @@ func (m *Manager) Start(ctx context.Context, spec NodeSpec) (*Node, error) {
 	}
 	boot, cancel := context.WithTimeout(ctx, m.cfg.BootTimeout)
 	defer cancel()
-	if err = m.attachNetwork(boot, n); err == nil {
+	if spec.Level == "L2" {
+		err = n.initVMMemoryDomain()
+	}
+	if err == nil {
+		err = m.attachNetwork(boot, n)
+	}
+	if err == nil {
 		if spec.Level == "L1" {
 			err = m.startOCI(n)
 		} else {
@@ -441,7 +448,11 @@ type sandboxProcess struct {
 }
 
 func (n *Node) start(cmd *exec.Cmd) (*sandboxProcess, error) {
-	return n.startInGroup(cmd, n.group, false)
+	group := n.group
+	if n.spec.Level == "L2" {
+		group = filepath.Join(group, "services")
+	}
+	return n.startInGroup(cmd, group, false)
 }
 
 func (n *Node) startInGroup(cmd *exec.Cmd, group string, expectedExit bool) (*sandboxProcess, error) {

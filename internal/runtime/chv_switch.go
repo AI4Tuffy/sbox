@@ -11,6 +11,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -83,12 +85,78 @@ func stageCHV(source, stage, socket, tap string) error {
 	return os.WriteFile(filepath.Join(stage, "config.json"), raw, 0600)
 }
 
+// While a replacement is tentative, keep its console and failure signals
+// independent. Only the active generation may report a fatal guest panic.
+type candidateLog struct {
+	mu      sync.Mutex
+	node    *Node
+	pending lines
+	active  bool
+}
+
+func (d *candidateLog) Write(p []byte) (int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.active {
+		return d.node.diagnostics.Write(p)
+	}
+	return d.pending.Write(p)
+}
+func (d *candidateLog) check(activate bool) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, line := range d.pending.list() {
+		if strings.Contains(line, "Kernel panic - not syncing") {
+			return errors.New("candidate guest kernel panic")
+		}
+	}
+	if activate {
+		d.active = true
+	}
+	return nil
+}
+
+// Charge both generations to the same node cap. A tighter memory.max on the
+// provisional subtree confines a target-restore OOM away from the parked RAM.
+func (n *Node) initVMMemoryDomain() error {
+	if err := os.WriteFile(filepath.Join(n.group, "cgroup.subtree_control"), []byte("+memory"), 0); err != nil {
+		return err
+	}
+	for _, sub := range []string{"services", "vm-a"} {
+		if err := os.Mkdir(filepath.Join(n.group, sub), 0755); err != nil {
+			return err
+		}
+	}
+	return os.WriteFile(filepath.Join(n.group, "vm-a", "memory.oom.group"), []byte("1"), 0)
+}
+
+func restoreHeadroom(n *Node) (int64, error) {
+	read := func(name string) (int64, error) {
+		b, e := os.ReadFile(filepath.Join(n.group, name))
+		if e != nil {
+			return 0, e
+		}
+		return strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
+	}
+	limit, err := read("memory.max")
+	if err != nil {
+		return 0, err
+	}
+	used, err := read("memory.current")
+	if err != nil {
+		return 0, err
+	}
+	// Leave headroom for existing kernel objects, the original VMM, and
+	// in-flight writeback. Below 160 MiB prefer the single-VMM disk protocol.
+	return min(int64(256<<20), limit-used-(32<<20)), nil
+}
+
 type chvSwitch struct {
-	oldFS, nextFS                                                *virtualMachine
-	node                                                         *Node
-	old, next                                                    *chvInstance
-	oldTap, nextTap                                              string
-	tapCreated, switched, detached, parked, activated, fsStarted bool
+	oldFS, nextFS                                                              *virtualMachine
+	node                                                                       *Node
+	old, next                                                                  *chvInstance
+	oldTap, nextTap                                                            string
+	tapCreated, switched, detached, parked, activated, fsStarted, scopeCreated bool
 }
 
 func newSwitch(n *Node) *chvSwitch {
@@ -97,15 +165,19 @@ func newSwitch(n *Node) *chvSwitch {
 	if filepath.Base(old.socket) == "standby.sock" {
 		api, sock = "vmm.sock", "vsock.sock"
 	}
-	next := &chvInstance{socket: filepath.Join(n.dir, api), vsock: filepath.Join(n.dir, sock)}
+	group := "vm-b"
+	if filepath.Base(old.group) == "vm-b" {
+		group = "vm-a"
+	}
+	next := &chvInstance{group: filepath.Join(n.group, group), diagnostic: &candidateLog{node: n}, socket: filepath.Join(n.dir, api), vsock: filepath.Join(n.dir, sock)}
 	next.client = chvClient(next.socket)
 	s := &chvSwitch{node: n, old: old, next: next}
 	s.oldFS = &virtualMachine{node: n}
 	s.oldFS.useFS(n.vm)
-	s.nextFS = &virtualMachine{node: n, client: next.client, fsSocket: filepath.Join(n.dir, "standby-fs.sock"), fsGroup: filepath.Join(n.group, "standby-virtiofs")}
+	s.nextFS = &virtualMachine{node: n, client: next.client, fsSocket: filepath.Join(n.dir, "standby-fs.sock"), fsGroup: filepath.Join(next.group, "virtiofs"), log: next.diagnostic}
 	if api == "vmm.sock" {
 		s.nextFS.fsSocket = filepath.Join(n.dir, "fs.sock")
-		s.nextFS.fsGroup = filepath.Join(n.group, "virtiofs")
+		s.nextFS.fsGroup = filepath.Join(next.group, "virtiofs")
 	}
 	if l := n.network; l != nil {
 		s.oldTap = l.dev
@@ -140,8 +212,8 @@ func (s *chvSwitch) prepare(ctx context.Context, m *Manager, source, stage strin
 			return err
 		}
 	}
-	cmd.Stdout, cmd.Stderr = &s.node.diagnostics, &s.node.diagnostics
-	p, err := s.node.startInGroup(cmd, s.node.group, true)
+	cmd.Stdout, cmd.Stderr = s.next.diagnostic, s.next.diagnostic
+	p, err := s.node.startInGroup(cmd, s.next.group, true)
 	if err != nil {
 		return err
 	}
@@ -215,15 +287,21 @@ func (s *chvSwitch) stopInstance(ctx context.Context, p *chvInstance) error {
 	}
 }
 
-func (s *chvSwitch) route(ctx context.Context, dev string) error {
+func (s *chvSwitch) route(ctx context.Context, dev string, enable bool) error {
 	l := s.node.network
 	if l == nil {
 		return nil
 	}
 	l.manager.netMu.Lock()
 	defer l.manager.netMu.Unlock()
+	if l.gateway != nil {
+		l.gateway.reset()
+	}
 	if l.dev == dev {
-		return l.task.in(ctx, "link", "set", dev, "up")
+		if enable {
+			return l.task.in(ctx, "link", "set", dev, "up")
+		}
+		return l.task.in(ctx, "link", "set", dev, "down")
 	}
 	old, attached := l.dev, l.attached
 	if err := l.task.in(ctx, "link", "set", old, "down"); err != nil {
@@ -248,7 +326,10 @@ func (s *chvSwitch) route(ctx context.Context, dev string) error {
 			return err
 		}
 	}
-	return l.task.in(ctx, "link", "set", dev, "up")
+	if enable {
+		return l.task.in(ctx, "link", "set", dev, "up")
+	}
+	return nil
 }
 
 func (s *chvSwitch) endCandidate(ctx context.Context) error {
@@ -270,14 +351,18 @@ func (s *chvSwitch) endCandidate(ctx context.Context) error {
 		s.node.vm.useFS(s.oldFS)
 	}
 	if s.switched {
-		if err := s.route(ctx, s.oldTap); err != nil {
+		if err := s.route(ctx, s.oldTap, true); err != nil {
 			return err
 		}
 	}
+	var err error
 	if s.tapCreated {
-		return s.node.network.task.removeLink(ctx, s.nextTap)
+		err = s.node.network.task.removeLink(ctx, s.nextTap)
 	}
-	return nil
+	if s.scopeCreated {
+		err = errors.Join(err, killGroup(ctx, s.next.group))
+	}
+	return err
 }
 
 func (s *chvSwitch) resumeOld(ctx context.Context) error {
@@ -296,29 +381,42 @@ func (s *chvSwitch) resumeOld(ctx context.Context) error {
 	return nil
 }
 
+func (s *chvSwitch) checkCandidate(arm bool) error {
+	s.node.stateMu.Lock()
+	_, vmm := s.node.processes[s.next.cmd]
+	_, fsd := s.node.processes[s.nextFS.fsCmd]
+	if vmm && fsd && arm {
+		s.next.state.expected = false
+		s.nextFS.fsState.expected = false
+	}
+	s.node.stateMu.Unlock()
+	if !vmm || !fsd {
+		return errors.New("restored VMM or filesystem server exited")
+	}
+	return s.next.diagnostic.check(arm)
+}
+
 func (s *chvSwitch) retireOld(ctx context.Context) error {
+	if err := s.checkCandidate(true); err != nil {
+		s.node.fail(err)
+		return err
+	}
 	s.oldFS.expectFilesystemExit(true)
 	if err := s.stopInstance(ctx, s.old); err != nil {
 		return err
 	}
-	if err := killGroup(ctx, s.oldFS.fsGroup); err != nil {
+	if err := killGroup(ctx, s.old.group); err != nil {
 		return err
 	}
-	// A committed candidate is now supervised as the production VMM.
-	s.node.stateMu.Lock()
-	_, alive := s.node.processes[s.next.cmd]
-	_, fsAlive := s.node.processes[s.nextFS.fsCmd]
-	alive = alive && fsAlive
-	s.nextFS.fsState.expected = false
-	s.next.state.expected = false
-	s.node.stateMu.Unlock()
-	if !alive {
-		err := errors.New("restored VMM exited during commit")
-		s.node.fail(err)
+	if err := os.WriteFile(filepath.Join(s.next.group, "memory.max"), []byte("max"), 0); err != nil {
 		return err
 	}
-	if s.node.network != nil {
-		return s.node.network.task.removeLink(ctx, s.oldTap)
+	if l := s.node.network; l != nil {
+		if err := l.task.in(ctx, "link", "set", s.nextTap, "up"); err != nil {
+			s.node.fail(err)
+			return err
+		}
+		return l.task.removeLink(ctx, s.oldTap)
 	}
 	return nil
 }
@@ -393,8 +491,10 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source strin
 			}
 		}
 		if clean != nil {
-			for _, n := range nodes {
-				n.fail(clean)
+			if !committed {
+				for _, n := range nodes {
+					n.fail(clean)
+				}
 			}
 			err = errors.Join(err, fmt.Errorf("restore cleanup retained %s and %s: %w", stage, metadata, clean))
 		} else {
@@ -403,6 +503,25 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source strin
 	}()
 	if err = os.Mkdir(files.old, 0700); err != nil {
 		return err
+	}
+	for _, s := range switches {
+		headroom, e := restoreHeadroom(s.node)
+		if e != nil {
+			return e
+		}
+		if headroom < 160<<20 {
+			return errors.New("insufficient memory to stage a second VMM")
+		}
+		if err := os.Mkdir(s.next.group, 0755); err != nil {
+			return err
+		}
+		s.scopeCreated = true
+		if err := os.WriteFile(filepath.Join(s.next.group, "memory.max"), []byte(strconv.FormatInt(headroom, 10)), 0); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(s.next.group, "memory.oom.group"), []byte("1"), 0); err != nil {
+			return err
+		}
 	}
 	err = runParallel(1+3*len(nodes), func(i int) error {
 		if i == 0 {
@@ -444,15 +563,19 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source strin
 	}
 	for _, s := range switches {
 		s.switched = true
-		if err = s.route(ctx, s.nextTap); err != nil {
+		if err = s.route(ctx, s.nextTap, false); err != nil {
 			return err
 		}
 	}
+	if err = runParallel(len(nodes), func(i int) error { return switches[i].checkCandidate(false) }); err != nil {
+		return err
+	}
 	if commit != nil {
-		if err = thaw(); err != nil {
+		err = thaw()
+		thaw = nil
+		if err != nil {
 			return err
 		}
-		thaw = nil
 		if err = commit(); err != nil {
 			return err
 		}

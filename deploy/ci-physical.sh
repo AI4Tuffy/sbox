@@ -19,8 +19,8 @@ loop_for() {
 }
 
 detach_loop() {
-    local backing=$1 expected=$2 current attempt
-    for attempt in 1 2 3 4 5; do
+    local backing=$1 expected=$2 current
+    for _ in 1 2 3 4 5; do
         current=$(loop_for "$backing") || return 1
         [[ -n $current ]] || return 0
         if [[ $current != "$expected" ]]; then
@@ -191,17 +191,23 @@ prepare_vms() {
     cp -- "$profile/vmlinux" "$work/vmlinux" || return 1
     cp -- "$profile/.config" "$evidence/l2-kernel.config" || return 1
     rm -rf -- "$profile"
-    if [[ $vsock == true ]]; then
-        mkdir -p "$baseline" || return 1
-        cp -- "$repo/deploy/guest-x86_64.defconfig" "$baseline/.config" || return 1
-        make -C "$source" O="$baseline" olddefconfig |& tee "$evidence/l3-kernel.log" || return 1
-        make -C "$source" O="$baseline" -j"$(nproc)" CFLAGS_security.o=-Wno-error=missing-prototypes \
-            CFLAGS_cpufreq.o=-Wno-error=address bzImage |& tee -a "$evidence/l3-kernel.log" || return 1
-        cp -- "$baseline/arch/x86/boot/bzImage" "$work/bzImage" || return 1
-        cp -- "$baseline/.config" "$evidence/l3-kernel.config" || return 1
-        rm -rf -- "$baseline"
+    if [[ $vsock == true ]] && ! prepare_l3_kernel "$work" "$source" "$baseline"; then
+        record_status 'L3 kernel' 'FAIL (baseline kernel provisioning)'
+        failed=true
     fi
     rm -rf -- "$source"
+}
+
+prepare_l3_kernel() {
+    local work=$1 source=$2 baseline=$3
+    mkdir -p "$baseline" || return 1
+    cp -- "$repo/deploy/guest-x86_64.defconfig" "$baseline/.config" || return 1
+    make -C "$source" O="$baseline" olddefconfig |& tee "$evidence/l3-kernel.log" || return 1
+    make -C "$source" O="$baseline" -j"$(nproc)" CFLAGS_security.o=-Wno-error=missing-prototypes \
+        CFLAGS_cpufreq.o=-Wno-error=address bzImage |& tee -a "$evidence/l3-kernel.log" || return 1
+    cp -- "$baseline/arch/x86/boot/bzImage" "$work/bzImage" || return 1
+    cp -- "$baseline/.config" "$evidence/l3-kernel.config" || return 1
+    rm -rf -- "$baseline"
 }
 
 build_dax_fixture() {
@@ -248,6 +254,38 @@ run_suite() {
     fi
 }
 
+cleanup_full() {
+    local status=$? path slice can_remove=true
+    trap - EXIT TERM INT
+    # The unique work paths remain available if errexit unwinds full.
+    for slice in "$target_slice" "$agent_slice"; do
+        if [[ -f /run/systemd/system/$slice ]]; then
+            sudo -n systemctl stop "$slice" || status=1
+            sudo -n rm -f -- "/run/systemd/system/$slice" || status=1
+        fi
+    done
+    sudo -n systemctl daemon-reload || status=1
+    if [[ $mounts == /run/sbox-qualification.* ]]; then
+        for path in "$mounts/root" "$mounts/agent" "$mounts/data"; do
+            if mountpoint -q "$path" && ! sudo -n umount "$path"; then
+                printf 'FAIL could not unmount %s; preserving its backing files\n' "$path" >&2
+                can_remove=false
+                status=1
+            fi
+        done
+    fi
+    if [[ $can_remove == true && -n $loop ]] && ! detach_loop "$stage/xfs.img" "$loop"; then
+        printf 'FAIL could not detach %s from its temporary backing file\n' "$loop" >&2
+        can_remove=false
+        status=1
+    fi
+    if [[ $can_remove == true ]]; then
+        sudo -n rm -rf -- "$stage" || status=1
+        if [[ $mounts == /run/sbox-qualification.* ]]; then sudo -n rm -rf -- "$mounts" || status=1; fi
+    fi
+    exit "$status"
+}
+
 full() {
     local kvm=$1 vsock=$2
     if [[ ${GITHUB_REF:-} != refs/heads/qualification-full || ! ${GITHUB_RUN_ID:-} =~ ^[0-9]+$ ||
@@ -255,44 +293,20 @@ full() {
         printf 'UNAVAILABLE full provisioning is reserved for the hosted qualification-full branch\n' >&2
         return 2
     fi
-    local stage loop='' failed=false unavailable=false cpus
+    local failed=false unavailable=false cpus
+    loop=''
+    mounts=''
     local terminal_ret=0
-    local target_slice="sboxqualification${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}targets.slice"
-    local agent_slice="sboxqualification${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}agent.slice"
+    target_slice="sboxqualification${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}targets.slice"
+    agent_slice="sboxqualification${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}agent.slice"
     local runtime=() packages=(crun debootstrap erofs-utils xfsprogs iproute2 nftables socat)
     stage=$(mktemp -d --tmpdir="$runner_temp" sbox-physical.XXXXXXXX)
-    cleanup_full() {
-        local status=$? path slice can_remove=true
-        trap - EXIT
-        # The cleanup function runs before returning from full, while these paths are scoped.
-        for slice in "$target_slice" "$agent_slice"; do
-            if [[ -f /run/systemd/system/$slice ]]; then
-                sudo -n systemctl stop "$slice" || status=1
-                sudo -n rm -f -- "/run/systemd/system/$slice" || status=1
-            fi
-        done
-        sudo -n systemctl daemon-reload || status=1
-        for path in "$stage/root" "$stage/agent" "$stage/data"; do
-            if mountpoint -q "$path"; then
-                if ! sudo -n umount "$path"; then
-                    printf 'FAIL could not unmount %s; preserving its backing files\n' "$path" >&2
-                    can_remove=false
-                    status=1
-                fi
-            fi
-        done
-        if [[ $can_remove == true && -n $loop ]] && ! detach_loop "$stage/xfs.img" "$loop"; then
-            printf 'FAIL could not detach %s from its temporary backing file\n' "$loop" >&2
-            can_remove=false
-            status=1
-        fi
-        if [[ $can_remove == true ]]; then sudo -n rm -rf -- "$stage" || status=1; fi
-        exit "$status"
-    }
     trap cleanup_full EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
     printf 'Qualification commit: %s\n' "$(git -C "$repo" rev-parse HEAD)"
     if [[ $kvm == true ]]; then
-        packages+=(bc bison flex libelf-dev libssl-dev libseccomp-dev pkg-config)
+        packages+=(bc bison flex libelf-dev libssl-dev libseccomp-dev libcap-ng-dev pkg-config)
         if [[ $vsock == true ]]; then packages+=(qemu-system-x86); fi
     fi
     sudo -n apt-get update
@@ -300,35 +314,39 @@ full() {
     rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target x86_64-unknown-linux-musl
     rustc --version
     go version
-    mkdir -p "$stage/bin" "$stage/tmp" "$stage/root" "$stage/agent" "$stage/data"
+    mkdir -p "$stage/bin" "$stage/tmp"
+    mounts=$(sudo -n mktemp --directory --tmpdir=/run sbox-qualification.XXXXXXXX)
+    sudo -n chmod 0755 "$mounts"
+    sudo -n install -d -m 0755 "$mounts/bin" "$mounts/root" "$mounts/agent" "$mounts/data"
     cd -- "$repo"
     make guest
     CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags '-s -w' -o "$stage/bin/sbx" ./cmd/sbx
+    sudo -n install -m 0755 "$repo/bin/sbox-guest" "$stage/bin/sbx" "$mounts/bin/"
     go test -tags sbox_hardware -c -o "$stage/runtime.test" ./internal/runtime
     sudo -n debootstrap --arch=amd64 --variant=minbase --include=curl,iputils-ping,python3,util-linux \
         noble "$stage/root-source" https://archive.ubuntu.com/ubuntu
-    sudo -n chroot "$stage/root-source" dpkg-query -W > "$evidence/rootfs-packages.txt"
+    sudo -n chroot "$stage/root-source" dpkg-query -W | tee "$evidence/rootfs-packages.txt" >/dev/null
     sudo -n env TMPDIR="$stage/tmp" deploy/build-image.sh base "$stage/root-source" "$stage/base.erofs" "$repo/bin/sbox-guest"
     sudo -n env TMPDIR="$stage/tmp" deploy/build-image.sh agent "$stage/root-source" "$stage/agent.erofs" "$repo/bin/sbox-guest"
     sudo -n rm -rf -- "$stage/root-source"
-    sudo -n mount -t erofs -o loop,ro "$stage/base.erofs" "$stage/root"
-    sudo -n mount -t erofs -o loop,ro "$stage/agent.erofs" "$stage/agent"
+    sudo -n mount -t erofs -o loop,ro "$stage/base.erofs" "$mounts/root"
+    sudo -n mount -t erofs -o loop,ro "$stage/agent.erofs" "$mounts/agent"
     truncate -s 7G "$stage/xfs.img"
     loop=$(sudo -n losetup --find --show "$stage/xfs.img")
     [[ $(loop_for "$stage/xfs.img") == "$loop" ]] || { printf 'Temporary XFS loop association changed\n' >&2; exit 1; }
     sudo -n mkfs.xfs -m reflink=1 "$loop"
-    sudo -n mount -t xfs -o prjquota "$loop" "$stage/data"
-    sudo -n touch "$stage/data/ref-source"
-    sudo -n cp --reflink=always "$stage/data/ref-source" "$stage/data/ref-copy"
-    sudo -n rm -f -- "$stage/data/ref-source" "$stage/data/ref-copy"
-    sudo -n xfs_info "$stage/data"
-    findmnt -n -o SOURCE,FSTYPE,OPTIONS -T "$stage/data"
+    sudo -n mount -t xfs -o prjquota "$loop" "$mounts/data"
+    sudo -n dd if=/dev/zero "of=$mounts/data/ref-source" bs=4096 count=1 status=none
+    sudo -n cp --reflink=always "$mounts/data/ref-source" "$mounts/data/ref-copy"
+    sudo -n rm -f -- "$mounts/data/ref-source" "$mounts/data/ref-copy"
+    sudo -n xfs_info "$mounts/data"
+    findmnt -n -o SOURCE,FSTYPE,OPTIONS -T "$mounts/data"
     cpus=$(python3 -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
     if [[ $cpus != *' '* ]]; then printf 'UNAVAILABLE two eligible cores are required\n' >&2; exit 2; fi
     make_slice "$agent_slice" "${cpus% *}"
     make_slice "$target_slice" "${cpus#* }"
-    runtime=("SBOX_HARDWARE_DIR=$stage/data" "SBOX_ROOTFS=$stage/root" "SBOX_AGENT_ROOTFS=$stage/agent"
-        "SBOX_GUEST=$repo/bin/sbox-guest" "SBOX_SBX=$stage/bin/sbx" "SBOX_BASE_IMAGE=$stage/base.erofs"
+    runtime=("SBOX_HARDWARE_DIR=$mounts/data" "SBOX_ROOTFS=$mounts/root" "SBOX_AGENT_ROOTFS=$mounts/agent"
+        "SBOX_GUEST=$mounts/bin/sbox-guest" "SBOX_SBX=$mounts/bin/sbx" "SBOX_BASE_IMAGE=$stage/base.erofs"
         "SBOX_TARGETS_CGROUP=/sys/fs/cgroup/$target_slice" "SBOX_AGENT_CGROUP=/sys/fs/cgroup/$agent_slice"
         "SBOX_CLOUD_HYPERVISOR=$stage/bin/cloud-hypervisor" "SBOX_VIRTIOFSD=$stage/bin/virtiofsd"
         "SBOX_KERNEL=$stage/vmlinux" "SBOX_L3_KERNEL=$stage/bzImage" SBOX_NETWORK_ENABLED=1)

@@ -250,7 +250,7 @@ func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
 			t.Error("L2 idle PSS threshold exceeded")
 		}
 	})
-	if r := execPhysical(t, n, "initial", "/bin/sh", "-c", "printf snapshot > checkpoint.txt"); r.ExitCode != 0 {
+	if r := execPhysical(t, n, "initial", "/bin/sh", "-c", "printf snapshot > checkpoint.txt && printf :ram-snapshot > /tmp/ram-marker"); r.ExitCode != 0 {
 		t.Fatal(r)
 	}
 	path := filepath.Join(stage, "snapshot")
@@ -260,7 +260,7 @@ func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
 		t.Fatal(err)
 	}
 	t.Run("RollbackSessionFailure", func(t *testing.T) {
-		r := execPhysical(t, n, "rollback-input", "/bin/sh", "-c", "printf original > checkpoint.txt")
+		r := execPhysical(t, n, "rollback-input", "/bin/sh", "-c", "printf original > checkpoint.txt && printf :ram-original > /tmp/ram-marker")
 		if r.ExitCode != 0 {
 			t.Fatal(r)
 		}
@@ -282,13 +282,13 @@ func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
 		if !called || !errors.Is(err, injected) || RestoreCommitted(err) {
 			t.Fatalf("failed callback must leave restore uncommitted: %v", err)
 		}
-		if r := execPhysical(t, n, "rollback-output", "cat", "checkpoint.txt"); r.ExitCode != 0 || r.Head != "original" {
+		if r := execPhysical(t, n, "rollback-output", "cat", "checkpoint.txt", "/tmp/ram-marker"); r.ExitCode != 0 || r.Head != "original:ram-original" {
 			t.Fatalf("failed callback did not restore original workspace: %+v", r)
 		}
 	})
 	samples = nil
 	for i := 0; i < 20; i++ {
-		if r := execPhysical(t, n, fmt.Sprintf("change-%d", i), "/bin/sh", "-c", "printf changed > checkpoint.txt"); r.ExitCode != 0 {
+		if r := execPhysical(t, n, fmt.Sprintf("change-%d", i), "/bin/sh", "-c", "printf changed > checkpoint.txt && printf :ram-modified > /tmp/ram-marker"); r.ExitCode != 0 {
 			t.Fatal(r)
 		}
 		start := time.Now()
@@ -299,7 +299,7 @@ func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if r := execPhysical(t, n, fmt.Sprintf("after-%d", i), "cat", "checkpoint.txt"); r.ExitCode != 0 || r.Head != "snapshot" {
+		if r := execPhysical(t, n, fmt.Sprintf("after-%d", i), "cat", "checkpoint.txt", "/tmp/ram-marker"); r.ExitCode != 0 || r.Head != "snapshot:ram-snapshot" {
 			t.Fatalf("restore filesystem mismatch: %+v", r)
 		}
 	}

@@ -23,6 +23,8 @@ import (
 )
 
 type chvInstance struct {
+	group         string
+	diagnostic    *candidateLog
 	socket, vsock string
 	client        *http.Client
 	cmd           *exec.Cmd
@@ -34,6 +36,7 @@ func chvClient(socket string) *http.Client {
 }
 
 type virtualMachine struct {
+	log              io.Writer
 	current          atomic.Pointer[chvInstance]
 	node             *Node
 	socket, fsSocket string
@@ -70,6 +73,11 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 		return errors.New("guest context IDs exhausted")
 	}
 	vm := &virtualMachine{node: n, socket: filepath.Join(n.dir, "vmm.sock"), fsSocket: filepath.Join(n.dir, "fs.sock"), fsGroup: filepath.Join(n.group, "virtiofs")}
+	primaryGroup := n.group
+	if n.spec.Level == "L2" {
+		primaryGroup = filepath.Join(n.group, "vm-a")
+		vm.fsGroup = filepath.Join(primaryGroup, "virtiofs")
+	}
 	n.vm = vm
 	n.diagnostics.onPanic = func() { n.fail(errors.New("guest kernel panicked")) }
 	if err := m.startFilesystem(ctx, vm, false); err != nil {
@@ -93,7 +101,7 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 	if n.spec.Level == "L2" {
 		vhost := filepath.Join(n.dir, "vsock.sock")
 		vm.client = chvClient(vm.socket)
-		vm.current.Store(&chvInstance{socket: vm.socket, vsock: vhost, client: vm.client})
+		vm.current.Store(&chvInstance{group: primaryGroup, socket: vm.socket, vsock: vhost, client: vm.client})
 		n.transport = func(ctx context.Context) (net.Conn, error) { return dialCHV(vm.current.Load().vsock)(ctx) }
 		args := []string{"--api-socket", "path=" + vm.socket, "--kernel", c.Kernel, "--cmdline", cmdline,
 			"--cpus", "boot=1", "--memory", "size=128M,shared=on,thp=off", "--serial", "tty", "--console", "off",
@@ -160,7 +168,7 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 		}
 	}
 	cmd.Stdout, cmd.Stderr = &n.diagnostics, &n.diagnostics
-	state, err := n.start(cmd)
+	state, err := n.startInGroup(cmd, primaryGroup, false)
 	if cur := vm.current.Load(); err == nil && cur != nil {
 		cur.cmd = cmd
 		cur.state = state
@@ -198,7 +206,11 @@ func (m *Manager) startFilesystem(ctx context.Context, vm *virtualMachine, expec
 		cmd = trustedCommand("unshare", args...)
 	}
 
-	cmd.Stdout, cmd.Stderr = &vm.node.diagnostics, &vm.node.diagnostics
+	output := vm.log
+	if output == nil {
+		output = &vm.node.diagnostics
+	}
+	cmd.Stdout, cmd.Stderr = output, output
 	state, err := vm.node.startInGroup(cmd, vm.fsGroup, expectedExit)
 	if err != nil {
 		return err
