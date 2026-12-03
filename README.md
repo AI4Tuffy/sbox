@@ -43,6 +43,8 @@ export SBOX_ADMIN_TOKEN="$(cat state/admin-token)"
 
 ## 复验
 
+PVE 部署的 16 项门槛、真实模型 token 限额和当前发布阻断见[阶段验收报告](verification/STAGE-2.md)。
+
 ```bash
 npm --prefix web exec -- playwright install chromium
 scripts/verify_acceptance.sh --portable

@@ -1,0 +1,532 @@
+=== Deployed release ===
+3f8d2b72974c40335fa19858062e3b34cf7daef2
+enabled
+active
+6a2b5a218cf37f693139453a4730281e0235a2d324e023654a22b358e95c6292  /proc/221046/exe
+6a2b5a218cf37f693139453a4730281e0235a2d324e023654a22b358e95c6292  /opt/sbox/bin/sboxd
+6a2b5a218cf37f693139453a4730281e0235a2d324e023654a22b358e95c6292  bin/sboxd
+8d4706b9c8813b62f0a3c24e11852f0e7e7be7b6b602949ece0401aaffc334e0  /opt/sbox/kernels/6.8.12-sbox/vmlinux
+43a1560df5fd1fee92684af95e0832a4fac8a1024b3f4c3a494d1641c1698e7f  /opt/sbox/kernels/6.8.12-sbox/bzImage
+e5c76b58cc858c71bf095cf65f533d273e2feebc275cf2f9f34d063d23078ba2  deploy/guest-x86_64.defconfig
+journal_mode wal integrity_check ok
+provider temporary drop-in removed True
+=== qualified.log ===
+npm --prefix web ci
+
+added 102 packages, and audited 109 packages in 5s
+
+17 packages are looking for funding
+  run `npm fund` for details
+
+found 0 vulnerabilities
+npm --prefix web run typecheck
+
+> typecheck
+> tsc --noEmit
+
+npm --prefix web run build
+
+> build
+> vite build
+
+vite v6.4.6 building for production...
+transforming...
+✓ 1622 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                                                     0.44 kB │ gzip:   0.28 kB
+dist/assets/jetbrains-mono-vietnamese-wght-normal-Bt-aOZkq.woff2    7.50 kB
+dist/assets/jetbrains-mono-greek-wght-normal-Bw9x6K1M.woff2         9.00 kB
+dist/assets/inter-vietnamese-wght-normal-CBcvBZtf.woff2            10.25 kB
+dist/assets/inter-greek-ext-wght-normal-DlzME5K_.woff2             11.23 kB
+dist/assets/jetbrains-mono-cyrillic-wght-normal-D73BlboJ.woff2     12.11 kB
+dist/assets/jetbrains-mono-latin-ext-wght-normal-DBQx-q_a.woff2    15.20 kB
+dist/assets/inter-cyrillic-wght-normal-DqGufNeO.woff2              18.75 kB
+dist/assets/inter-greek-wght-normal-CkhJZR-_.woff2                 19.00 kB
+dist/assets/inter-cyrillic-ext-wght-normal-BOeWTOD4.woff2          25.96 kB
+dist/assets/jetbrains-mono-latin-wght-normal-B9CIFXIH.woff2        40.40 kB
+dist/assets/inter-latin-wght-normal-Dx4kXJAl.woff2                 48.26 kB
+dist/assets/inter-latin-ext-wght-normal-DO1Apj_S.woff2             85.07 kB
+dist/assets/Terminal-LZoznX6r.css                                   4.08 kB │ gzip:   1.67 kB
+dist/assets/index-BDzJXPMQ.css                                     36.07 kB │ gzip:  10.07 kB
+dist/assets/index-CoYXu1TU.js                                     438.17 kB │ gzip: 140.52 kB
+dist/assets/Terminal-CiXPe6c_.js                                  490.24 kB │ gzip: 123.05 kB
+✓ built in 5.27s
+mkdir -p bin
+cc -std=gnu11 -O2 -Wall -Wextra -Werror -pthread -static -s cmd/sbox-guest/main.c -o bin/sbox-guest
+mkdir -p bin
+CGO_ENABLED=1 go build -trimpath -buildvcs=false -tags 'sqlite_omit_load_extension netgo osusergo' -ldflags '-s -w -linkmode external -extldflags -static' -o bin/sboxd ./cmd/sboxd
+CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags '-s -w' -o bin/sbx ./cmd/sbx
+CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags '-s -w' -o bin/sbox-mcp ./cmd/sbox-mcp
+
+$ go test -race -count=1 ./...
+ok  	sbox/cmd/sbox-mcp	1.028s
+?   	sbox/cmd/sboxd	[no test files]
+?   	sbox/cmd/sbx	[no test files]
+ok  	sbox/internal/agent	1.038s
+ok  	sbox/internal/control	1.190s
+ok  	sbox/internal/egress	1.026s
+ok  	sbox/internal/proxy	1.376s
+ok  	sbox/internal/runtime	1.032s
+ok  	sbox/internal/state	1.320s
+?   	sbox/web	[no test files]
+
+$ go vet ./...
+
+$ go test -v -count=1 -run Test\(ExplicitFreeTariff\|StreamBudgetPrefixAndCredentialBoundary\)\$ ./internal/proxy
+=== RUN   TestExplicitFreeTariff
+    proxy_test.go:55: limit=42 confirmed=40 reserved=0 next_http=429 pauses=1
+--- PASS: TestExplicitFreeTariff (0.03s)
+=== RUN   TestStreamBudgetPrefixAndCredentialBoundary
+    proxy_test.go:100: budget=$0.05 upstream_calls=5 accounted=$0.040 next_http=429 pauses=1
+--- PASS: TestStreamBudgetPrefixAndCredentialBoundary (0.04s)
+PASS
+ok  	sbox/internal/proxy	0.084s
+sboxd 12435928 bytes
+bin/sboxd: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, BuildID[sha1]=49102599dfff7c80e661a3ac50aa616974350ba8, for GNU/Linux 3.2.0, stripped
+	not a dynamic executable
+sbox-guest 867304 bytes
+bin/sbox-guest: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, BuildID[sha1]=8391b7b1b45604a0b7e1c3772c7125c49d0f67ee, for GNU/Linux 3.2.0, stripped
+	not a dynamic executable
+sbx 3141792 bytes
+bin/sbx: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, Go BuildID=7fLqcr5TqCs2IjFCcNcw/3p0jj8BYnKxWIAl-zEN7/jlUud4taXuZDC6d5FSEh/wM5zocuHe3UVF6ABencQ, BuildID[sha1]=01e10d939d1e4fec9afdfa7383220ec382952fa3, stripped
+	not a dynamic executable
+sbox-mcp 6942880 bytes
+bin/sbox-mcp: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, Go BuildID=df9LBWCef66yz-AUlLpp/XS8jJNsrEI7q_eg-GpwM/58V5IGhrXB2ldl07VcWW/duMxGrkAFaIrtutA6JVx, BuildID[sha1]=51122fed68a305e8523ad5051fa45318385c02e3, stripped
+	not a dynamic executable
+
+$ python3 cmd/sbox-guest/testdata/verify.py
+PASS Unix listener framing and Unicode arguments
+PASS 130000-byte full log and 8192/24576-byte preview
+PASS timeout and descendant cancellation, guest-only p95 0.80 ms (24 samples)
+PASS cancel-before-exec race
+PASS binary PTY input and output
+PASS symlink target stayed outside the log sink
+
+$ scripts/verify-pi.py
+PASS Pi 0.73.1 get_state
+PASS Pi 0.73.1 get_fork_messages
+PASS Pi 0.73.1 abort
+PASS Pi 0.73.1 abort_bash
+PASS Pi 0.73.1 restored JSONL, independent clone, fork and parent conversation
+
+$ scripts/verify-claude.py
+PASS 2.1.335 (Claude Code) stream-json initialize
+PASS 2.1.335 (Claude Code) stream-json interrupt
+
+$ scripts/verify-cloud.py
+=== RUN   TestCloudCascade
+    cloud_test.go:217: real Pi + REST + Supervisor + guest namespace: n=24 interrupt P95=13.882728ms; budget 429 -> PAUSED and descendant reaped; TLS fixture calls=25
+--- PASS: TestCloudCascade (1.99s)
+PASS
+
+$ python3 scripts/verify-daemon.py
+PASS unloaded sboxd RSS=11153408 bytes
+MEASURE unloaded task-list API P99=0.823 ms (100 calls)
+PASS eight-tool MCP discovery and task creation via running daemon
+PASS real daemon and Chromium traversed 129 persisted Pi-format entries across two pages
+PASS embedded workbench, HttpOnly login/logout, task creation, persisted selection, live replay, and fail-closed terminal
+
+$ npm --prefix web run verify
+
+> verify
+> node scripts/verify.mjs
+
+PASS disconnected full staging buffer resumed with contiguous 128-event REST pages
+PASS Chromium 1440×900 visual states 8/8, cold-start, keyboard, log byte ranges, persistent terminal, virtualization, and scroll latch
+{
+  "browser": "159.0.8154.6",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "workload": {
+    "logLines": 1420,
+    "tokens": 568,
+    "telemetry": 8,
+    "elapsedMs": 7002.558496
+  },
+  "frames": 421,
+  "fps": 60.0026229718042,
+  "frameP95Ms": 16.700000000000728,
+  "maxFrameMs": 16.80000000000109,
+  "interruptedFrames": [],
+  "interactions": [
+    {
+      "atMs": 787.7940000001854,
+      "type": "click"
+    },
+    {
+      "atMs": 838.4939999994403,
+      "type": "wheel"
+    },
+    {
+      "atMs": 923.8939999998129,
+      "type": "click"
+    },
+    {
+      "atMs": 930.4939999994403,
+      "type": "keydown",
+      "key": "Alt"
+    },
+    {
+      "atMs": 931.4939999994403,
+      "type": "keydown",
+      "key": "2"
+    },
+    {
+      "atMs": 1297.3939999998129,
+      "type": "keydown",
+      "key": "Alt"
+    },
+    {
+      "atMs": 1298.3939999998129,
+      "type": "keydown",
+      "key": "3"
+    },
+    {
+      "atMs": 1662.1939999996266,
+      "type": "keydown",
+      "key": "Alt"
+    },
+    {
+      "atMs": 1663.0939999999991,
+      "type": "keydown",
+      "key": "1"
+    }
+  ],
+  "longTaskCount": 0,
+  "maxLongTaskMs": 0,
+  "cls": 0,
+  "shiftSources": [],
+  "slowRendering": [],
+  "observedRates": {
+    "logLinesPerSecond": 202.78302577709735,
+    "tokensPerSecond": 81.11321031083894,
+    "telemetryPerSecond": 1.142439581842802
+  },
+  "gates": {
+    "fps": true,
+    "longTasks": true,
+    "cls": true
+  },
+  "screenshots": [
+    "01-initial",
+    "02-streaming",
+    "03-exec-expanded",
+    "04-terminal-webgl",
+    "05-timeline-restore",
+    "06-interrupt",
+    "07-budget-cap",
+    "08-configuration"
+  ]
+}
+PASS xterm Canvas fallback with WebGL disabled
+
+$ env SBOX_REPLAY_OUTPUT=/var/log/sbox-stage2/qualified-ui SBOX_VERIFY_DIST=/opt/sbox-src/web/dist node web/scripts/replay-verify.mjs
+PASS 4 MiB UTF-8 staging cap, short pages with Has-More, lone oversized record, and exact terminal page
+{
+  "browser": "159.0.8154.6",
+  "backlog": {
+    "start": 1,
+    "end": 156
+  },
+  "saturated": 1,
+  "pages": [
+    {
+      "cursor": 22,
+      "count": 2,
+      "bytes": 396285,
+      "hasMore": true
+    },
+    {
+      "cursor": 24,
+      "count": 2,
+      "bytes": 396285,
+      "hasMore": true
+    },
+    {
+      "cursor": 26,
+      "count": 1,
+      "bytes": 198143,
+      "hasMore": true
+    },
+    {
+      "cursor": 27,
+      "count": 1,
+      "bytes": 4500144,
+      "hasMore": true
+    },
+    {
+      "cursor": 28,
+      "count": 128,
+      "bytes": 16588,
+      "hasMore": false
+    }
+  ]
+}
+
+$ env SBOX_HISTORY_OUTPUT=/var/log/sbox-stage2/qualified-ui node web/scripts/history-verify.mjs
+{
+  "browser": "159.0.8154.6",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "nativeEntries": 8192,
+  "snapshots": 512,
+  "pages": 64,
+  "finalMounted": 22,
+  "maximumRows": 28,
+  "scrollHeight": 327680,
+  "measuredPageActions": 62,
+  "session": {
+    "entries": 8192,
+    "replayElapsedMs": 3700.6786919999995,
+    "mountedAtHead": 19,
+    "mountedAtTail": 19
+  },
+  "medianPageActionMs": 147.46321200000057,
+  "p95PageActionMs": 160.49392499999976,
+  "checks": [
+    "retry cursor",
+    "DOM bound",
+    "keyboard focus",
+    "tab retention",
+    "deep link",
+    "back navigation",
+    "reload restoration",
+    "bounded snapshot picker",
+    "stale request isolation",
+    "unknown task"
+  ]
+}
+
+$ deploy/verify-physical.sh
+=== RUN   TestPhysical
+=== RUN   TestPhysical/L1
+    physical_test.go:165: L1 cold guest-ready P95=26.15056ms, n=20, limit=60ms
+    physical_test.go:230: L1 guest interrupt P95=744.39µs, n=24, limit=50ms
+=== RUN   TestPhysical/L2
+    physical_test.go:241: L2 cold heartbeat P95=466.331607ms, n=20, limit=200ms
+    physical_test.go:241: L2 cold heartbeat threshold exceeded
+=== RUN   TestPhysical/L2/IdlePSS
+    physical_test.go:248: L2 idle VMM and filesystem PSS=43016192 bytes
+=== RUN   TestPhysical/L2/RollbackSessionFailure
+=== NAME  TestPhysical/L2
+    physical_test.go:306: L2 reflink, VM-memory restore and virtiofs reattachment P95=166.897943ms, n=20, limit=80ms
+    physical_test.go:306: L2 reflink, VM-memory restore and virtiofs reattachment threshold exceeded
+=== RUN   TestPhysical/DAX
+    physical_test.go:361: 5 L2 readers of 1 GiB, peak host MemAvailable decrease=27017216 bytes
+=== RUN   TestPhysical/L3RuntimeImage
+    physical_test.go:404: 20 L3 cold boots with the 1 GiB runtime image reached Guest exec
+--- FAIL: TestPhysical (42.20s)
+    --- PASS: TestPhysical/L1 (0.68s)
+    --- FAIL: TestPhysical/L2 (14.17s)
+        --- PASS: TestPhysical/L2/IdlePSS (0.00s)
+        --- PASS: TestPhysical/L2/RollbackSessionFailure (0.35s)
+    --- PASS: TestPhysical/DAX (8.44s)
+    --- PASS: TestPhysical/L3RuntimeImage (18.91s)
+=== RUN   TestPhysicalNetworkBoundaries
+    physical_test.go:457: mesh peer HTTP succeeded; conntrack count 0 -> 0
+--- PASS: TestPhysicalNetworkBoundaries (4.38s)
+=== RUN   TestPhysicalVirtiofsWorkspace
+=== RUN   TestPhysicalVirtiofsWorkspace/L2
+=== RUN   TestPhysicalVirtiofsWorkspace/L3
+--- PASS: TestPhysicalVirtiofsWorkspace (1.34s)
+    --- PASS: TestPhysicalVirtiofsWorkspace/L2 (0.53s)
+    --- PASS: TestPhysicalVirtiofsWorkspace/L3 (0.80s)
+=== RUN   TestPhysicalCredentialCanary
+=== RUN   TestPhysicalCredentialCanary/L1
+    physical_test.go:538: L1 compute {"files_read": 8446, "unreadable_or_exited": 13, "credential_matches": 0}
+    physical_test.go:558: Agent Box {"files_read": 28093, "unreadable_or_exited": 12, "credential_matches": 0}
+=== RUN   TestPhysicalCredentialCanary/L2
+    physical_test.go:538: L2 compute {"files_read": 8476, "unreadable_or_exited": 43, "credential_matches": 0}
+=== RUN   TestPhysicalCredentialCanary/L3
+    physical_test.go:538: L3 compute {"files_read": 8476, "unreadable_or_exited": 43, "credential_matches": 0}
+--- PASS: TestPhysicalCredentialCanary (11.19s)
+    --- PASS: TestPhysicalCredentialCanary/L1 (2.91s)
+    --- PASS: TestPhysicalCredentialCanary/L2 (3.65s)
+    --- PASS: TestPhysicalCredentialCanary/L3 (4.63s)
+FAIL
+FAIL	sbox/internal/runtime	59.109s
+FAIL
+
+$ python3 scripts/verify-task-workloads.py
+MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=21.675 ms
+PASS token limit=1024000, confirmed=40960, remaining reservation=0, guest exit=137, replenished=IDLE
+MEASURE observing the target resource-limit window for 10 s
+MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 1); peak RAM changes (%) [0.0, 1.9525382997897267]; CPU changes (percentage points) [0.008673935732546021, 0.01800632600727972]
+MEASURE agent baseline=124583936 bytes, window memory.stat deltas={'anon': 0, 'file': 0, 'kernel': 0}
+MEASURE control baseline=13635584 bytes, window memory.stat deltas={'anon': -303104, 'file': 0, 'kernel': 0}
+MEASURE 924 API calls, P99=1.182 ms, RX=18870 PPS, CPU/quota=1.000
+UNAVAILABLE prescribed traffic or compute load did not occur
+------------------------------------------------------------
+Client connecting to 10.82.0.3, UDP port 5001
+Sending 64 byte datagrams, IPG target: 6.25 us (kalman adjust)
+UDP buffer size:  208 KByte (default)
+------------------------------------------------------------
+[  3] local 10.82.0.2 port 59868 connected with 10.82.0.3 port 5001
+[  2] local 10.82.0.2 port 37414 connected with 10.82.0.3 port 5001
+[  1] local 10.82.0.2 port 57148 connected with 10.82.0.3 port 5001
+[  4] local 10.82.0.2 port 43054 connected with 10.82.0.3 port 5001
+[ ID] Interval       Transfer     Bandwidth
+[  1] 0.0000-15.0000 sec  4.35 MBytes  2.43 Mbits/sec
+[  1] Sent 71310 datagrams
+[  3] 0.0000-15.0194 sec  4.32 MBytes  2.42 Mbits/sec
+[  3] Sent 70847 datagrams
+[  2] 0.0000-15.0128 sec  4.32 MBytes  2.41 Mbits/sec
+[  2] Sent 70761 datagrams
+[  4] 0.0000-15.0062 sec  4.33 MBytes  2.42 Mbits/sec
+[  4] Sent 70926 datagrams
+[SUM] 0.0000-15.0063 sec  17.3 MBytes  9.68 Mbits/sec
+[SUM-4] Sent 283844 datagrams
+[  2] Server Report:
+[ ID] Interval       Transfer     Bandwidth        Jitter   Lost/Total Datagrams
+[  2] 0.0000-15.0267 sec  4.32 MBytes  2.41 Mbits/sec   0.413 ms 22/70760 (0.031%)
+[  2] 0.0000-15.0267 sec  24 datagrams received out-of-order
+[  1] Server Report:
+[  1] 0.0000-15.0266 sec  4.35 MBytes  2.43 Mbits/sec   0.410 ms 0/71309 (0%)
+[  1] 0.0000-15.0266 sec  66 datagrams received out-of-order
+[  3] Server Report:
+[  3] 0.0000-15.0265 sec  4.32 MBytes  2.41 Mbits/sec   0.413 ms 90/70846 (0.13%)
+[  4] Server Report:
+[  4] 0.0000-15.0264 sec  4.33 MBytes  2.41 Mbits/sec   0.412 ms 53/70925 (0.075%)
+[  4] 0.0000-15.0264 sec  17 datagrams received out-of-order
+
+MEASURE observing the target resource-limit window for 10 s
+MEASURE OOM-kill/PID-limit counters (18, 0) -> (22, 0); peak RAM changes (%) [0.015566625155666251, 2.780269058295964]; CPU changes (percentage points) [0.01517801121958204, 0.10409870875152905]
+MEASURE agent baseline=78938112 bytes, window memory.stat deltas={'anon': 12288, 'file': 0, 'kernel': 0}
+MEASURE control baseline=13701120 bytes, window memory.stat deltas={'anon': 135168, 'file': -12288, 'kernel': -241664}
+MEASURE after OOM: worker=FAILED, peer exec=0, task=RUNNING
+FAIL one or more gates
+=== qualified.exit ===
+1
+=== real-token.json ===
+{
+  "first_turn": {
+    "state": "IDLE",
+    "token_limit": 60000,
+    "used_tokens": 1510
+  },
+  "model": "hy4flash-free",
+  "provider_usage": {
+    "input": 1470,
+    "output": 40,
+    "cacheRead": 0,
+    "cacheWrite": 0,
+    "totalTokens": 1510
+  },
+  "answer_received": true,
+  "quota_denial": {
+    "state": "PAUSED",
+    "token_limit": 1511,
+    "used_tokens": 1510
+  },
+  "after_service_restart": {
+    "state": "IDLE",
+    "token_limit": 60000,
+    "used_tokens": 1510
+  }
+}
+=== external-network.log ===
+tcpdump: listening on tap120i0, link-type EN10MB (Ethernet), snapshot length 262144 bytes
+tcpdump: listening on enp3s0f0, link-type EN10MB (Ethernet), snapshot length 262144 bytes
+ARMED
+=== RUN   TestPhysicalNetworkBoundaries
+    physical_test.go:457: mesh peer HTTP succeeded; conntrack count 0 -> 0
+--- PASS: TestPhysicalNetworkBoundaries (4.51s)
+PASS
+ok  	sbox/internal/runtime	4.519s
+
+tap120i0 0 packets captured
+0 packets received by filter
+0 packets dropped by kernel
+
+enp3s0f0 0 packets captured
+0 packets received by filter
+0 packets dropped by kernel
+
+=== inodes.log ===
+=== RUN   TestPhysicalInodeQuota
+    physical_test.go:548: L1 249994 empty files, errno=28; XFS project inodes=250000 hard=250000
+--- PASS: TestPhysicalInodeQuota (15.59s)
+PASS
+ok  	sbox/internal/runtime	15.599s
+=== restore-stages.log ===
+=== RUN   TestDiagnosticStages
+    diag_stage_test.go:5: boot 394.666819ms
+    diag_stage_test.go:6: 0
+TIMING vmm vm.remove-device 969.688µs
+TIMING vmm vm.pause 2.045437ms
+TIMING vmm vm.snapshot 26.419794ms
+TIMING vmm vm.resume 1.638659ms
+TIMING vmm vm.add-fs 1.353887ms
+TIMING vmm vm.remove-device 463.955µs
+TIMING vmm vm.pause 1.581275ms
+TIMING vmm vm.snapshot 25.712742ms
+TIMING vmm vm.resume 1.634232ms
+TIMING vmm vm.delete 25.383694ms
+TIMING vmm vm.restore 39.519516ms
+TIMING vmm vm.resume 1.611314ms
+TIMING vmm vm.add-fs 1.038315ms
+--- PASS: TestDiagnosticStages (0.73s)
+PASS
+ok  	sbox/internal/runtime	0.737s
+=== Browser summary ===
+{
+  "browser": "159.0.8154.6",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "fps": 60.0026229718042,
+  "frameP95Ms": 16.700000000000728,
+  "longTaskCount": 0,
+  "cls": 0,
+  "workload": {
+    "logLines": 1420,
+    "tokens": 568,
+    "telemetry": 8,
+    "elapsedMs": 7002.558496
+  },
+  "observedRates": {
+    "logLinesPerSecond": 202.78302577709735,
+    "tokensPerSecond": 81.11321031083894,
+    "telemetryPerSecond": 1.142439581842802
+  },
+  "gates": {
+    "fps": true,
+    "longTasks": true,
+    "cls": true
+  }
+}
+=== Consecutive interrupt regression ===
+    cloud_test.go:217: real Pi + REST + Supervisor + guest namespace: n=24 interrupt P95=9.983916ms; budget 429 -> PAUSED and descendant reaped; TLS fixture calls=25
+--- PASS: TestCloudCascade (1.98s)
+    cloud_test.go:217: real Pi + REST + Supervisor + guest namespace: n=24 interrupt P95=11.390105ms; budget 429 -> PAUSED and descendant reaped; TLS fixture calls=25
+--- PASS: TestCloudCascade (2.05s)
+    cloud_test.go:217: real Pi + REST + Supervisor + guest namespace: n=24 interrupt P95=10.054983ms; budget 429 -> PAUSED and descendant reaped; TLS fixture calls=25
+--- PASS: TestCloudCascade (2.04s)
+    cloud_test.go:217: real Pi + REST + Supervisor + guest namespace: n=24 interrupt P95=10.126695ms; budget 429 -> PAUSED and descendant reaped; TLS fixture calls=25
+--- PASS: TestCloudCascade (1.99s)
+    cloud_test.go:217: real Pi + REST + Supervisor + guest namespace: n=24 interrupt P95=10.759237ms; budget 429 -> PAUSED and descendant reaped; TLS fixture calls=25
+--- PASS: TestCloudCascade (2.17s)
+=== Experimental cgroup attribution, not deployed ===
+MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 1); peak RAM changes (%) [0.0, 2.996493465094039]; CPU changes (percentage points) [0.007435242543817268, 0.03903179474687224]
+MEASURE agent baseline=123174912 bytes, window memory.stat deltas={'anon': 0, 'file': 0, 'kernel': 0}
+MEASURE control baseline=12849152 bytes, window memory.stat deltas={'anon': 270336, 'file': 0, 'kernel': 0}
+MEASURE OOM-kill/PID-limit counters (22, 0) -> (26, 0); peak RAM changes (%) [0.015832805573147563, 1.9705882352941178]; CPU changes (percentage points) [0.02417591612021561, 0.1449096605805904]
+MEASURE agent baseline=77611008 bytes, window memory.stat deltas={'anon': 12288, 'file': 0, 'kernel': 0}
+MEASURE control baseline=13926400 bytes, window memory.stat deltas={'anon': 143360, 'file': -12288, 'kernel': -147456}
+MEASURE after OOM: worker=FAILED, peer exec=0, task=RUNNING
+=== Guest initcall diagnostic (single boot) ===
+[    0.263078] Run /sbin/sbox-guest as init process
+acpi_init+0x0/0x530 52000 usec
+ip_auto_config+0x0/0x9c0 28580 usec
+virtio_pci_driver_init+0x0/0x20 28053 usec
+crypto_algapi_init+0x0/0xd0 16706 usec
+jent_mod_init+0x0/0xf0 14801 usec
+virtio_vsock_init+0x0/0x80 13659 usec
+vsock_init+0x0/0xf0 10726 usec
+inet6_init+0x0/0x380 9416 usec

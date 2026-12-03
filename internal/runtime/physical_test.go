@@ -509,6 +509,45 @@ func TestPhysicalVirtiofsWorkspace(t *testing.T) {
 	}
 }
 
+func TestPhysicalInodeQuota(t *testing.T) {
+	m, stage := requirePhysical(t)
+	spec := physicalSpec(t, stage, "L1", "inodes")
+	node, _ := startPhysical(t, m, spec)
+	code := `import errno, os
+os.chdir("/workspace/out")
+for i in range(250001):
+    try:
+        os.close(os.open(str(i), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    except OSError as error:
+        if error.errno not in (errno.EDQUOT, errno.ENOSPC):
+            raise
+        print(f"{i} empty files, errno={error.errno}")
+        break
+else:
+    raise RuntimeError("inode limit did not stop file creation")`
+	result, err := node.Exec(t.Context(), "fill-inodes", []string{"python3", "-c", code}, 3*time.Minute)
+	if err != nil || result.ExitCode != 0 {
+		t.Fatalf("guest inode allocation: %+v %v", result, err)
+	}
+	dir, err := openDirectory(spec.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	attrs, err := xfsAttrs(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var quota diskQuota
+	if err := quotaCall(dir, quotaGet, uintptr(attrs.Project), unsafe.Pointer(&quota)); err != nil {
+		t.Fatal(err)
+	}
+	if quota.Inodes != quotaHardInodes || quota.InodeHard != quotaHardInodes {
+		t.Fatalf("XFS project inodes=%d hard=%d", quota.Inodes, quota.InodeHard)
+	}
+	t.Logf("L1 %s; XFS project inodes=%d hard=%d", strings.TrimSpace(result.Head), quota.Inodes, quota.InodeHard)
+}
+
 func TestPhysicalCredentialCanary(t *testing.T) {
 	m, stage := requirePhysical(t)
 	data := make([]byte, 24)
