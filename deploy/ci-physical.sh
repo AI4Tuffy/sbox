@@ -489,7 +489,7 @@ full() {
         record_status VM 'UNAVAILABLE (KVM_CREATE_VM failed in the preflight)'
         unavailable=true
     fi
-    run_suite L1 '^(TestPhysical|TestPhysicalNetworkBoundaries|TestPhysicalInodeQuota|TestPhysicalCredentialCanary)$/^L1$'
+    run_suite L1 '^(TestPhysical|TestPhysicalNetworkBoundaries|TestPhysicalInodeQuota|TestPhysicalRestoreQuotaAccounting|TestPhysicalCredentialCanary)$/^L1$'
     run_workloads
     if [[ $failed == true ]]; then terminal_ret=1; elif [[ $unavailable == true ]]; then terminal_ret=2; fi
     exit "$terminal_ret"

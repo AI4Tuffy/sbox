@@ -58,18 +58,32 @@ func TestPhysicalRestoreQuotaAccounting(t *testing.T) {
 					t.Fatalf("expected XFS to refuse two individually funded reflink trees, got %v (blocks=%d/%d, inodes=%d/%d)", cloneErr, live.Blocks, live.BlockHard, live.Inodes, live.InodeHard)
 				}
 				t.Logf("real XFS rejected holding both versions with free physical space: %v; original blocks=%d/%d inodes=%d/%d", cloneErr, live.Blocks, live.BlockHard, live.Inodes, live.InodeHard)
-				for _, name := range []string{candidate, original} {
-					if err := os.RemoveAll(name); err != nil {
-						t.Fatal(err)
-					}
+				control := makeFixtureDir(t, filepath.Join(scene, "single-tree-project"))
+				controlDir, err := openDirectory(control)
+				if err != nil {
+					t.Fatal(err)
 				}
-				if err := cloneWorkspace(t.Context(), source, candidate); err != nil {
-					t.Fatalf("the target alone should fit under exactly the same project limit: %v", err)
+				defer controlDir.Close()
+				if err := m.configureQuota(t.Context(), spec.TaskID+"-control", control, controlDir, int64(test.blocks*512), test.inodes); err != nil {
+					t.Fatal(err)
+				}
+				controlAttrs, err := xfsAttrs(controlDir)
+				if err != nil || controlAttrs.Project == attrs.Project {
+					t.Fatalf("control is not a fresh quota project: %+v %v", controlAttrs, err)
+				}
+				defer func() {
+					quota := diskQuota{Version: 1, Flags: 2, Fields: quotaBlockHard | quotaInodeHard, ID: controlAttrs.Project}
+					if err := quotaCall(controlDir, quotaSet, uintptr(controlAttrs.Project), unsafe.Pointer(&quota)); err != nil {
+						t.Error(err)
+					}
+				}()
+				if err := cloneWorkspace(t.Context(), source, filepath.Join(control, "candidate")); err != nil {
+					t.Fatalf("the target alone should fit in a fresh project with equal limits: %v", err)
 				}
 				if _, err := os.Stat(filepath.Join(source, test.witness)); err != nil {
 					t.Fatalf("the immutable source was lost: %v", err)
 				}
-				t.Log("the candidate alone reflinks successfully under the unchanged test project limit")
+				t.Log("the candidate alone reflinks successfully under identical hard limits in a fresh project")
 			})
 		}
 		t.Run("AlternateRoot", testPhysicalAlternateRestoreProject)

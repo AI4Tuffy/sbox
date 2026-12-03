@@ -117,6 +117,8 @@ function Workbench({ task, tasks, route, navigate, onCreate, onUpdate, onLogin }
   const settings = useRef<{ interrupt?: () => void; send?: () => void }>({})
   const [nodeSelection, setNodeSelection] = useState<{ task?: string; node?: string }>({})
   const node = task?.nodes.find((item) => item.name === nodeSelection.node && task.id === nodeSelection.task)?.name ?? task?.nodes[0]?.name ?? ''
+  const checkpointReason = !task ? 'Select a task' : task.engine !== 'pi' ? 'Conversation checkpoints require Pi' :
+    !task.nodes.length || task.nodes.some((item) => item.level !== 'L2') ? 'Checkpoints require L2 nodes' : undefined
   const selectNode = useCallback((name: string) => setNodeSelection({ task: task?.id, node: name }), [task?.id])
   const close = useCallback(() => setDialog(null), [])
   const completeDialog = useCallback((expected: Dialog) => setDialog((current) => current === expected ? null : current), [])
@@ -184,8 +186,8 @@ function Workbench({ task, tasks, route, navigate, onCreate, onUpdate, onLogin }
             {views.map((item) => <button id={`tab-${item}`} key={item} role="tab" aria-selected={view === item} aria-controls={task ? `view-${item}` : undefined} tabIndex={view === item ? 0 : -1} onClick={() => setView(item)}>{item}</button>)}
           </div>
           <div className="snapshot-actions">
-            <button className="button" disabled={!task} onClick={() => open('snapshot')}><Copy size={14} /> <span>Snapshot</span></button>
-            <button className="button" disabled={!task} onClick={() => open('restore')}><RotateCcw size={14} /> <span>Restore</span></button>
+            <button className="button" disabled={!!checkpointReason} title={checkpointReason} onClick={() => open('snapshot')}><Copy size={14} /> <span>Snapshot</span></button>
+            <button className="button" disabled={!!checkpointReason} title={checkpointReason} onClick={() => open('restore')}><RotateCcw size={14} /> <span>Restore</span></button>
           </div>
         </div>
         {task ? <TaskView key={task.id} task={task} view={view} linkedSnapshot={route.snapshot} navigate={navigate} dialog={dialog} close={close} completeDialog={completeDialog} node={node} selectNode={selectNode} onUpdate={onUpdate} onLogin={onLogin} notify={notify} report={report} settings={settings} feed={feed} right={right} error={notice?.error ? notice.text : undefined} /> :
@@ -204,8 +206,8 @@ function Workbench({ task, tasks, route, navigate, onCreate, onUpdate, onLogin }
       ...views.map((item, index) => ({ name: item, key: `Alt+${index + 1}`, run: () => { setView(item); close() } })),
       { name: 'Toggle projects', key: 'Ctrl+B', run: () => { setLeft(!left); close() } },
       { name: 'Toggle configuration', run: () => { inspect(); close() } },
-      { name: 'Snapshot', disabled: !task, run: () => open('snapshot') },
-      { name: 'Restore snapshot', disabled: !task, run: () => open('restore') },
+      { name: 'Snapshot', disabled: !!checkpointReason, run: () => open('snapshot') },
+      { name: 'Restore snapshot', disabled: !!checkpointReason, run: () => open('restore') },
       { name: 'Interrupt', key: 'Esc', disabled: !task, run: () => { close(); settings.current.interrupt?.() } },
     ]} /></Modal>}
   </div>
@@ -348,7 +350,7 @@ function TaskView({ task, view, linkedSnapshot, navigate, dialog, close, complet
         {visitedTerminal && <Suspense fallback={<div className="empty-state">Loading terminal…</div>}><Terminal task={taskId} nodes={task.nodes} node={node} onSelect={selectNode} /></Suspense>}
       </div>
       <div className={`view-layer ${view === 'Timeline' ? 'active' : ''}`} role="tabpanel" aria-labelledby="tab-Timeline" id="view-Timeline" inert={view !== 'Timeline'}>
-        {(visitedTimeline || view === 'Timeline') && <Timeline taskId={taskId} visible={view === 'Timeline'} snapshots={snapshots} loaded={snapshotsLoaded} feed={feed} error={snapshotError || checkpointError} pending={!!pending || state === 'RUNNING' || state === 'INTERRUPTING' || state === 'PAUSED'} linkedSnapshot={linkedSnapshot} restore={restore} navigate={navigate} />}
+        {(visitedTimeline || view === 'Timeline') && <Timeline taskId={taskId} visible={view === 'Timeline'} snapshots={snapshots} loaded={snapshotsLoaded} feed={feed} error={snapshotError || checkpointError} pending={!!pending || task.engine !== 'pi' || !task.nodes.length || task.nodes.some((item) => item.level !== 'L2') || state === 'RUNNING' || state === 'INTERRUPTING' || state === 'PAUSED'} linkedSnapshot={linkedSnapshot} restore={restore} navigate={navigate} />}
       </div>
     </div>
     <form className="composer" onSubmit={(event) => { event.preventDefault(); send() }}>

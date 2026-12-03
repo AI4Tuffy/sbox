@@ -148,9 +148,17 @@ func (m *Manager) attachFilesystem(ctx context.Context, v *virtualMachine) error
 }
 
 func attachPreparedFS(ctx context.Context, v *virtualMachine, tentative bool) error {
-	if err := v.api(ctx, "vm.add-fs", map[string]any{"id": "workspace", "tag": "workspace", "socket": v.fsSocket, "num_queues": 1, "queue_size": 128}); err != nil {
+	if err := addFilesystem(ctx, v); err != nil {
 		return err
 	}
+	return remountFilesystem(ctx, v, tentative)
+}
+
+func addFilesystem(ctx context.Context, v *virtualMachine) error {
+	return v.api(ctx, "vm.add-fs", map[string]any{"id": "workspace", "tag": "workspace", "socket": v.fsSocket, "num_queues": 1, "queue_size": 128})
+}
+
+func remountFilesystem(ctx context.Context, v *virtualMachine, tentative bool) error {
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
 	for {

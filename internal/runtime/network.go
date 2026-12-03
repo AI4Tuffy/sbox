@@ -266,16 +266,15 @@ func (m *Manager) attachNetwork(ctx context.Context, n *Node) error {
 		}
 	} else {
 		l.hasDev = true
+		if p == "offline" {
+			return t.batch(ctx, t.ns, "tuntap add dev "+l.dev+" mode tap\nlink set "+l.dev+" up\n")
+		}
 		if e := t.in(ctx, "tuntap", "add", "dev", l.dev, "mode", "tap"); e != nil {
 			return e
 		}
 	}
 	if p == "offline" {
-		// Keep the veth or TAP separate from every bridge. Legacy VM guests can
-		// configure their static address at boot while the TAP has no peer network.
-		if n.spec.Level != "L1" {
-			return t.in(ctx, "link", "set", l.dev, "up")
-		}
+		// Leave the offline L1 peer disconnected from every bridge.
 		return nil
 	}
 	if e := l.preparePort(ctx); e != nil {

@@ -25,6 +25,8 @@ import time
 import urllib.error
 import urllib.request
 
+from workload_cpu import capacity
+
 repo = Path(__file__).resolve().parents[1]
 PAIR_COUNT = 32
 QUALIFICATION_PORT = "5001"
@@ -113,7 +115,8 @@ def aggregate_load(api, prompt, execute, env, base):
             processes.append(process)
             return process
 
-        with tempfile.TemporaryFile(mode="w+t") as log, concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        parallel = min(len(names), math.ceil(capacity(targets)))
+        with tempfile.TemporaryFile(mode="w+t") as log, concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as pool:
             for name in receivers:
                 _, address = endpoints[name]
                 launch(name, log, "-s", "-u", "-B", address, "-p", QUALIFICATION_PORT, *receiver_batch)
@@ -127,17 +130,18 @@ def aggregate_load(api, prompt, execute, env, base):
                 _, destination = endpoints[receiver]
                 clients.append(launch(sender, log, "-u", "-c", destination, "-B", source, "-p", QUALIFICATION_PORT,
                                       "-l", "64", "-b", "24000pps", "-t", "17", *sender_batch))
-            busy = pool.submit(execute, ["timeout", "16", "sha256sum", "/dev/zero"], 20, senders[0], task)
+            busy = [pool.submit(execute, ["timeout", "16", "sha256sum", "/dev/zero"], 20, name, task)
+                    for name in names[:parallel]]
             time.sleep(1)
             if any(process.poll() is not None for process in processes):
                 log.seek(0)
                 raise RuntimeError("one or more isolated UDP flows failed to start: " + log.read(8192))
             result = subprocess.run([sys.executable, repo / "scripts/verify-loaded-api.py"], timeout=20,
-                                    env=dict(env, SBOX_URL=base, SBOX_LOAD_CGROUP=str(targets / identity(task, senders[0], "L1")),
+                                    env=dict(env, SBOX_URL=base, SBOX_LOAD_CGROUP=str(targets), SBOX_LOAD_NETNS=identity(task, "network"),
                                              SBOX_LOAD_RECEIVERS=json.dumps([endpoints[name][0] for name in receivers])))
             if any(client.poll() is not None for client in clients):
                 raise RuntimeError("an isolated traffic producer exited before the measurement ended")
-            if busy.result(timeout=10)["exit_code"] != 124:
+            if any(worker.result(timeout=12)["exit_code"] != 124 for worker in busy):
                 raise RuntimeError("bounded CPU benchmark did not run to timeout")
             return result.returncode
     finally:

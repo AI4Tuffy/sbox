@@ -13,6 +13,8 @@ import time
 import urllib.request
 from dataclasses import dataclass
 
+from workload_cpu import capacity
+
 WINDOW = 10
 MIN_PPS = 500_000
 MIN_CPU = 0.995
@@ -27,6 +29,7 @@ class Sample:
     cpu: int
     packets: tuple
     span: float
+    forwarded: int | None = None
 
 
 def udp_received(lines):
@@ -72,12 +75,23 @@ def link_received(namespace, device):
     return (link.get("stats64", link.get("stats"))["rx"]["packets"],)
 
 
-def take_sample(group, received):
+def bridge_forwarded(namespace):
+    if not re.fullmatch(r"sbox-[0-9a-f]{20}", namespace or ""):
+        raise ValueError("expected a private SBOX bridge namespace")
+    raw = subprocess.check_output(["ip", "netns", "exec", namespace, "nft", "-j", "list", "counter", "bridge", "sbox", "mesh_forward"])
+    counters = [item["counter"] for item in json.loads(raw)["nftables"] if "counter" in item]
+    if len(counters) != 1 or counters[0]["name"] != "mesh_forward":
+        raise ValueError("missing production bridge forward counter")
+    return int(counters[0]["packets"])
+
+
+def take_sample(group, received, forwarded=None):
     begin = time.monotonic()
     packets = received()
+    switched = forwarded() if forwarded else None
     fields = dict(line.split() for line in (group / "cpu.stat").read_text().splitlines())
     end = time.monotonic()
-    return Sample((begin + end) / 2, int(fields["usage_usec"]), packets, end - begin)
+    return Sample((begin + end) / 2, int(fields["usage_usec"]), packets, end - begin, switched)
 
 
 def calculate(initial, final, quota, period, samples):
@@ -91,12 +105,9 @@ def calculate(initial, final, quota, period, samples):
     return elapsed, deltas, pps, busy, p99
 
 
-def measure(url, group, received):
-    quota, period = (group / "cpu.max").read_text().split()
-    if quota == "max":
-        print("UNAVAILABLE select a compute cgroup with an explicit CPU quota")
-        return 2
-    initial = take_sample(group, received)
+def measure(url, group, received, forwarded=None):
+    cores = capacity(group)
+    initial = take_sample(group, received, forwarded)
     deadline = initial.at + WINDOW
     samples = []
     errors = []
@@ -117,23 +128,28 @@ def measure(url, group, received):
     client.start()
     try:
         time.sleep(max(0, deadline - initial.span / 2 - time.monotonic()))
-        final = take_sample(group, received)
+        final = take_sample(group, received, forwarded)
     finally:
         client.join()
     if errors:
         raise RuntimeError(f"control API request failed during qualification: {errors[0]}")
     if not samples:
         raise RuntimeError("no control API samples recorded")
-    elapsed, deltas, pps, busy, p99 = calculate(initial, final, int(quota), int(period), samples)
+    elapsed, deltas, pps, busy, p99 = calculate(initial, final, cores, 1, samples)
     print(f"MEASURE {elapsed:.6f}s, {len(samples)} API calls, P99={p99:.3f} ms, "
           f"RX={pps:.1f} PPS, CPU/quota={busy:.4f}, RX counters={len(deltas)}, "
           f"sample spans={1000 * initial.span:.3f}/{1000 * final.span:.3f} ms")
+    switched_pps = None
+    print(f"Compute cgroup {group.name}, effective capacity {cores:.3f} logical CPUs")
+    if forwarded:
+        switched_pps = (final.forwarded - initial.forwarded) / elapsed
+        print(f"MEASURE production br-lab forward hook={switched_pps:.1f} PPS")
     if len(deltas) > 1:
         print("Receiver UDP InDatagrams deltas: " + ", ".join(map(str, deltas)))
     if max(initial.span, final.span, abs(elapsed - WINDOW)) > MAX_COUNTER_SKEW:
         print("UNAVAILABLE CPU and receiver counters could not be aligned to the same 10-second window")
         return 2
-    if min(deltas) == 0 or pps < MIN_PPS or busy < MIN_CPU:
+    if min(deltas) == 0 or pps < MIN_PPS or busy < MIN_CPU or (switched_pps is not None and switched_pps < MIN_PPS):
         print("UNAVAILABLE prescribed traffic or compute load did not occur")
         return 2
     return int(p99 > MAX_P99)
@@ -152,7 +168,7 @@ def main():
         if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
             raise ValueError("SBOX_LOAD_RECEIVERS requires a JSON list of SBOX namespaces")
         with receiver_counts(names) as received:
-            return measure(url, Path(group), received)
+            return measure(url, Path(group), received, lambda: bridge_forwarded(namespace))
     return measure(url, Path(group), lambda: link_received(namespace, device))
 
 

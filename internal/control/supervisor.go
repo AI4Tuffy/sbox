@@ -411,7 +411,11 @@ func (c *Core) instructions(t state.Task) error {
 	dir := filepath.Dir(c.workspace(t.ID))
 	nodes := make([]string, 0, len(t.Nodes))
 	for _, n := range t.Nodes {
-		nodes = append(nodes, n.Name+" ("+n.Level+")")
+		properties := n.Level
+		if n.SourceReadOnly {
+			properties += ", /workspace/src is read-only; write build outputs outside src"
+		}
+		nodes = append(nodes, n.Name+" ("+properties+")")
 	}
 	body := fmt.Sprintf("# SBOX task\n\nNodes: %s\nNetwork: %s\nRuntime layers: /opt/runtimes\nToken quota: %d of %d accounted at launch. For current values run sbx status.\nRun target commands with sbx exec NODE -- PROGRAM [ARGS...].\n", strings.Join(nodes, ", "), t.Network, t.AccountedTokens(), t.TokenLimit)
 	return writeAgentInput(filepath.Join(dir, "instructions.md"), []byte(body))

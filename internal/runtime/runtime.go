@@ -384,12 +384,10 @@ func (m *Manager) Start(ctx context.Context, spec NodeSpec) (*Node, error) {
 		err = n.initVMMemoryDomain()
 	}
 	if err == nil {
-		err = m.attachNetwork(boot, n)
-		n.bootPhase("network ready")
-	}
-	if err == nil {
 		if spec.Level == "L1" {
-			err = m.startOCI(n)
+			if err = m.attachNetwork(boot, n); err == nil {
+				err = m.startOCI(n)
+			}
 		} else {
 			err = m.startVM(boot, n)
 		}

@@ -1,6 +1,7 @@
 """Portable checks of the fixed qualification topology and receiver accounting."""
 import importlib.util
 from pathlib import Path
+import tempfile
 import sys
 import unittest
 from unittest.mock import patch
@@ -19,6 +20,18 @@ workload = load_fixture("task_workloads", "verify-task-workloads.py")
 
 
 class TestQualification(unittest.TestCase):
+    def test_effective_cpu_limit_combines_affinity_and_parent_quotas(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            node = root / "targets" / "node"
+            node.mkdir(parents=True)
+            (node / "cpuset.cpus.effective").write_text("1,3-5")
+            (node / "cpu.max").write_text("max 100000")
+            (node.parent / "cpu.max").write_text("150000 100000")
+            self.assertEqual(bench.capacity(node, root), 1.5)
+            (node.parent / "cpu.max").write_text("max 100000")
+            self.assertEqual(bench.capacity(node, root), 4)
+
     def test_only_destination_udp_receptions_count(self):
         counters = ["Ip: InReceives OutRequests", "Ip: 65536 42", "Udp: InDatagrams NoPorts InErrors OutDatagrams RcvbufErrors", "Udp: 16384 20 70 65536 8"]
         self.assertEqual(bench.udp_received(counters), 16384)
