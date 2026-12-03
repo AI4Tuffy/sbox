@@ -2,9 +2,9 @@ name: Workbench interaction and rendering
 on:
   push:
     branches: [main, qualification-workloads]
-    paths: ['web/**', '.github/workflows/workbench.yml']
+    paths: ['web/**', 'scripts/verify-daemon.py', 'cmd/sboxd/**', 'internal/control/**', 'internal/state/**', '.github/workflows/workbench.yml']
   pull_request:
-    paths: ['web/**', '.github/workflows/workbench.yml']
+    paths: ['web/**', 'scripts/verify-daemon.py', 'cmd/sboxd/**', 'internal/control/**', 'internal/state/**', '.github/workflows/workbench.yml']
 
 permissions:
   contents: read
@@ -37,6 +37,17 @@ jobs:
           mkdir -p "$RUNNER_TEMP/workbench"
           SBOX_REPLAY_OUTPUT="$RUNNER_TEMP/workbench" SBOX_VERIFY_DIST="$PWD/web/dist" node web/scripts/replay-verify.mjs
           SBOX_HISTORY_OUTPUT="$RUNNER_TEMP/workbench" node web/scripts/history-verify.mjs
+      - uses: actions/setup-go@v5
+        if: '!cancelled()'
+        with:
+          go-version-file: go.mod
+      - name: Exercise the embedded workbench against the daemon
+        if: '!cancelled()'
+        run: |
+          mkdir -p bin
+          CGO_ENABLED=1 go build -trimpath -buildvcs=false -tags 'sqlite_omit_load_extension netgo osusergo' -ldflags '-s -w -linkmode external -extldflags -static' -o bin/sboxd ./cmd/sboxd
+          CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags '-s -w' -o bin/sbox-mcp ./cmd/sbox-mcp
+          SBOX_EVIDENCE_DIR="$RUNNER_TEMP/workbench" python3 scripts/verify-daemon.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:

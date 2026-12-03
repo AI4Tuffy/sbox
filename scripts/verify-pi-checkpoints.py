@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import pwd
 import re
 import secrets
 import ssl
@@ -154,7 +155,7 @@ def daemon(data, work, env, crash_at_exit=False):
                     raise RuntimeError(f"{req.get_method()} {route}: HTTP {error.code} {detail}") from error
                 return payload if raw else json.loads(payload) if payload else None
 
-            yield request
+            yield request, base
             transcript = os.pread(log.fileno(), 65536, 0).decode(errors="replace")
             trace = [line for line in transcript.splitlines() if "SBOX REST restore phase " in line]
             for line in trace:
@@ -275,6 +276,33 @@ def reject_restore_without_archive(data, api, route, task_id, point):
         withheld.rename(archive)
 
 
+def verify_browser_restore(api, base, route, server, env, point):
+    chrome = os.environ.get("SBOX_QUALIFY_PI_BROWSER")
+    if not chrome:
+        return
+    if chrome == "unavailable":
+        print("UNAVAILABLE real Pi/L2 browser smoke needs the runner's preinstalled Chromium", flush=True)
+        return
+    owner = pwd.getpwuid(REPO.stat().st_uid)
+    if owner.pw_uid == 0 or not Path(chrome).is_absolute() or not os.access(chrome, os.X_OK):
+        raise RuntimeError("the real Pi browser check requires an unprivileged checkout owner and an executable Chromium path")
+    run_turn(api, route, server, MUTATION_TURN)
+    expect_file(api, route, "changed")
+    used = api(route)["used_tokens"]
+    settings = {"task": route[1:], "snapshot": point["id"], "tag": point["tag"]}
+    browser_env = {"HOME": owner.pw_dir, "LANG": "C.UTF-8", "PATH": os.environ["PATH"], "SBOX_CHROMIUM": chrome,
+                   "SBOX_URL": base, "SBOX_TOKEN": env["SBOX_ADMIN_TOKEN"], "SBOX_PI_BROWSER_CHECKPOINT": json.dumps(settings),
+                   "SBOX_EVIDENCE_DIR": os.environ.get("SBOX_QUALIFY_BROWSER_EVIDENCE", "")}
+    subprocess.run([os.environ.get("SBOX_QUALIFY_NODE", "node"), REPO / "web/scripts/daemon-smoke.mjs"], cwd=REPO,
+                   env=browser_env, user=owner.pw_uid, group=owner.pw_gid, extra_groups=[], check=True, timeout=60)
+    restored = api(route)
+    if restored["state"] != "IDLE" or restored.get("snapshot_id") != point["id"] or restored["used_tokens"] != used:
+        raise RuntimeError("the browser did not durably restore the selected checkpoint and preserve usage")
+    expect_file(api, route, "original")
+    run_turn(api, route, server, PROBE_TURN)
+    print("PASS after the untimed Chromium restore: real Pi provider context, L2 tmpfs and workspace selected the original branch; confirmed usage was preserved", flush=True)
+
+
 def exercise(data, work, server):
     env = dict(os.environ, SBOX_RUNTIME_STATE=str(work / "run"), SBOX_ADMIN_TOKEN=secrets.token_hex(32),
                SBOX_QUOTA_REGISTRY=str(data / "quota"), SBOX_MODEL_ORIGIN=f"https://127.0.0.1:{server.server_port}",
@@ -282,7 +310,7 @@ def exercise(data, work, server):
                SBOX_MODEL_INPUT_LIMIT="32768", SSL_CERT_FILE=str(work / "cert.pem"),
                SBOX_INPUT_NUSD="0", SBOX_CACHED_NUSD="0", SBOX_CACHE_WRITE_NUSD="0", SBOX_OUTPUT_NUSD="0",
                SBOX_QUALIFY_RESTORE_PROFILE="1")
-    with daemon(data, work, env, crash_at_exit=True) as api:
+    with daemon(data, work, env, crash_at_exit=True) as (api, _):
         task = api("", {"name": "Pi L2 checkpoint qualification", "nodes": [{"name": "worker", "level": "L2"}]})
         route = "/" + task["id"]
         original = run_turn(api, route, server, SEED_TURN)
@@ -321,7 +349,7 @@ def exercise(data, work, server):
         run_turn(api, route, server, ROLLBACK_TURN)
         print("PASS rejected real Pi restore preserved live workspace, RAM, instructions, conversation and confirmed usage", flush=True)
         used = api(route)["used_tokens"]
-    with daemon(data, work, env) as api:
+    with daemon(data, work, env) as (api, base):
         restarted = api(route)
         if restarted["state"] != "FAILED" or restarted["used_tokens"] != used or any(node["state"] != "STOPPED" for node in restarted["nodes"]):
             raise RuntimeError("restarted daemon did not reap the previous execution domains")
@@ -333,6 +361,7 @@ def exercise(data, work, server):
             raise RuntimeError("cold restore altered confirmed model usage")
         run_turn(api, route, server, PROBE_TURN)
         print(f"PASS after SIGKILL and real daemon restart: original workspace, original guest tmpfs, original Pi provider context and unchanged usage; cold REST restore={restart_ms:.3f} ms", flush=True)
+        verify_browser_restore(api, base, route, server, env, original)
     return int(p95 > 80)
 
 

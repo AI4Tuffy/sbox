@@ -6,6 +6,7 @@ use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, RawFd};
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{sync_channel, TrySendError};
 use std::thread;
 
 use crate::sys;
@@ -97,16 +98,44 @@ impl Drop for ClientPermit {
     }
 }
 
-fn dispatch(client: File, handle: impl FnOnce(File) + Send + 'static) {
-    let occupied = CLIENTS.fetch_add(1, Ordering::Relaxed);
-    let permit = ClientPermit;
-    if occupied < CLIENT_LIMIT {
-        // If thread creation fails, the captured socket and permit are dropped.
-        let _ = thread::Builder::new().spawn(move || {
-            let _permit = permit;
-            handle(client);
-        });
-    }
+// A zero-capacity handoff keeps one worker warm for short host RPCs.
+// Busy execs, terminals and relays continue to get independent workers so
+// a blocked client cannot hold up cancel, remount or subsequent admission.
+fn dispatcher(
+    handler: impl Fn(File) + Clone + Send + 'static,
+) -> io::Result<impl Fn(File) -> io::Result<()>> {
+    let (sender, receiver) = sync_channel::<(File, ClientPermit)>(0);
+    let worker = handler.clone();
+    thread::Builder::new()
+        .name("guest-rpc".into())
+        .spawn(move || {
+            while let Ok((client, _permit)) = receiver.recv() {
+                worker(client);
+            }
+        })?;
+    Ok(move |client| {
+        let occupied = CLIENTS.fetch_add(1, Ordering::Relaxed);
+        let permit = ClientPermit;
+        if occupied >= CLIENT_LIMIT {
+            return Ok(());
+        }
+        match sender.try_send((client, permit)) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Disconnected(_)) => Err(io::Error::other("guest RPC worker stopped")),
+            Err(TrySendError::Full((client, permit))) => {
+                let run = handler.clone();
+                if let Err(error) = thread::Builder::new().spawn(move || {
+                    let _permit = permit;
+                    run(client);
+                }) {
+                    // OS resource exhaustion rejects this one client. Dropping
+                    // the closure releases the descriptor and admission permit.
+                    eprintln!("sbox-guest: could not start client worker: {error}");
+                }
+                Ok(())
+            }
+        }
+    })
 }
 
 pub fn accept_clients(
@@ -114,6 +143,7 @@ pub fn accept_clients(
     require_host: bool,
     handler: impl Fn(File) + Clone + Send + 'static,
 ) -> io::Result<()> {
+    let dispatch = dispatcher(handler)?;
     loop {
         let mut peer: libc::sockaddr_vm = unsafe { mem::zeroed() };
         let mut len = mem::size_of_val(&peer) as libc::socklen_t;
@@ -134,7 +164,7 @@ pub fn accept_clients(
                 && peer.svm_family == libc::AF_VSOCK as libc::sa_family_t
                 && peer.svm_cid == libc::VMADDR_CID_HOST)
         {
-            dispatch(client, handler.clone());
+            dispatch(client)?;
         }
     }
 }
@@ -324,6 +354,7 @@ pub fn serve_channel(
     handler: impl Fn(File) + Clone + Send + 'static,
 ) -> io::Result<()> {
     sys::check(unsafe { libc::fcntl(gate, libc::F_SETFD, libc::FD_CLOEXEC) })?;
+    let dispatch = dispatcher(handler)?;
     loop {
         let mut mark: u8 = 0;
         let mut vector = libc::iovec {
@@ -360,7 +391,7 @@ pub fn serve_channel(
             return Err(io::Error::other("invalid guest test channel descriptor"));
         }
         let received = unsafe { libc::CMSG_DATA(header).cast::<RawFd>().read_unaligned() };
-        dispatch(sys::take_fd(received)?, handler.clone());
+        dispatch(sys::take_fd(received)?)?;
     }
 }
 

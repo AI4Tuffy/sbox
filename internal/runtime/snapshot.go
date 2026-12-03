@@ -78,22 +78,10 @@ func (m *Manager) freezeAgent(ctx context.Context, task string) (func() error, e
 		return nil, err
 	}
 	thaw := func() error { return writeFlag("0") }
-	ticker := time.NewTicker(2 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		state, err := os.ReadFile(filepath.Join(group, "cgroup.events"))
-		if err != nil {
-			return nil, errors.Join(err, thaw())
-		}
-		if strings.Contains(string(state), "frozen 1\n") {
-			return thaw, nil
-		}
-		select {
-		case <-ctx.Done():
-			return nil, errors.Join(ctx.Err(), thaw())
-		case <-ticker.C:
-		}
+	if err := waitCgroupState(ctx, group, "frozen 1"); err != nil {
+		return nil, errors.Join(err, thaw())
 	}
+	return thaw, nil
 }
 
 func fileURL(path string) string { return (&url.URL{Scheme: "file", Path: path}).String() }

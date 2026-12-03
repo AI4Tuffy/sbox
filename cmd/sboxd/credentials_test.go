@@ -37,3 +37,27 @@ func TestModelKeyCredentialsAndLegacyEnvironment(t *testing.T) {
 		t.Fatal("expected symlink to be rejected")
 	}
 }
+
+func TestStoredAdminTokenSurvivesRestartAndKeepsOwnerOnlyMode(t *testing.T) {
+	root := t.TempDir()
+	first, err := storedAdminToken(root)
+	if err != nil || len(first) < 16 {
+		t.Fatal("first login token unavailable", err)
+	}
+	again, err := storedAdminToken(root)
+	if err != nil || again != first {
+		t.Fatal("first login token changed on restart", err)
+	}
+	path := filepath.Join(root, "admin-token")
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatal("unexpected admin token mode", err)
+	}
+	if err := os.WriteFile(path, []byte(first+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	again, err = storedAdminToken(root)
+	if err != nil || again != first {
+		t.Fatal("newline-terminated login token unreadable", err)
+	}
+}

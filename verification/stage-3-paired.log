@@ -362,3 +362,52 @@ BenchmarkGuestHeartbeat-2                      	     500	      8740 ns/op	    64
 BenchmarkNodePSS-2                             	     500	     82975 ns/op	    2568 B/op	      22 allocs/op
 BenchmarkNodeUsage-2                           	     500	      1393 ns/op	       1 B/op	       0 allocs/op
 PASS
+
+# Authenticated GET /api/v1/tasks/:id; same benchmark, alternating paired executables.
+# Baseline main 73dcaf3; candidate adds bounded committed-status cache.
+# pair 1 before
+BenchmarkTaskStatusHTTP-2   	   30000	     15005 ns/op	    3178 B/op	      46 allocs/op
+# pair 1 after
+BenchmarkTaskStatusHTTP-2   	   30000	      2184 ns/op	    1376 B/op	      19 allocs/op
+# pair 2 after
+BenchmarkTaskStatusHTTP-2   	   30000	      1664 ns/op	    1376 B/op	      19 allocs/op
+# pair 2 before
+BenchmarkTaskStatusHTTP-2   	   30000	     11290 ns/op	    3178 B/op	      46 allocs/op
+# pair 3 before
+BenchmarkTaskStatusHTTP-2   	   30000	     10769 ns/op	    3178 B/op	      46 allocs/op
+# pair 3 after
+BenchmarkTaskStatusHTTP-2   	   30000	      1654 ns/op	    1376 B/op	      19 allocs/op
+# pair 4 after
+BenchmarkTaskStatusHTTP-2   	   30000	      1642 ns/op	    1376 B/op	      19 allocs/op
+# pair 4 before
+BenchmarkTaskStatusHTTP-2   	   30000	     10653 ns/op	    3178 B/op	      46 allocs/op
+# pair 5 before
+BenchmarkTaskStatusHTTP-2   	   30000	     11212 ns/op	    3178 B/op	      46 allocs/op
+# pair 5 after
+BenchmarkTaskStatusHTTP-2   	   30000	      3265 ns/op	    1376 B/op	      19 allocs/op
+# pair 6 after
+BenchmarkTaskStatusHTTP-2   	   30000	      1753 ns/op	    1376 B/op	      19 allocs/op
+# pair 6 before
+BenchmarkTaskStatusHTTP-2   	   30000	     11377 ns/op	    3179 B/op	      46 allocs/op
+# pair 7 before
+BenchmarkTaskStatusHTTP-2   	   30000	     10942 ns/op	    3178 B/op	      46 allocs/op
+# pair 7 after
+BenchmarkTaskStatusHTTP-2   	   30000	      1538 ns/op	    1376 B/op	      19 allocs/op
+# median 11212 -> 1664 ns/op = 6.74x
+
+# Real Rust/musl guest ping; private user/mount/net/pid namespaces and inherited Unix socket pairs; Python opens and verifies a new connection for each RPC.
+pair 1 before n=2000 154363.8 ns/complete RPC
+pair 1 after n=2000 49113.7 ns/complete RPC
+pair 2 after n=2000 48569.7 ns/complete RPC
+pair 2 before n=2000 90959.7 ns/complete RPC
+pair 3 before n=2000 79736.2 ns/complete RPC
+pair 3 after n=2000 55035.7 ns/complete RPC
+pair 4 after n=2000 54913.7 ns/complete RPC
+pair 4 before n=2000 112002.1 ns/complete RPC
+pair 5 before n=2000 103720.8 ns/complete RPC
+pair 5 after n=2000 55960.6 ns/complete RPC
+pair 6 after n=2000 46770.9 ns/complete RPC
+pair 6 before n=2000 99218.3 ns/complete RPC
+pair 7 before n=2000 99962.8 ns/complete RPC
+pair 7 after n=2000 50214.8 ns/complete RPC
+# median 99962.8 -> 50214.8 ns/RPC; 1.99x

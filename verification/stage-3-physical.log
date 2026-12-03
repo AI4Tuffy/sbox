@@ -151,6 +151,8 @@
 2026-12-03T19:58:49.6253956Z MEASURE default host uplink eth0 outgoing mesh packets: 0 packets captured
 # Third-stage device-state and application runs
 # v13 | https://github.com/AI4Tuffy/sbox/actions/runs/47191825585/job/144559111094
+Building Linux 6.8.12 L2 kernel; full output in l2-kernel.log
+Recompressing the same Linux 6.8.12 L2 kernel with LZ4; full output in l2-kernel-lz4.log
     native_fs_probe_test.go:82: quiesced device native restore: RAM=42.342494ms through guest remount=54.060111ms
     native_fs_probe_test.go:82: quiesced device native restore: RAM=47.362687ms through guest remount=59.188836ms
     native_fs_probe_test.go:82: quiesced device native restore: RAM=45.342562ms through guest remount=57.215569ms
@@ -160,7 +162,10 @@
     physical_test.go:398: L2 legacy PVH ELF cold heartbeat P95=205.448048ms, n=20
     physical_test.go:400: ordinary KVM Guest KASLR enabled=false, SRSO Vulnerable: Safe RET, no microcode
     physical_test.go:351: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:362: L2 gzip image=4252672 bytes; paired heartbeat samples=[269.310665ms 274.86191ms 272.267563ms 265.6143ms 363.099782ms 262.326291ms 261.060609ms 262.172645ms 259.539204ms 359.117135ms 358.935428ms 353.809128ms 365.431348ms 354.941668ms 265.767957ms 259.697639ms 254.655948ms 355.839822ms 358.495214ms 361.787779ms]
+    physical_test.go:363: L2 gzip idle VMM and filesystem PSS samples (bytes)=[44395520 44407808 44391424 44395520 44268544 44346368 44243968 44407808 44379136 44420096 44309504 44452864 44329984 44465152 44338176 44342272 44289024 44338176 44338176 44383232]
     physical_test.go:364: L2 gzip paired cold heartbeat P95=363.099782ms, n=20, limit=200ms
+    physical_test.go:364: L2 gzip paired cold heartbeat threshold exceeded
     physical_test.go:364: L2 LZ4 paired cold heartbeat P95=336.511216ms, n=20, limit=200ms
     physical_test.go:480: L2 reflink, VM-memory restore and virtiofs reattachment P95=181.607561ms, n=20, limit=80ms
     physical_test.go:484: L2 post-restore PSS including empty standby and filesystem=46748672 bytes
@@ -193,7 +198,10 @@ MEASURE default host uplink eth0 outgoing mesh packets: 0 packets captured
     physical_test.go:425: L2 legacy PVH ELF cold heartbeat P95=215.551294ms, n=20
     physical_test.go:427: ordinary KVM Guest KASLR enabled=false, SRSO Vulnerable: Safe RET, no microcode
     physical_test.go:377: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:388: L2 gzip image=4252672 bytes; paired heartbeat samples=[273.894853ms 270.022022ms 261.088411ms 357.499976ms 353.54521ms 347.303308ms 345.423611ms 352.870838ms 256.807402ms 266.967492ms 262.13798ms 354.135356ms 355.362223ms 358.282803ms 361.789335ms 367.596813ms 260.349263ms 270.27722ms 261.781837ms 367.082423ms]
+    physical_test.go:389: L2 gzip idle VMM and filesystem PSS samples (bytes)=[44271616 44264448 44316672 44321792 44480512 44475392 44394496 44387328 44328960 44341248 44382208 44394496 44345344 44406784 44406784 44345344 44316672 44345344 44374016 44427264]
     physical_test.go:390: L2 gzip paired cold heartbeat P95=367.082423ms, n=20, limit=200ms
+    physical_test.go:390: L2 gzip paired cold heartbeat threshold exceeded
     physical_test.go:396: L2 idle VMM and filesystem PSS (bytes): immediate=44439552, steady at 2.503788696s=44455936
     physical_test.go:390: L2 LZ4 paired cold heartbeat P95=333.090292ms, n=20, limit=200ms
     physical_test.go:396: L2 idle VMM and filesystem PSS (bytes): immediate=46430208, steady at 2.503103078s=46442496
@@ -229,7 +237,10 @@ MEASURE default host uplink eth0 outgoing mesh packets: 0 packets captured
     physical_test.go:437: L2 legacy PVH ELF cold heartbeat P95=156.912521ms, n=20
     physical_test.go:439: ordinary KVM Guest KASLR enabled=false, SRSO Not affected
     physical_test.go:389: ordinary KVM Guest KASLR enabled=true, SRSO Not affected
+    physical_test.go:400: L2 gzip image=4252672 bytes; paired heartbeat samples=[190.484403ms 190.628365ms 192.600948ms 187.805867ms 183.698637ms 191.691083ms 197.220108ms 194.659125ms 195.55653ms 237.554105ms 188.38205ms 189.160086ms 190.820179ms 192.178212ms 189.450043ms 200.594086ms 242.679144ms 193.96449ms 197.151821ms 196.665033ms]
+    physical_test.go:401: L2 gzip idle VMM and filesystem PSS samples (bytes)=[44519424 44527616 44515328 44498944 44503040 44449792 44617728 44498944 44531712 44498944 44524544 44503040 44470272 44515328 44523520 44408832 44515328 44453888 44437504 44515328]
     physical_test.go:402: L2 gzip paired cold heartbeat P95=237.554105ms, n=20, limit=200ms
+    physical_test.go:402: L2 gzip paired cold heartbeat threshold exceeded
     physical_test.go:408: L2 idle VMM and filesystem PSS (bytes): immediate=44425216, steady at 2.503003404s=44437504
     physical_test.go:402: L2 LZ4 paired cold heartbeat P95=176.570751ms, n=20, limit=200ms
     physical_test.go:408: L2 idle VMM and filesystem PSS (bytes): immediate=46592000, steady at 2.503120557s=46604288
@@ -270,7 +281,10 @@ MEASURE default host uplink eth0 outgoing mesh packets: 0 packets captured
     physical_test.go:437: L2 legacy PVH ELF cold heartbeat P95=204.36645ms, n=20
     physical_test.go:439: ordinary KVM Guest KASLR enabled=false, SRSO Vulnerable: Safe RET, no microcode
     physical_test.go:389: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:400: L2 gzip image=4252672 bytes; paired heartbeat samples=[270.173569ms 292.518693ms 266.415061ms 346.868123ms 258.905976ms 262.277083ms 344.125756ms 347.365749ms 344.029937ms 345.177752ms 347.068555ms 261.932002ms 262.563161ms 259.963843ms 347.705264ms 348.966861ms 345.778251ms 354.205462ms 346.481701ms 261.970431ms]
+    physical_test.go:401: L2 gzip idle VMM and filesystem PSS samples (bytes)=[44460032 44398592 44337152 44439552 44394496 44345344 44443648 44451840 44488704 44394496 44394496 44312576 44451840 44333056 44476416 44533760 44496896 44374016 44472320 44390400]
     physical_test.go:402: L2 gzip paired cold heartbeat P95=348.966861ms, n=20, limit=200ms
+    physical_test.go:402: L2 gzip paired cold heartbeat threshold exceeded
     physical_test.go:408: L2 idle VMM and filesystem PSS (bytes): immediate=44419072, steady at 2.503942334s=44431360
     physical_test.go:402: L2 LZ4 paired cold heartbeat P95=319.831399ms, n=20, limit=200ms
     physical_test.go:408: L2 idle VMM and filesystem PSS (bytes): immediate=46618624, steady at 2.503386499s=46630912
@@ -313,7 +327,10 @@ MEASURE default host uplink eth0 outgoing mesh packets: 0 packets captured
     physical_test.go:439: ordinary KVM Guest KASLR enabled=false, SRSO Vulnerable: Safe RET, no microcode
     physical_test.go:389: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
     physical_test.go:389: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:400: L2 gzip image=4252672 bytes; paired heartbeat samples=[362.274884ms 271.213013ms 266.13518ms 357.74601ms 357.794651ms 361.582448ms 362.741176ms 371.327631ms 264.49041ms 263.861618ms 260.145656ms 351.013013ms 359.515445ms 392.956581ms 362.646704ms 298.245537ms 270.272723ms 259.825683ms 377.174532ms 379.60159ms]
+    physical_test.go:401: L2 gzip idle VMM and filesystem PSS samples (bytes)=[44414976 44460032 44341248 44513280 44345344 44472320 44488704 44419072 44357632 44406784 44484608 44341248 44398592 44333056 44472320 44414976 44427264 44414976 44447744 44414976]
     physical_test.go:402: L2 gzip paired cold heartbeat P95=379.60159ms, n=20, limit=200ms
+    physical_test.go:402: L2 gzip paired cold heartbeat threshold exceeded
     physical_test.go:408: L2 idle VMM and filesystem PSS (bytes): immediate=44390400, steady at 2.503469786s=37394432
     physical_test.go:402: L2 LZ4 paired cold heartbeat P95=338.789887ms, n=20, limit=200ms
     physical_test.go:408: L2 idle VMM and filesystem PSS (bytes): immediate=46450688, steady at 2.502970222s=37324800
@@ -356,7 +373,10 @@ MEASURE default host uplink eth0 outgoing mesh packets: 0 packets captured
     physical_test.go:439: ordinary KVM Guest KASLR enabled=false, SRSO Not affected
     physical_test.go:389: ordinary KVM Guest KASLR enabled=true, SRSO Not affected
     physical_test.go:389: ordinary KVM Guest KASLR enabled=true, SRSO Not affected
+    physical_test.go:400: L2 gzip image=4252672 bytes; paired heartbeat samples=[223.630144ms 208.983131ms 209.604609ms 211.980346ms 208.140497ms 211.142329ms 209.870562ms 218.661589ms 229.043033ms 208.244577ms 208.290931ms 210.694853ms 210.973588ms 217.822139ms 210.298753ms 207.664102ms 215.381693ms 215.21193ms 214.44953ms 212.535953ms]
+    physical_test.go:401: L2 gzip idle VMM and filesystem PSS samples (bytes)=[44446720 44463104 44459008 44441600 44504064 44512256 44446720 44459008 44569600 44516352 44438528 44467200 44524544 44581888 44449792 44525568 44523520 44512256 44450816 44454912]
     physical_test.go:402: L2 gzip paired cold heartbeat P95=223.630144ms, n=20, limit=200ms
+    physical_test.go:402: L2 gzip paired cold heartbeat threshold exceeded
     physical_test.go:408: L2 idle VMM and filesystem PSS (bytes): immediate=44515328, steady at 2.503133238s=37511168
     physical_test.go:402: L2 LZ4 paired cold heartbeat P95=196.518147ms, n=20, limit=200ms
     physical_test.go:408: L2 idle VMM and filesystem PSS (bytes): immediate=46662656, steady at 2.501779754s=37528576
@@ -397,5 +417,244 @@ MEASURE OOM-kill/PID-limit counters (0, 1) -> (4, 1); peak RAM changes (%) [0.02
 MEASURE after OOM: worker=FAILED, peer exec=0, task=RUNNING
 MEASURE 9.999852s, 890 API calls, P99=16.512 ms, RX=146311.6 PPS, CPU/quota=0.9990, RX counters=32, sample spans=9.439/8.990 ms
 MEASURE production br-lab forward hook=147483.0 PPS
+MEASURE loaded br-lab conntrack entries 0 -> 0
+MEASURE default host uplink eth0 outgoing mesh packets: 0 packets captured
+
+# v20 | https://github.com/AI4Tuffy/sbox/actions/runs/47200407649/job/144590144448
+Building Linux 6.8.12 L2 kernel; full output in l2-kernel.log
+Recompressing the same Linux 6.8.12 L2 kernel with LZ4; full output in l2-kernel-lz4.log
+--- PASS: TestPhysicalL2RAMFormats (5.24s)
+    --- PASS: TestPhysicalL2RAMFormats/L2 (5.24s)
+        --- PASS: TestPhysicalL2RAMFormats/L2/MixedDiskRestore (3.20s)
+        --- PASS: TestPhysicalL2RAMFormats/L2/NativeParkedGroup (2.04s)
+    physical_test.go:417: L2 cold heartbeat P95=280.395083ms, n=20, limit=200ms
+    physical_test.go:423: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:438: L2 legacy PVH ELF cold heartbeat P95=212.712076ms, n=20
+    physical_test.go:440: ordinary KVM Guest KASLR enabled=false, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:390: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:390: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:401: L2 gzip image=3564544 bytes; paired heartbeat samples=[259.708673ms 340.702611ms 338.923668ms 335.730307ms 334.35478ms 240.666255ms 248.739374ms 242.750221ms 251.259664ms 339.601547ms 335.905605ms 335.156342ms 343.317366ms 246.658713ms 247.573451ms 249.079199ms 258.323884ms 346.741049ms 347.358912ms 345.179225ms]
+    physical_test.go:402: L2 gzip idle VMM and filesystem PSS samples (bytes)=[40123392 40164352 40123392 40078336 40045568 40053760 40139776 40041472 40078336 40127488 40102912 40139776 40057856 40111104 40119296 40172544 40074240 40164352 40123392 40156160]
+    physical_test.go:403: L2 gzip paired cold heartbeat P95=346.741049ms, n=20, limit=200ms
+    physical_test.go:403: L2 gzip paired cold heartbeat threshold exceeded
+    physical_test.go:409: L2 idle VMM and filesystem PSS (bytes): immediate=40184832, steady at 2.503406263s=35347456
+    physical_test.go:403: L2 LZ4 paired cold heartbeat P95=322.745918ms, n=20, limit=200ms
+    physical_test.go:409: L2 idle VMM and filesystem PSS (bytes): immediate=41692160, steady at 2.502715955s=35240960
+    physical_test.go:450: L2 idle VMM and filesystem PSS (bytes): immediate=40160256, steady at 2.503484153s=35322880
+    physical_test.go:463: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:521: L2 reflink, VM-memory restore and virtiofs reattachment P95=152.211976ms, n=20, limit=80ms
+    physical_test.go:525: L2 post-restore cgroup PSS=37747712 bytes
+    physical_test.go:874: 5 L2 readers of 1 GiB, peak host MemAvailable decrease=19435520 bytes
+    physical_test.go:193: L1 cold guest-ready P95=22.343004ms, n=20, limit=60ms
+    physical_test.go:258: L1 guest interrupt P95=2.622434ms, n=24, limit=50ms
+Measuring full Pi restore with anonymous guest RAM
+MEASURE real Pi + L2 full REST warm restore n=20 P95=167.236 ms (gate <=80 ms)
+MEASURE separate profiled REST restore: 151.200 ms
+PASS rejected real Pi restore preserved live workspace, RAM, instructions, conversation and confirmed usage
+2026/12/03 21:13:32 SBOX REST restore phase +14.00588ms previous VM parked
+2026/12/03 21:13:32 SBOX REST restore phase +92.618343ms replacement RAM restored
+2026/12/03 21:13:32 SBOX REST restore phase +115.296543ms workspace remounted
+2026/12/03 21:13:32 SBOX REST restore phase +123.431286ms SQLite restore committed
+2026/12/03 21:13:32 SBOX REST restore phase +148.668163ms previous VM retired
+2026/12/03 21:13:32 SBOX REST restore phase +150.473989ms HTTP response written
+PASS after SIGKILL and real daemon restart: original workspace, original guest tmpfs, original Pi provider context and unchanged usage; cold REST restore=1823.705 ms
+Measuring full Pi restore with xfs guest RAM
+MEASURE real Pi + L2 full REST warm restore n=20 P95=177.697 ms (gate <=80 ms)
+MEASURE separate profiled REST restore: 172.697 ms
+PASS rejected real Pi restore preserved live workspace, RAM, instructions, conversation and confirmed usage
+2026/12/03 21:13:51 SBOX REST restore phase +31.358712ms previous VM parked
+2026/12/03 21:13:51 SBOX REST restore phase +92.398692ms replacement RAM restored
+2026/12/03 21:13:51 SBOX REST restore phase +145.492902ms workspace remounted
+2026/12/03 21:13:51 SBOX REST restore phase +153.45918ms SQLite restore committed
+2026/12/03 21:13:51 SBOX REST restore phase +171.417705ms previous VM retired
+2026/12/03 21:13:51 SBOX REST restore phase +172.060611ms HTTP response written
+PASS after SIGKILL and real daemon restart: original workspace, original guest tmpfs, original Pi provider context and unchanged usage; cold REST restore=1693.773 ms
+MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=25.591 ms
+PASS production crun Guest live-log tail and resume offsets 8208/40976, 40993 stored bytes, natural close and complete REST ranges
+MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [37.96319191776467, 3.667621776504298]; CPU changes (percentage points) [1.0902646930230062, 0.023146069266781907]
+MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 1); peak RAM changes (%) [0.0, 2.1006080707573247]; CPU changes (percentage points) [0.0, 0.005140592185244985]
+MEASURE OOM-kill/PID-limit counters (0, 1) -> (0, 1); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0, 0.0165037386881261]
+MEASURE OOM-kill/PID-limit counters (0, 1) -> (4, 1); peak RAM changes (%) [0.03620003102859803, 2.5466893039049237]; CPU changes (percentage points) [0.010394505453643461, 0.10613165811391961]
+MEASURE after OOM: worker=FAILED, peer exec=0, task=RUNNING
+MEASURE 10.000024s, 900 API calls, P99=15.073 ms, RX=130805.0 PPS, CPU/quota=0.9908, RX counters=32, sample spans=11.314/11.214 ms
+MEASURE production br-lab forward hook=130971.2 PPS
+MEASURE loaded br-lab conntrack entries 0 -> 0
+MEASURE default host uplink eth0 outgoing mesh packets: 0 packets captured
+
+# v21 | https://github.com/AI4Tuffy/sbox/actions/runs/47201020923/job/144592364771
+--- PASS: TestPhysicalL2RAMFormats (9.51s)
+    --- PASS: TestPhysicalL2RAMFormats/L2 (9.51s)
+        --- PASS: TestPhysicalL2RAMFormats/L2/MixedDiskRestore (6.62s)
+        --- PASS: TestPhysicalL2RAMFormats/L2/NativeParkedGroup (2.89s)
+    physical_test.go:417: L2 cold heartbeat P95=229.153355ms, n=20, limit=200ms
+    physical_test.go:423: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:438: L2 legacy PVH ELF cold heartbeat P95=237.958636ms, n=20
+    physical_test.go:440: ordinary KVM Guest KASLR enabled=false, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:390: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:390: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:401: L2 gzip image=4252672 bytes; paired heartbeat samples=[216.895459ms 301.591242ms 295.415555ms 297.716007ms 299.013216ms 297.487497ms 218.989705ms 212.670192ms 217.755067ms 211.98286ms 244.763628ms 290.723885ms 299.00224ms 303.732517ms 301.842656ms 213.637853ms 237.434955ms 216.648662ms 224.886688ms 214.083505ms]
+    physical_test.go:402: L2 gzip idle VMM and filesystem PSS samples (bytes)=[44527616 44519424 44490752 44417024 44584960 44437504 44453888 44503040 44478464 44490752 44568576 44515328 44519424 44531712 44437504 44462080 44523520 44428288 44445696 44511232]
+    physical_test.go:403: L2 gzip paired cold heartbeat P95=301.842656ms, n=20, limit=200ms
+    physical_test.go:403: L2 gzip paired cold heartbeat threshold exceeded
+    physical_test.go:409: L2 idle VMM and filesystem PSS (bytes): immediate=44519424, steady at 2.50341816s=37523456
+    physical_test.go:403: L2 LZ4 paired cold heartbeat P95=277.981328ms, n=20, limit=200ms
+    physical_test.go:409: L2 idle VMM and filesystem PSS (bytes): immediate=46657536, steady at 2.503178978s=37527552
+    physical_test.go:450: L2 idle VMM and filesystem PSS (bytes): immediate=44494848, steady at 2.503352027s=37494784
+    physical_test.go:463: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:521: L2 reflink, VM-memory restore and virtiofs reattachment P95=153.373425ms, n=20, limit=80ms
+    physical_test.go:525: L2 post-restore cgroup PSS=39915520 bytes
+    physical_test.go:874: 5 L2 readers of 1 GiB, peak host MemAvailable decrease=17723392 bytes
+    physical_test.go:193: L1 cold guest-ready P95=20.215596ms, n=20, limit=60ms
+    physical_test.go:258: L1 guest interrupt P95=2.598466ms, n=24, limit=50ms
+Measuring full Pi restore mode=anonymous, file RAM=0, legacy unplug=0
+MEASURE real Pi + L2 full REST warm restore n=20 P95=227.566 ms (gate <=80 ms)
+MEASURE separate profiled REST restore: 149.998 ms
+PASS rejected real Pi restore preserved live workspace, RAM, instructions, conversation and confirmed usage
+2026/12/03 21:01:22 SBOX REST restore phase +15.682643ms previous VM parked
+2026/12/03 21:01:22 SBOX REST restore phase +93.952532ms replacement RAM restored
+2026/12/03 21:01:22 SBOX REST restore phase +120.228331ms workspace remounted
+2026/12/03 21:01:22 SBOX REST restore phase +128.829941ms SQLite restore committed
+2026/12/03 21:01:22 SBOX REST restore phase +148.63229ms previous VM retired
+2026/12/03 21:01:22 SBOX REST restore phase +149.355213ms HTTP response written
+PASS after SIGKILL and real daemon restart: original workspace, original guest tmpfs, original Pi provider context and unchanged usage; cold REST restore=1591.282 ms
+Measuring full Pi restore mode=xfs, file RAM=1, legacy unplug=0
+MEASURE real Pi + L2 full REST warm restore n=20 P95=362.865 ms (gate <=80 ms)
+MEASURE separate profiled REST restore: 166.270 ms
+PASS rejected real Pi restore preserved live workspace, RAM, instructions, conversation and confirmed usage
+2026/12/03 21:01:47 SBOX REST restore phase +34.135625ms previous VM parked
+2026/12/03 21:01:47 SBOX REST restore phase +48.513617ms replacement RAM restored
+2026/12/03 21:01:47 SBOX REST restore phase +126.842325ms workspace remounted
+2026/12/03 21:01:47 SBOX REST restore phase +136.988894ms SQLite restore committed
+2026/12/03 21:01:47 SBOX REST restore phase +154.438144ms previous VM retired
+2026/12/03 21:01:47 SBOX REST restore phase +165.551091ms HTTP response written
+PASS after SIGKILL and real daemon restart: original workspace, original guest tmpfs, original Pi provider context and unchanged usage; cold REST restore=1773.162 ms
+Measuring full Pi restore mode=unplug, file RAM=0, legacy unplug=1
+MEASURE real Pi + L2 full REST warm restore n=20 P95=252.155 ms (gate <=80 ms)
+MEASURE separate profiled REST restore: 141.260 ms
+PASS rejected real Pi restore preserved live workspace, RAM, instructions, conversation and confirmed usage
+2026/12/03 21:02:14 SBOX REST restore phase +10.948616ms previous VM parked
+2026/12/03 21:02:14 SBOX REST restore phase +62.521974ms replacement RAM restored
+2026/12/03 21:02:14 SBOX REST restore phase +109.488882ms workspace remounted
+2026/12/03 21:02:14 SBOX REST restore phase +117.438572ms SQLite restore committed
+2026/12/03 21:02:14 SBOX REST restore phase +139.095505ms previous VM retired
+2026/12/03 21:02:14 SBOX REST restore phase +139.837811ms HTTP response written
+PASS after SIGKILL and real daemon restart: original workspace, original guest tmpfs, original Pi provider context and unchanged usage; cold REST restore=1550.523 ms
+MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=23.434 ms
+PASS production crun Guest live-log tail and resume offsets 8208/40976, 40993 stored bytes, natural close and complete REST ranges
+PASS production cold L1 terminal starts only the second configured node, reconnects, and revokes the cookie with zero token/model activity
+MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [0.0, 2.3917995444191344]; CPU changes (percentage points) [0.00175651835578448, 0.011144169911591575]
+MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 1); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0009081426851971561, 0.012064839573415823]
+MEASURE OOM-kill/PID-limit counters (0, 1) -> (0, 1); peak RAM changes (%) [0.0, 2.726766833611575]; CPU changes (percentage points) [0.0, 0.013988318786038442]
+MEASURE OOM-kill/PID-limit counters (0, 1) -> (4, 1); peak RAM changes (%) [0.048366294067067925, 1.1589403973509933]; CPU changes (percentage points) [0.010279822872631725, 0.015555674507676129]
+MEASURE after OOM: worker=FAILED, peer exec=0, task=RUNNING
+MEASURE 10.000678s, 900 API calls, P99=12.063 ms, RX=157596.3 PPS, CPU/quota=0.9990, RX counters=32, sample spans=9.993/11.181 ms
+MEASURE production br-lab forward hook=159041.2 PPS
+MEASURE loaded br-lab conntrack entries 0 -> 0
+MEASURE default host uplink eth0 outgoing mesh packets: 0 packets captured
+
+# w21 | https://github.com/AI4Tuffy/sbox/actions/runs/47201025115/job/144592379227
+    physical_test.go:193: L1 cold guest-ready P95=19.582042ms, n=20, limit=60ms
+    physical_test.go:258: L1 guest interrupt P95=3.030698ms, n=24, limit=50ms
+MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=21.389 ms
+PASS production crun Guest live-log tail and resume offsets 8208/40976, 40993 stored bytes, natural close and complete REST ranges
+PASS production cold L1 terminal starts only the second configured node, reconnects, and revokes the cookie with zero token/model activity
+MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [0.0, 2.304665542439573]; CPU changes (percentage points) [0.0, 0.009386853616467489]
+MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 1); peak RAM changes (%) [0.0, 1.7758046614872365]; CPU changes (percentage points) [0.0, 0.008466143759284159]
+MEASURE OOM-kill/PID-limit counters (0, 1) -> (0, 1); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0, 0.027188963551272552]
+MEASURE OOM-kill/PID-limit counters (0, 1) -> (4, 1); peak RAM changes (%) [0.04277617367126511, 2.247191011235955]; CPU changes (percentage points) [0.010180231253254847, 0.020414760707597637]
+MEASURE after OOM: worker=FAILED, peer exec=0, task=RUNNING
+MEASURE 9.999931s, 914 API calls, P99=11.304 ms, RX=161110.2 PPS, CPU/quota=0.9991, RX counters=32, sample spans=8.953/8.670 ms
+MEASURE production br-lab forward hook=163441.3 PPS
+MEASURE loaded br-lab conntrack entries 0 -> 0
+MEASURE default host uplink eth0 outgoing mesh packets: 0 packets captured
+
+# w22 | https://github.com/AI4Tuffy/sbox/actions/runs/47203237780/job/144600308678
+    physical_test.go:193: L1 cold guest-ready P95=23.078454ms, n=20, limit=60ms
+    physical_test.go:258: L1 guest interrupt P95=2.590268ms, n=24, limit=50ms
+MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=14.332 ms
+PASS production crun Guest live-log tail and resume offsets 8208/40976, 40993 stored bytes, natural close and complete REST ranges
+PASS production cold L1 terminal starts only the second configured node, reconnects, and revokes the cookie with zero token/model activity
+MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [0.09979515730868217, 4.271070615034168]; CPU changes (percentage points) [0.0, 0.004595370986299405]
+MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 1); peak RAM changes (%) [0.0, 1.9115237575095576]; CPU changes (percentage points) [0.0, 0.005450308137931681]
+MEASURE OOM-kill/PID-limit counters (0, 1) -> (0, 1); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0, 0.023738945940344314]
+MEASURE OOM-kill/PID-limit counters (0, 1) -> (4, 1); peak RAM changes (%) [0.046226742170345544, 2.4788732394366195]; CPU changes (percentage points) [0.010255729433756277, 0.02714451275453865]
+MEASURE after OOM: worker=FAILED, peer exec=0, task=RUNNING
+MEASURE 10.000372s, 915 API calls, P99=18.036 ms, RX=138505.3 PPS, CPU/quota=0.9971, RX counters=32, sample spans=10.374/10.964 ms
+MEASURE production br-lab forward hook=139040.2 PPS
+MEASURE loaded br-lab conntrack entries 0 -> 0
+MEASURE default host uplink eth0 outgoing mesh packets: 0 packets captured
+
+# v22 | https://github.com/AI4Tuffy/sbox/actions/runs/47203784789/job/144602265662
+--- PASS: TestPhysicalL2RAMFormats (5.35s)
+    --- PASS: TestPhysicalL2RAMFormats/L2 (5.35s)
+        --- PASS: TestPhysicalL2RAMFormats/L2/MixedDiskRestore (3.32s)
+        --- PASS: TestPhysicalL2RAMFormats/L2/NativeParkedGroup (2.03s)
+    physical_test.go:417: L2 cold heartbeat P95=267.811977ms, n=20, limit=200ms
+    physical_test.go:423: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:438: L2 legacy PVH ELF cold heartbeat P95=206.356373ms, n=20
+    physical_test.go:440: ordinary KVM Guest KASLR enabled=false, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:390: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:390: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:401: L2 gzip image=4252672 bytes; paired heartbeat samples=[267.018699ms 336.302308ms 340.951491ms 339.443256ms 338.097008ms 259.321796ms 256.912913ms 254.510335ms 249.123349ms 337.620407ms 340.579635ms 345.255495ms 344.385105ms 255.147638ms 256.389183ms 330.092989ms 252.804358ms 332.081219ms 337.073128ms 345.234531ms]
+    physical_test.go:402: L2 gzip idle VMM and filesystem PSS samples (bytes)=[44447744 44464128 44398592 44394496 44336128 44500992 44345344 44500992 44414976 44513280 44386304 44410880 44394496 44398592 44382208 44402688 44431360 44386304 44468224 44451840]
+    physical_test.go:403: L2 gzip paired cold heartbeat P95=345.234531ms, n=20, limit=200ms
+    physical_test.go:403: L2 gzip paired cold heartbeat threshold exceeded
+    physical_test.go:409: L2 idle VMM and filesystem PSS (bytes): immediate=44460032, steady at 2.50279398s=37459968
+    physical_test.go:403: L2 LZ4 paired cold heartbeat P95=313.713087ms, n=20, limit=200ms
+    physical_test.go:409: L2 idle VMM and filesystem PSS (bytes): immediate=46467072, steady at 2.50323259s=37341184
+    physical_test.go:450: L2 idle VMM and filesystem PSS (bytes): immediate=44419072, steady at 2.503167581s=37459968
+    physical_test.go:463: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:521: L2 reflink, VM-memory restore and virtiofs reattachment P95=162.618735ms, n=20, limit=80ms
+    physical_test.go:525: L2 post-restore cgroup PSS=39790592 bytes
+    physical_test.go:874: 5 L2 readers of 1 GiB, peak host MemAvailable decrease=8298496 bytes
+    physical_test.go:193: L1 cold guest-ready P95=20.274015ms, n=20, limit=60ms
+    physical_test.go:258: L1 guest interrupt P95=2.609898ms, n=24, limit=50ms
+Measuring full Pi restore mode=anonymous, file RAM=0, legacy unplug=0
+MEASURE real Pi + L2 full REST warm restore n=20 P95=163.843 ms (gate <=80 ms)
+MEASURE separate profiled REST restore: 127.422 ms
+PASS rejected real Pi restore preserved live workspace, RAM, instructions, conversation and confirmed usage
+2026/12/03 21:15:59 SBOX REST restore phase +14.330796ms previous VM parked
+2026/12/03 21:15:59 SBOX REST restore phase +70.204997ms replacement RAM restored
+2026/12/03 21:15:59 SBOX REST restore phase +97.196926ms workspace remounted
+2026/12/03 21:15:59 SBOX REST restore phase +101.250375ms SQLite restore committed
+2026/12/03 21:15:59 SBOX REST restore phase +125.31872ms previous VM retired
+2026/12/03 21:15:59 SBOX REST restore phase +126.584701ms HTTP response written
+PASS after SIGKILL and real daemon restart: original workspace, original guest tmpfs, original Pi provider context and unchanged usage; cold REST restore=1782.374 ms
+Measuring full Pi restore mode=xfs, file RAM=1, legacy unplug=0
+MEASURE real Pi + L2 full REST warm restore n=20 P95=169.243 ms (gate <=80 ms)
+MEASURE separate profiled REST restore: 118.589 ms
+PASS rejected real Pi restore preserved live workspace, RAM, instructions, conversation and confirmed usage
+2026/12/03 21:16:17 SBOX REST restore phase +31.987371ms previous VM parked
+2026/12/03 21:16:17 SBOX REST restore phase +48.775753ms replacement RAM restored
+2026/12/03 21:16:17 SBOX REST restore phase +92.500204ms workspace remounted
+2026/12/03 21:16:17 SBOX REST restore phase +96.553173ms SQLite restore committed
+2026/12/03 21:16:17 SBOX REST restore phase +116.734403ms previous VM retired
+2026/12/03 21:16:17 SBOX REST restore phase +117.747032ms HTTP response written
+PASS after SIGKILL and real daemon restart: original workspace, original guest tmpfs, original Pi provider context and unchanged usage; cold REST restore=1846.601 ms
+Measuring full Pi restore mode=unplug, file RAM=0, legacy unplug=1
+MEASURE real Pi + L2 full REST warm restore n=20 P95=195.421 ms (gate <=80 ms)
+MEASURE separate profiled REST restore: 179.356 ms
+PASS rejected real Pi restore preserved live workspace, RAM, instructions, conversation and confirmed usage
+2026/12/03 21:16:34 SBOX REST restore phase +13.815135ms previous VM parked
+2026/12/03 21:16:34 SBOX REST restore phase +85.106021ms replacement RAM restored
+2026/12/03 21:16:34 SBOX REST restore phase +146.301228ms workspace remounted
+2026/12/03 21:16:34 SBOX REST restore phase +150.494879ms SQLite restore committed
+2026/12/03 21:16:34 SBOX REST restore phase +177.859363ms previous VM retired
+2026/12/03 21:16:34 SBOX REST restore phase +178.787664ms HTTP response written
+PASS after SIGKILL and real daemon restart: original workspace, original guest tmpfs, original Pi provider context and unchanged usage; cold REST restore=1658.781 ms
+PASS actual daemon/Chromium opened and refreshed a native Pi checkpoint link and explicitly restored the selected real L2 workspace
+PASS actual daemon/Chromium applied lab-mesh without a model turn and executed guest shell commands after a cold connection and reconnect at zero token usage
+PASS embedded workbench, HttpOnly login/logout, task creation, persisted selection, live replay, and fail-closed terminal
+PASS after the untimed Chromium restore: real Pi provider context, L2 tmpfs and workspace selected the original branch; confirmed usage was preserved
+MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=13.096 ms
+PASS production crun Guest live-log tail and resume offsets 8208/40976, 40993 stored bytes, natural close and complete REST ranges
+PASS production cold L1 terminal starts only the second configured node, reconnects, and revokes the cookie with zero token/model activity
+MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [0.0, 2.2752497225305217]; CPU changes (percentage points) [0.0, 0.01711662030834002]
+MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 1); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0, 0.003732536068762893]
+MEASURE OOM-kill/PID-limit counters (0, 1) -> (0, 1); peak RAM changes (%) [0.23447298107857573, 3.420195439739414]; CPU changes (percentage points) [0.0, 0.009053559262385533]
+MEASURE OOM-kill/PID-limit counters (0, 1) -> (4, 1); peak RAM changes (%) [0.043725404459991256, 2.333152468800868]; CPU changes (percentage points) [0.012374990227662341, 0.05030734886819224]
+MEASURE after OOM: worker=FAILED, peer exec=0, task=RUNNING
+MEASURE 10.000301s, 918 API calls, P99=5.416 ms, RX=140640.0 PPS, CPU/quota=0.9941, RX counters=32, sample spans=10.842/11.288 ms
+MEASURE production br-lab forward hook=141228.7 PPS
 MEASURE loaded br-lab conntrack entries 0 -> 0
 MEASURE default host uplink eth0 outgoing mesh packets: 0 packets captured

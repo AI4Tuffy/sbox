@@ -96,6 +96,8 @@ In `02737390`, the post-heartbeat reports completed on real KVM for the protecte
 
 In `707c1395`, the protected compressed kernels again completed the reports. The default gzip image measured 235.381 ms cold P95. With free-page reporting enabled, steady PSS after 2.5 s was 37,511,168 bytes for gzip and 37,528,576 bytes for LZ4. The immediate LZ4 peak exceeded 45,000,000 bytes. The native runtime restore measured 79.764 ms P95 with post-restore cgroup PSS at 40,033,280 bytes. [Hosted boot, memory and runtime-restore measurements](https://github.com/AI4Tuffy/sbox/actions/runs/47199432491/job/144586603081)
 
+The size-optimized comparison in `793f5b4b` retained KASLR on both compressed images. The paired gzip and LZ4 images measured 346.741 and 322.746 ms cold P95, with peak immediate PSS of 40,172,544 and 41,864,192 bytes respectively. Both stayed within the memory limit and exceeded the cold-start time limit. [Hosted size-optimized comparison](https://github.com/AI4Tuffy/sbox/actions/runs/47200407649/job/144590144448)
+
 ## Restore failure and cleanup regression checks
 
 `go test -race -v ./internal/runtime` exercised these failure cases without privileged host dependencies.
@@ -108,3 +110,7 @@ In `707c1395`, the protected compressed kernels again completed the reports. The
 - A policy change on a retired network link returns an availability error.
 
 The physical L2 suite also injects a rejected session commit after workspace reattachment. It checks guest workspace availability at the commit callback and original file contents after rollback. That test requires a real CHV guest and remains unavailable in this executor. If physical cleanup cannot remove a sandbox bundle, the verifier retains its runtime state, XFS quota and workspace for recovery.
+
+In hosted KVM run `6a793118`, `MixedDiskRestore` reattached both legacy unplugged/anonymous and native protocol/file-backed checkpoints in both directions. For each direction, a rejected callback preserved the prior workspace and random tmpfs pages, and the committed branch supported guest-to-host and host-to-guest workspace I/O and a renewed checkpoint. `NativeParkedGroup` resumed the same two original VMs after rejection, preserving both RAM payloads and their distinct read-only and writable source policies. A later commit restored both nodes. [Hosted mixed-format and parked-group results](https://github.com/AI4Tuffy/sbox/actions/runs/47201020923/job/144592364771)
+
+The same runner verified that L3 GDB is disabled by default. With debugging enabled, GDB 15 attached to the private Unix socket and detached in batch mode, after which the Guest answered its heartbeat. The exercised workspace could not see the socket. The runner also completed 20 L3 boots using the runtime EROFS image, and five concurrent L2 readers of its 1 GiB fixture reduced host `MemAvailable` by 17,723,392 bytes at peak. [Hosted L3 debug and shared image results](https://github.com/AI4Tuffy/sbox/actions/runs/47201020923/job/144592364771)

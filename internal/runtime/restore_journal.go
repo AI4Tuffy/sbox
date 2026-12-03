@@ -209,16 +209,15 @@ func (j *restoreJournal) advance(phase string) error {
 }
 
 func syncDirectories(paths ...string) error {
-	for _, path := range paths {
-		f, err := openDirectory(path)
+	// Each set is a single durability barrier. No rename or journal phase
+	// change occurs until every directory has reached stable storage.
+	return runParallel(len(paths), func(i int) error {
+		f, err := openDirectory(paths[i])
 		if err != nil {
 			return err
 		}
-		if err = errors.Join(f.Sync(), f.Close()); err != nil {
-			return err
-		}
-	}
-	return nil
+		return errors.Join(f.Sync(), f.Close())
+	})
 }
 
 func (j *restoreJournal) place(ctx context.Context) error {

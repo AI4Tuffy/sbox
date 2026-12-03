@@ -25,7 +25,7 @@ sudo deploy/prepare-host.sh bin /var/lib/sbox
 sudo systemctl start sboxd.service
 ```
 
-Make both image mounts persistent for service restarts. Keep the static guest file installed in `/opt/sbox/bin` synchronized with the embedded guest in the base image. The service uses `/var/lib/sbox` by default. Set the corresponding `-data` flag and mount dependency in a systemd override when relocating it. Rootfs assets and runtime binaries are trusted deployment inputs.
+Make both image mounts persistent for service restarts. Keep the static guest file installed in `/opt/sbox/bin` synchronized with the embedded guest in the base image. The service uses `/var/lib/sbox` by default. To use another private, root-owned XFS directory, pass its path as the second argument to `prepare-host.sh`. The installer configures the service mount dependency, daemon data argument and default quota registry for that path. An explicit `SBOX_QUOTA_REGISTRY` in `/etc/sbox/runtime.env` takes precedence. The four host executables, including the stdio MCP server, are installed in `/opt/sbox/bin`. Rootfs assets and runtime binaries are trusted deployment inputs.
 
 To share a versioned runtime tree, arrange its files relative to `/opt/runtimes`, then build and mount its uncompressed EROFS image.
 
