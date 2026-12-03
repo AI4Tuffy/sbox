@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sbox/internal/launch"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -396,18 +397,22 @@ func (m *Manager) Start(ctx context.Context, spec NodeSpec) (*Node, error) {
 	}
 	if err == nil {
 		err = n.awaitGuest(boot)
-		n.bootPhase("guest heartbeat")
+		if err == nil {
+			n.bootPhase("guest heartbeat")
+		}
 	}
 	if err != nil {
 		stop, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stopCancel()
+		stopErr := n.Stop(stop)
 		if tail := n.Diagnostics(); len(tail) > 0 {
-			if len(tail) > 8 {
-				tail = tail[len(tail)-8:]
+			if spec.traceBoot {
+				tail = slices.DeleteFunc(tail, func(line string) bool { return strings.Contains(line, "Kernel Offset:") })
 			}
+			tail = tail[max(0, len(tail)-8):]
 			err = errors.Join(err, fmt.Errorf("sandbox diagnostics: %s", strings.Join(tail, "\n")))
 		}
-		return nil, errors.Join(err, n.Stop(stop))
+		return nil, errors.Join(err, stopErr)
 	}
 	return n, nil
 }
@@ -519,19 +524,30 @@ func (n *Node) startInGroup(cmd *exec.Cmd, group string, expectedExit bool) (*sa
 }
 
 func (n *Node) fail(err error) {
+	n.failAfterSerialDrain(err, 0)
+}
+
+func (n *Node) failAfterSerialDrain(err error, drain time.Duration) {
 	n.stopMu.Lock()
 	defer n.stopMu.Unlock()
 	if n.stopped {
 		return
 	}
-	killErr := os.WriteFile(filepath.Join(n.group, "cgroup.kill"), []byte("1"), 0)
-	if errors.Is(killErr, os.ErrNotExist) {
-		killErr = nil
-	}
 	n.stateMu.Lock()
-	n.err = errors.Join(n.err, err, killErr)
+	n.err = errors.Join(n.err, err)
 	n.stateMu.Unlock()
 	n.doneOnce.Do(func() { close(n.done) })
+	if drain > 0 {
+		// Failed diagnostic boots have no user session. Leave the device alive
+		// briefly so a split UART write retains the kernel's panic reason.
+		time.Sleep(drain)
+	}
+	killErr := os.WriteFile(filepath.Join(n.group, "cgroup.kill"), []byte("1"), 0)
+	if killErr != nil && !errors.Is(killErr, os.ErrNotExist) {
+		n.stateMu.Lock()
+		n.err = errors.Join(n.err, killErr)
+		n.stateMu.Unlock()
+	}
 }
 
 func (n *Node) Stop(ctx context.Context) error {

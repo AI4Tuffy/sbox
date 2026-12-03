@@ -259,6 +259,7 @@ prepare_l3_kernel() {
     cp -- "$repo/deploy/guest-x86_64.defconfig" "$baseline/.config" || return 1
     printf 'Building Linux 6.8.12 L3 kernel; full output in l3-kernel.log\n'
     if ! (make -C "$source" O="$baseline" olddefconfig && \
+        grep -qx CONFIG_CPU_SRSO=y "$baseline/.config" && \
         make -C "$source" O="$baseline" -j"$(nproc)" CFLAGS_security.o=-Wno-error=missing-prototypes \
             CFLAGS_cpufreq.o=-Wno-error=address bzImage) > "$evidence/l3-kernel.log" 2>&1; then
         tail -n 30 "$evidence/l3-kernel.log" >&2
@@ -486,6 +487,11 @@ full() {
             exit 1
         fi
     done
+    if ! sudo -n cmp -- "$repo/bin/sbox-guest" "$guest"; then
+        printf 'Base EROFS guest differs from the qualification build\n' >&2
+        exit 1
+    fi
+    sudo -n sha256sum -- "$repo/bin/sbox-guest" "$guest" | tee "$evidence/guest.SHA256SUMS"
     sudo -n "$guest" --capabilities
     truncate -s 7G "$stage/xfs.img"
     loop=$(sudo -n losetup --find --show "$stage/xfs.img")

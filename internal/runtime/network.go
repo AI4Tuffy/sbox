@@ -83,7 +83,7 @@ func networkReady() error {
 	if os.Geteuid() != 0 {
 		return unavailable("network namespaces require host root")
 	}
-	return checkTools("ip", "nft", "socat", "tc", "ss")
+	return checkTools("ip", "bridge", "nft", "socat", "tc", "ss")
 }
 func policyValid(p string) bool {
 	return p == "offline" || p == "lab-mesh" || p == "pull-only" || p == "audited"
@@ -339,6 +339,13 @@ func (l *link) preparePort(ctx context.Context) error {
 		if err == nil {
 			err = t.nft(ctx, bridgePolicy)
 		}
+		if err == nil {
+			// The native bridge hooks enforce firewall policy before any port
+			// is attached. Avoid running the legacy routed hooks a second time
+			// for transit frames in this private, uplink-free namespace.
+			_, err = t.command(ctx, "", "netns", "exec", t.ns, "sh", "-ec",
+				`for name in iptables ip6tables arptables; do f=/proc/sys/net/bridge/bridge-nf-call-$name; if [ -e "$f" ]; then printf '0\n' > "$f"; fi; done`)
+		}
 		if err != nil {
 			cleanup, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
@@ -346,7 +353,12 @@ func (l *link) preparePort(ctx context.Context) error {
 		}
 		t.bridged = true
 	}
-	if err := t.in(ctx, "link", "set", l.dev, "master", "br-lab"); err != nil {
+	// The ingress firewall admits just one MAC per port. Install its
+	// unicast destination once instead of relearning it on every frame.
+	if err := t.batch(ctx, t.ns, "link set "+l.dev+" master br-lab\nlink set "+l.dev+" type bridge_slave learning off\n"); err != nil {
+		return err
+	}
+	if err := t.ip(ctx, "netns", "exec", t.ns, "bridge", "fdb", "replace", l.mac, "dev", l.dev, "master", "static"); err != nil {
 		return err
 	}
 	if err := t.ip(ctx, "netns", "exec", t.ns, "tc", "qdisc", "replace", "dev", l.dev, "root", "tbf", "rate", "16mbit", "burst", "32kb", "latency", "40ms"); err != nil {

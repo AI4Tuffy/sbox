@@ -81,7 +81,14 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 		vm.fsGroup = filepath.Join(primaryGroup, "virtiofs")
 	}
 	n.vm = vm
-	n.diagnostics.onPanic = func() { n.fail(errors.New("guest kernel panicked")) }
+	n.diagnostics.onPanic = func() {
+		failure := errors.New("guest kernel panicked")
+		if n.spec.traceBoot {
+			n.failAfterSerialDrain(failure, 30*time.Millisecond)
+			return
+		}
+		n.fail(failure)
+	}
 	// The filesystem server only needs the prepared workspace and cgroup.
 	// It can enter its private namespaces while the host provisions the TAP.
 	var ram string
@@ -115,7 +122,7 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 	}
 	cmdline := "console=ttyS0 quiet devtmpfs.mount=0 root=/dev/pmem0 rootfstype=erofs rootflags=dax=always rootwait ro init=/sbin/sbox-guest panic=-1 pci=realloc"
 	if n.spec.traceBoot {
-		cmdline += " initcall_debug printk.time=1 sbox.trace=1"
+		cmdline += " initcall_debug loglevel=5 printk.time=1 sbox.trace=1"
 	}
 	if n.network != nil {
 		networkArgs, err := guestNetworkArgs(c.BaseImage, n.network.addr)

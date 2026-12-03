@@ -445,8 +445,12 @@ func (s *chvSwitch) resumeOld(ctx context.Context) error {
 		}
 	}
 	if s.detached {
-		_, err := s.node.request(ctx, request{Op: "remount"})
-		return err
+		if err := remountFilesystem(ctx, s.node.vm, false); err != nil {
+			return err
+		}
+		// The restored listener has to accept a fresh connection after
+		// remount. Keep guest request admission closed while it settles.
+		return s.node.awaitGuest(ctx)
 	}
 	return nil
 }

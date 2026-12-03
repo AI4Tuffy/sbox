@@ -16,6 +16,7 @@ type Usage struct{ CPUMicros, Memory, Limit int64 }
 type usageMeter struct {
 	mu     sync.Mutex
 	files  [3]*os.File
+	buffer [512]byte
 	closed bool
 }
 
@@ -53,7 +54,7 @@ func (n *Node) Usage() (Usage, bool) {
 		}
 	}
 	var sample Usage
-	var buf [512]byte
+	buf := s.buffer[:]
 	for i, dst := range [...]*int64{&sample.CPUMicros, &sample.Memory, &sample.Limit} {
 		size, err := s.files[i].ReadAt(buf[:], 0)
 		if err != nil && err != io.EOF {
