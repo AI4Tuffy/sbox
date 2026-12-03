@@ -96,6 +96,8 @@ In `02737390`, the post-heartbeat reports completed on real KVM for the protecte
 
 In `707c1395`, the protected compressed kernels again completed the reports. The default gzip image measured 235.381 ms cold P95. With free-page reporting enabled, steady PSS after 2.5 s was 37,511,168 bytes for gzip and 37,528,576 bytes for LZ4. The immediate LZ4 peak exceeded 45,000,000 bytes. The native runtime restore measured 79.764 ms P95 with post-restore cgroup PSS at 40,033,280 bytes. [Hosted boot, memory and runtime-restore measurements](https://github.com/AI4Tuffy/sbox/actions/runs/47199432491/job/144586603081)
 
+The size-optimized comparison in `793f5b4b` retained KASLR on both compressed images. The paired gzip and LZ4 images measured 346.741 and 322.746 ms cold P95, with peak immediate PSS of 40,172,544 and 41,864,192 bytes respectively. Both stayed within the memory limit and exceeded the cold-start time limit. [Hosted size-optimized comparison](https://github.com/AI4Tuffy/sbox/actions/runs/47200407649/job/144590144448)
+
 ## Restore failure and cleanup regression checks
 
 `go test -race -v ./internal/runtime` exercised these failure cases without privileged host dependencies.
