@@ -530,3 +530,23 @@ jent_mod_init+0x0/0xf0 14801 usec
 virtio_vsock_init+0x0/0x80 13659 usec
 vsock_init+0x0/0xf0 10726 usec
 inet6_init+0x0/0x380 9416 usec
+=== Full acceptance repeat on d21a7f4: selected output, followed by script exit code ===
+    cloud_test.go:217: real Pi + REST + Supervisor + guest namespace: n=24 interrupt P95=16.94408ms; budget 429 -> PAUSED and descendant reaped; TLS fixture calls=25
+  "fps": 60.00318874088737,
+  "longTaskCount": 0,
+  "cls": 0,
+    physical_test.go:165: L1 cold guest-ready P95=23.424964ms, n=20, limit=60ms
+    physical_test.go:230: L1 guest interrupt P95=1.058344ms, n=24, limit=50ms
+    physical_test.go:241: L2 cold heartbeat P95=441.184157ms, n=20, limit=200ms
+    physical_test.go:248: L2 idle VMM and filesystem PSS=43024384 bytes
+    physical_test.go:306: L2 reflink, VM-memory restore and virtiofs reattachment P95=171.872939ms, n=20, limit=80ms
+    physical_test.go:361: 5 L2 readers of 1 GiB, peak host MemAvailable decrease=26755072 bytes
+    physical_test.go:548: L1 249994 empty files, errno=28; XFS project inodes=250000 hard=250000
+MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=21.671 ms
+MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 1); peak RAM changes (%) [0.0, 1.96256038647343]; CPU changes (percentage points) [0.007420504598371863, 0.019085726589237406]
+MEASURE 928 API calls, P99=0.890 ms, RX=18872 PPS, CPU/quota=1.000
+UNAVAILABLE prescribed traffic or compute load did not occur
+MEASURE OOM-kill/PID-limit counters (26, 0) -> (30, 0); peak RAM changes (%) [0.017505981210246834, 2.854594112399643]; CPU changes (percentage points) [0.014849381940628865, 0.15109875309081908]
+MEASURE after OOM: worker=FAILED, peer exec=0, task=RUNNING
+FAIL one or more gates
+1
