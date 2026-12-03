@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
@@ -148,20 +149,35 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	actual := held
 	basis := "no_complete_receipt"
 	var reported, booked state.Usage
-	defer func() {
+	// Leave an unresolved reservation intact for startup reconciliation. A
+	// failed ledger write cannot authorize sending a successful receipt.
+	accountingUnavailable := errors.New("accounting unavailable")
+	ledgerFailed := false
+	ledgerFault := func(err error) error {
+		ledgerFailed = true
+		log.Printf("task %s: could not reconcile model usage: %v", h.Task, err)
+		pause()
+		return accountingUnavailable
+	}
+	settle := sync.OnceValue(func() error {
+		if ledgerFailed {
+			return accountingUnavailable
+		}
 		if held != booked || actual != booked || basis != "" {
-			if e := h.Store.FinishCharge(h.Task, held.Sub(booked), actual.Sub(booked), basis, reported); e != nil {
-				panic(e)
+			if err := h.Store.FinishCharge(h.Task, held.Sub(booked), actual.Sub(booked), basis, reported); err != nil {
+				return ledgerFault(err)
 			}
 		}
-		t, e := h.Store.Get(h.Task)
-		if e != nil {
-			panic(e)
+		t, err := h.Store.Get(h.Task)
+		if err != nil {
+			return ledgerFault(err)
 		}
 		if t.Exhausted() {
 			pause()
 		}
-	}()
+		return nil
+	})
+	defer settle()
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	upstream, e := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(c.Origin, "/")+r.URL.RequestURI(), bytes.NewReader(raw))
@@ -247,13 +263,13 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			if delta := usage.Sub(booked); delta != (state.Usage{}) {
 				if err := h.Store.FinishCharge(h.Task, delta, delta, "", state.Usage{}); err != nil {
-					panic(err)
+					return ledgerFault(err)
 				}
 				booked = usage
 				if booked.Tokens == held.Tokens || (held.NUSD > 0 && booked.NUSD == held.NUSD) {
 					balance, err := h.Store.Get(h.Task)
 					if err != nil {
-						panic(err)
+						return ledgerFault(err)
 					}
 					if balance.Exhausted() {
 						pause()
@@ -278,6 +294,8 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					if !sent {
 						if errors.Is(err, state.ErrBudget) {
 							reject(w, 429, err.Error())
+						} else if errors.Is(err, accountingUnavailable) {
+							reject(w, 503, accountingUnavailable.Error())
 						} else {
 							reject(w, 502, "invalid model stream")
 						}
@@ -285,6 +303,8 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						reason := "SBOX_INVALID_MODEL_STREAM"
 						if errors.Is(err, state.ErrBudget) {
 							reason = state.ErrBudget.Error()
+						} else if errors.Is(err, accountingUnavailable) {
+							reason = "SBOX_ACCOUNTING_UNAVAILABLE"
 						}
 						fmt.Fprintf(w, "\n\nevent: error\ndata: {\"error\":\"%s\"}\n\n", reason)
 						flush.Flush()
@@ -316,6 +336,10 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		basis = ""
 		actual = usage
+		if err := settle(); err != nil {
+			reject(w, 503, accountingUnavailable.Error())
+			return
+		}
 		if _, e = w.Write(b); e != nil {
 			return
 		}

@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"database/sql"
 	"fmt"
 	"io"
 	"net/http"
@@ -8,7 +9,9 @@ import (
 	"path/filepath"
 	"sbox/internal/state"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestExplicitFreeTariff(t *testing.T) {
@@ -262,4 +265,74 @@ func TestProviderFailureChargesOnlyAmbiguousDelivery(t *testing.T) {
 	request(502, 5, 20) // The provider received the whole body but dropped the connection.
 	up.Close()
 	request(502, 5, 20) // The new connection was refused before any request bytes could leave.
+}
+
+type flushReceipt struct {
+	*httptest.ResponseRecorder
+	flushed chan struct{}
+	once    sync.Once
+}
+
+func (w *flushReceipt) Flush() {
+	w.ResponseRecorder.Flush()
+	w.once.Do(func() { close(w.flushed) })
+}
+
+func TestSettlementRejectionKeepsReservation(t *testing.T) {
+	for _, mode := range []string{"synchronous", "first-stream-receipt", "after-stream-prefix"} {
+		t.Run(mode, func(t *testing.T) {
+			streaming := mode != "synchronous"
+			out := &flushReceipt{ResponseRecorder: httptest.NewRecorder(), flushed: make(chan struct{})}
+			path := filepath.Join(t.TempDir(), "ledger")
+			store, err := state.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			if err := store.Create(state.Task{ID: "failed", State: "RUNNING", TokenLimit: 100}); err != nil {
+				t.Fatal(err)
+			}
+			db, err := sql.Open("sqlite3", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			up := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				// The initial reservation has committed before the provider is contacted.
+				if _, err := db.Exec("CREATE TRIGGER block_receipt BEFORE INSERT ON events WHEN NEW.kind='task.updated' BEGIN SELECT RAISE(ABORT,'receipt unavailable'); END"); err != nil {
+					t.Error(err)
+				}
+				if streaming {
+					w.Header().Set("Content-Type", "text/event-stream")
+					if mode == "after-stream-prefix" {
+						fmt.Fprint(w, "data: {}\n\n")
+						w.(http.Flusher).Flush()
+						select {
+						case <-out.flushed:
+						case <-time.After(3 * time.Second):
+							t.Error("stream prefix did not reach client")
+							return
+						}
+					}
+					fmt.Fprint(w, "data: {\"usage\":{\"prompt_tokens\":17,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n")
+					return
+				}
+				fmt.Fprint(w, `{"usage":{"prompt_tokens":17,"completion_tokens":3}}`)
+			}))
+			defer up.Close()
+			pauses := 0
+			h := Handler{Store: store, Task: "failed", Token: "fixture", Config: Config{Origin: up.URL, Key: "test", Tariff: Tariff{Model: "free", MaxInput: 17}}, Client: up.Client(), Pause: func() { pauses++ }}
+			req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(fmt.Sprintf(`{"model":"free","max_tokens":5,"stream":%t,"stream_options":{"include_usage":true}}`, streaming)))
+			req.Header.Set("Authorization", "Bearer fixture")
+			h.ServeHTTP(out, req)
+			task, err := store.Get("failed")
+			status, marker := 503, "accounting unavailable"
+			if mode == "after-stream-prefix" {
+				status, marker = 200, "SBOX_ACCOUNTING_UNAVAILABLE"
+			}
+			if err != nil || out.Code != status || !strings.Contains(out.Body.String(), marker) || task.HeldTokens != 22 || task.UsedTokens != 0 || pauses != 1 {
+				t.Fatalf("response=%d %s, task=%+v, pauses=%d, err=%v", out.Code, out.Body, task, pauses, err)
+			}
+		})
+	}
 }

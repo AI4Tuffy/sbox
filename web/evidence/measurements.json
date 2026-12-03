@@ -8,53 +8,53 @@
     "logLines": 1420,
     "tokens": 568,
     "telemetry": 8,
-    "elapsedMs": 7002.133754
+    "elapsedMs": 7001.877082
   },
   "frames": 421,
-  "fps": 60.00257153878023,
-  "frameP95Ms": 16.700000000000728,
+  "fps": 60.00233151916759,
+  "frameP95Ms": 16.799999999999272,
   "maxFrameMs": 16.80000000000109,
   "interruptedFrames": [],
   "interactions": [
     {
-      "atMs": 791.3000000029806,
+      "atMs": 786.7280000029805,
       "type": "click"
     },
     {
-      "atMs": 853.7000000014905,
+      "atMs": 838.4280000022354,
       "type": "wheel"
     },
     {
-      "atMs": 938.4000000007454,
+      "atMs": 930.8280000007453,
       "type": "click"
     },
     {
-      "atMs": 941.7000000014905,
+      "atMs": 938.3280000007453,
       "type": "keydown",
       "key": "Alt"
     },
     {
-      "atMs": 942.2000000014905,
+      "atMs": 939.0280000000002,
       "type": "keydown",
       "key": "2"
     },
     {
-      "atMs": 1302.2000000014905,
+      "atMs": 1298.8280000007453,
       "type": "keydown",
       "key": "Alt"
     },
     {
-      "atMs": 1302.8000000029806,
+      "atMs": 1299.5280000000002,
       "type": "keydown",
       "key": "3"
     },
     {
-      "atMs": 1662.2000000014905,
+      "atMs": 1659.6280000014904,
       "type": "keydown",
       "key": "Alt"
     },
     {
-      "atMs": 1663.1000000000004,
+      "atMs": 1660.4280000022354,
       "type": "keydown",
       "key": "1"
     }
@@ -65,9 +65,9 @@
   "shiftSources": [],
   "slowRendering": [],
   "observedRates": {
-    "logLinesPerSecond": 202.795326380165,
-    "tokensPerSecond": 81.11813055206599,
-    "telemetryPerSecond": 1.1425088810150141
+    "logLinesPerSecond": 202.80276036985134,
+    "tokensPerSecond": 81.12110414794054,
+    "telemetryPerSecond": 1.14255076264705
   },
   "gates": {
     "fps": true,

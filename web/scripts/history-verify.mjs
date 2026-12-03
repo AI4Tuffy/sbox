@@ -166,6 +166,7 @@ try {
     assert.equal(calls.restores, 1)
 
     let sendTail
+    let nextMessage = count + 1
     await page.routeWebSocket(/\/api\/v1\/tasks\/task-a\/stream\?/, (socket) => {
       let sequence = Number(new URL(socket.url()).searchParams.get('since_seq'))
       const send = (seq, text) => socket.send(JSON.stringify({ seq, task_id: 'task-a', kind: 'message', at: entries[0].at, data: { text } }))
@@ -174,7 +175,7 @@ try {
         while (sequence < end) { sequence++; send(sequence, `Session message ${sequence}`) }
         if (sequence >= count) clearInterval(timer)
       }, 16)
-      sendTail = () => send(count + 1, 'Message received while Timeline was visible')
+      sendTail = (text) => send(nextMessage++, text)
       socket.onClose(() => clearInterval(timer))
     })
     const replayStart = performance.now()
@@ -191,14 +192,15 @@ try {
       if (event.target === element && event.key === 'Home') element.dispatchEvent(new Event('scroll'))
     }, { once: true }))
     await page.keyboard.press('Home')
-    await expect(page.getByText('Session message 1', { exact: true })).toBeVisible()
+    sendTail('Message received during Home scrolling')
+    await expect(page.getByText('Session message 1', { exact: true })).toBeInViewport()
     const mountedAtHead = await session.locator('.event-slot').count()
     const latest = page.getByRole('button', { name: 'Latest', exact: true })
     await expect(latest).toBeVisible()
     await tab('Timeline').click()
-    sendTail()
+    sendTail('Message received while Timeline was visible')
     await tab('Session').click()
-    await expect(page.getByText('Session message 1', { exact: true })).toBeVisible()
+    await expect(page.getByText('Session message 1', { exact: true })).toBeInViewport()
     await latest.click()
     await expect(session).toBeFocused()
     await expect(page.getByText('Message received while Timeline was visible')).toBeVisible()
@@ -211,7 +213,7 @@ try {
     browser: browser.version(), viewport: page.viewportSize(), nativeEntries: count, snapshots: snapshots.length, pages: count / pageSize,
     finalMounted, maximumRows, scrollHeight: latestHeight, measuredPageActions: pageTimes.length, session: sessionResult,
     medianPageActionMs: orderedTimes[Math.floor(orderedTimes.length / 2)], p95PageActionMs: orderedTimes[Math.ceil(orderedTimes.length * 0.95) - 1],
-    checks: baseline ? ['baseline DOM size'] : ['retry cursor', 'DOM bound', 'keyboard focus', 'tab retention', 'deep link', 'back navigation', 'reload restoration', 'bounded snapshot picker', 'stale request isolation', 'unknown task'],
+    checks: baseline ? ['baseline DOM size'] : ['retry cursor', 'DOM bound', 'keyboard focus', 'tab retention', 'deep link', 'back navigation', 'reload restoration', 'bounded snapshot picker', 'stale request isolation', 'unknown task', 'Session scroll latch with a queued notification and incoming messages'],
   }
   await mkdir(outputDirectory, { recursive: true })
   await writeFile(resolve(outputDirectory, baseline ? 'history-baseline.json' : 'history-updated.json'), `${JSON.stringify(result, null, 2)}\n`)

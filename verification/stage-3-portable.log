@@ -37,12 +37,12 @@ dist/assets/jetbrains-mono-latin-wght-normal-B9CIFXIH.woff2        40.40 kB
 dist/assets/inter-latin-wght-normal-Dx4kXJAl.woff2                 48.26 kB
 dist/assets/inter-latin-ext-wght-normal-DO1Apj_S.woff2             85.07 kB
 dist/assets/Terminal-LZoznX6r.css                                   4.08 kB │ gzip:   1.67 kB
-dist/assets/index-DwvM57GV.css                                     36.64 kB │ gzip:  10.18 kB
-dist/assets/index-BALvb_7M.js                                     444.65 kB │ gzip: 142.83 kB
-dist/assets/Terminal-CF6fABhE.js                                  490.24 kB │ gzip: 123.05 kB
-✓ built in 3.04s
+dist/assets/index-BQIFLokO.css                                     36.68 kB │ gzip:  10.20 kB
+dist/assets/index-Qel_1Li8.js                                     445.02 kB │ gzip: 142.95 kB
+dist/assets/Terminal-Ph-pX62v.js                                  490.24 kB │ gzip: 123.05 kB
+✓ built in 3.14s
 cargo build --locked --release --manifest-path "cmd/sbox-guest/Cargo.toml" --target "x86_64-unknown-linux-musl" --target-dir "/workspace/scratch/a79210f47ccd/sbox/cmd/sbox-guest/target/production"
-    Finished `release` profile [optimized] target(s) in 0.02s
+    Finished `release` profile [optimized] target(s) in 0.01s
 install -D -m 0755 "/workspace/scratch/a79210f47ccd/sbox/cmd/sbox-guest/target/production/x86_64-unknown-linux-musl/release/sbox-guest" bin/sbox-guest
 mkdir -p bin
 CGO_ENABLED=1 go build -trimpath -buildvcs=false -tags 'sqlite_omit_load_extension netgo osusergo' -ldflags '-s -w -linkmode external -extldflags -static' -o bin/sboxd ./cmd/sboxd
@@ -50,31 +50,31 @@ CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags '-s -w' -o bin/sbx ./c
 CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags '-s -w' -o bin/sbox-mcp ./cmd/sbox-mcp
 
 $ go test -race -count=1 ./...
-ok  	sbox/cmd/sbox-mcp	1.033s
-ok  	sbox/cmd/sboxd	1.016s
+ok  	sbox/cmd/sbox-mcp	1.021s
+ok  	sbox/cmd/sboxd	1.020s
 ?   	sbox/cmd/sbx	[no test files]
-ok  	sbox/internal/agent	1.028s
-ok  	sbox/internal/control	1.128s
-ok  	sbox/internal/egress	1.016s
+ok  	sbox/internal/agent	1.022s
+ok  	sbox/internal/control	1.143s
+ok  	sbox/internal/egress	1.014s
 ?   	sbox/internal/launch	[no test files]
-ok  	sbox/internal/proxy	1.174s
-ok  	sbox/internal/runtime	1.189s
-ok  	sbox/internal/state	1.156s
+ok  	sbox/internal/proxy	1.187s
+ok  	sbox/internal/runtime	1.162s
+ok  	sbox/internal/state	1.145s
 ?   	sbox/web	[no test files]
 
 $ go vet ./...
 
 $ go test -v -count=1 -run Test\(ExplicitFreeTariff\|StreamBudgetPrefixAndCredentialBoundary\)\$ ./internal/proxy
 === RUN   TestExplicitFreeTariff
-    proxy_test.go:55: limit=42 confirmed=40 reserved=0 next_http=429 pauses=1
+    proxy_test.go:56: limit=42 confirmed=40 reserved=0 next_http=429 pauses=1
 --- PASS: TestExplicitFreeTariff (0.01s)
 === RUN   TestStreamBudgetPrefixAndCredentialBoundary
-    proxy_test.go:100: budget=$0.05 upstream_calls=5 accounted=$0.040 next_http=429 pauses=1
+    proxy_test.go:101: budget=$0.05 upstream_calls=5 accounted=$0.040 next_http=429 pauses=1
 --- PASS: TestStreamBudgetPrefixAndCredentialBoundary (0.01s)
 PASS
-ok  	sbox/internal/proxy	0.018s
-sboxd 12818480 bytes
-bin/sboxd: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, BuildID[sha1]=92c4f5d33933509fbb744ab8d9346f62ccbd1cbe, for GNU/Linux 3.2.0, stripped
+ok  	sbox/internal/proxy	0.017s
+sboxd 12834864 bytes
+bin/sboxd: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, BuildID[sha1]=08a66e8edb494c264fa1e0841b8d84329296b51e, for GNU/Linux 3.2.0, stripped
 	not a dynamic executable
 sbox-guest 643880 bytes
 bin/sbox-guest: ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, BuildID[sha1]=d74b96c17694f9a812984b5fa6ff37f41536dbb8, stripped
@@ -89,11 +89,11 @@ bin/sbox-mcp: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically li
 $ python3 cmd/sbox-guest/testdata/verify.py
 cargo build --locked --release --features qualification --manifest-path "cmd/sbox-guest/Cargo.toml" --target "x86_64-unknown-linux-musl" --target-dir "/workspace/scratch/a79210f47ccd/sbox/cmd/sbox-guest/target/qualification"
     Finished `release` profile [optimized] target(s) in 0.01s
-install -D -m 0755 "/workspace/scratch/a79210f47ccd/sbox/cmd/sbox-guest/target/qualification/x86_64-unknown-linux-musl/release/sbox-guest" "/tmp/sbox-guest-lj87s30f/guest"
+install -D -m 0755 "/workspace/scratch/a79210f47ccd/sbox/cmd/sbox-guest/target/qualification/x86_64-unknown-linux-musl/release/sbox-guest" "/tmp/sbox-guest-93e4psq0/guest"
 PASS inherited Unix socket pairs (socket() restricted) framing, malformed frames and Unicode arguments
 PASS command environment allowlist and configured proxy URL
 PASS 130000-byte full log and 8192/24576-byte preview, including binary receipts
-PASS timeout and descendant cancellation, guest-only p95 0.46 ms (24 samples)
+PASS timeout and descendant cancellation, guest-only p95 0.54 ms (24 samples)
 PASS cancel-before-exec race and L1 workspace transition rules
 PASS binary PTY input and output
 PASS terminal cancellation with unread output
@@ -108,7 +108,7 @@ test_receiver_counter_reset_fails (test_verify_loaded_api.TestQualification.test
 test_receiver_deltas_share_the_cpu_and_api_window (test_verify_loaded_api.TestQualification.test_receiver_deltas_share_the_cpu_and_api_window) ... ok
 
 ----------------------------------------------------------------------
-Ran 6 tests in 0.002s
+Ran 6 tests in 0.003s
 
 OK
 
@@ -129,15 +129,15 @@ $ env SBOX_PI_BIN=/tmp/sbox-qa-tools/node_modules/.bin/pi go test -race -count=1
     --- PASS: TestColdPiRestoreKeepsAccounting/funded (0.00s)
     --- PASS: TestColdPiRestoreKeepsAccounting/exhausted (0.00s)
 === RUN   TestRealPiCompletedTurnMatchesArchivedLeaf
-    checkpoints_test.go:215: real Pi turn 1796332727825 matches persisted entry 7d4ade2a
-    checkpoints_test.go:275: Pi native restore segments: stage=99.71µs switchArchive=6.013239ms clone=4.965736ms sessionPath=535.461µs publish=85.869µs switchFork=1.354234ms
+    checkpoints_test.go:215: real Pi turn 1796333862816 matches persisted entry 71700fc3
+    checkpoints_test.go:275: Pi native restore segments: stage=92.93µs switchArchive=5.366344ms clone=2.327456ms sessionPath=1.10903ms publish=186.02µs switchFork=2.174857ms
     checkpoints_test.go:282: real Pi cloned inside the staged directory and reopened the synced canonical fork
     checkpoints_test.go:294: real Pi opened a migrated v2 archive as an independent v3 session
-    checkpoints_test.go:328: Pi direct native restore segments: publish=293.382µs switch=1.023161ms
+    checkpoints_test.go:328: Pi direct native restore segments: publish=519.062µs switch=2.096323ms
     checkpoints_test.go:363: real reopened Pi preserved the committed branch and later turns despite the abandoned session's newer modification time
---- PASS: TestRealPiCompletedTurnMatchesArchivedLeaf (1.58s)
+--- PASS: TestRealPiCompletedTurnMatchesArchivedLeaf (1.59s)
 PASS
-ok  	sbox/internal/control	2.600s
+ok  	sbox/internal/control	2.612s
 
 $ scripts/verify-claude.py
 PASS 2.1.335 (Claude Code) stream-json initialize
@@ -146,15 +146,15 @@ PASS 2.1.335 (Claude Code) stream-json interrupt
 $ scripts/verify-cloud.py
 cargo build --locked --release --features qualification --manifest-path "cmd/sbox-guest/Cargo.toml" --target "x86_64-unknown-linux-musl" --target-dir "/workspace/scratch/a79210f47ccd/sbox/cmd/sbox-guest/target/qualification"
     Finished `release` profile [optimized] target(s) in 0.01s
-install -D -m 0755 "/workspace/scratch/a79210f47ccd/sbox/cmd/sbox-guest/target/qualification/x86_64-unknown-linux-musl/release/sbox-guest" "/tmp/sbox-chain-kyw78opg/guest-root/guest"
+install -D -m 0755 "/workspace/scratch/a79210f47ccd/sbox/cmd/sbox-guest/target/qualification/x86_64-unknown-linux-musl/release/sbox-guest" "/tmp/sbox-chain-d2zq5ojx/guest-root/guest"
 === RUN   TestCloudCascade
-    cloud_test.go:217: real Pi + REST + Supervisor + guest namespace: n=24 interrupt P95=2.657813ms; budget 429 -> PAUSED and descendant reaped; TLS fixture calls=25
---- PASS: TestCloudCascade (1.16s)
+    cloud_test.go:217: real Pi + REST + Supervisor + guest namespace: n=24 interrupt P95=3.792042ms; budget 429 -> PAUSED and descendant reaped; TLS fixture calls=25
+--- PASS: TestCloudCascade (1.04s)
 PASS
 
 $ python3 scripts/verify-daemon.py
-PASS unloaded sboxd RSS=11362304 bytes
-MEASURE unloaded task-list API P99=4.989 ms (100 calls)
+PASS unloaded sboxd RSS=11456512 bytes
+MEASURE unloaded task-list API P99=0.709 ms (100 calls)
 PASS eight-tool MCP discovery and task creation via running daemon
 PASS actual daemon/Chromium cold configuration, unsupported network denial, terminal diagnosis, retry, serial and tab retention
 PASS actual daemon/Chromium traversed 129 persisted Pi-format entries across two pages and retained the task and history view after reload
@@ -178,53 +178,53 @@ PASS Chromium 1440×900 visual states 8/8, cold-start, keyboard, log byte ranges
     "logLines": 1420,
     "tokens": 568,
     "telemetry": 8,
-    "elapsedMs": 7002.133754
+    "elapsedMs": 7001.877082
   },
   "frames": 421,
-  "fps": 60.00257153878023,
-  "frameP95Ms": 16.700000000000728,
+  "fps": 60.00233151916759,
+  "frameP95Ms": 16.799999999999272,
   "maxFrameMs": 16.80000000000109,
   "interruptedFrames": [],
   "interactions": [
     {
-      "atMs": 791.3000000029806,
+      "atMs": 786.7280000029805,
       "type": "click"
     },
     {
-      "atMs": 853.7000000014905,
+      "atMs": 838.4280000022354,
       "type": "wheel"
     },
     {
-      "atMs": 938.4000000007454,
+      "atMs": 930.8280000007453,
       "type": "click"
     },
     {
-      "atMs": 941.7000000014905,
+      "atMs": 938.3280000007453,
       "type": "keydown",
       "key": "Alt"
     },
     {
-      "atMs": 942.2000000014905,
+      "atMs": 939.0280000000002,
       "type": "keydown",
       "key": "2"
     },
     {
-      "atMs": 1302.2000000014905,
+      "atMs": 1298.8280000007453,
       "type": "keydown",
       "key": "Alt"
     },
     {
-      "atMs": 1302.8000000029806,
+      "atMs": 1299.5280000000002,
       "type": "keydown",
       "key": "3"
     },
     {
-      "atMs": 1662.2000000014905,
+      "atMs": 1659.6280000014904,
       "type": "keydown",
       "key": "Alt"
     },
     {
-      "atMs": 1663.1000000000004,
+      "atMs": 1660.4280000022354,
       "type": "keydown",
       "key": "1"
     }
@@ -235,9 +235,9 @@ PASS Chromium 1440×900 visual states 8/8, cold-start, keyboard, log byte ranges
   "shiftSources": [],
   "slowRendering": [],
   "observedRates": {
-    "logLinesPerSecond": 202.795326380165,
-    "tokensPerSecond": 81.11813055206599,
-    "telemetryPerSecond": 1.1425088810150141
+    "logLinesPerSecond": 202.80276036985134,
+    "tokensPerSecond": 81.12110414794054,
+    "telemetryPerSecond": 1.14255076264705
   },
   "gates": {
     "fps": true,
@@ -258,8 +258,10 @@ PASS Chromium 1440×900 visual states 8/8, cold-start, keyboard, log byte ranges
 PASS live command log follows growth, visibility, reconnection and completion
 PASS xterm Canvas fallback with WebGL disabled
 PASS token-only quota, confirmed and estimated usage, and quota replenishment
+MEASURE live Markdown sanitization: 3 calls, largest input 15961 UTF-16 code units, 95498 streamed
+PASS bounded live Markdown parsing with all paragraph text, final emphasis and literal fenced code intact
 
-$ env SBOX_REPLAY_OUTPUT=/workspace/scratch/a79210f47ccd/sbox/../tooling/verification-stage3-delivery SBOX_VERIFY_DIST=/workspace/scratch/a79210f47ccd/sbox/web/dist node web/scripts/replay-verify.mjs
+$ env SBOX_REPLAY_OUTPUT=/workspace/scratch/a79210f47ccd/sbox/../tooling/verification-stage3-ledger SBOX_VERIFY_DIST=/workspace/scratch/a79210f47ccd/sbox/web/dist node web/scripts/replay-verify.mjs
 PASS 4 MiB UTF-8 staging cap, short pages with Has-More, lone oversized record, and exact terminal page
 {
   "browser": "158.0.8127.0",
@@ -302,7 +304,7 @@ PASS 4 MiB UTF-8 staging cap, short pages with Has-More, lone oversized record, 
   ]
 }
 
-$ env SBOX_HISTORY_OUTPUT=/workspace/scratch/a79210f47ccd/sbox/../tooling/verification-stage3-delivery node web/scripts/history-verify.mjs
+$ env SBOX_HISTORY_OUTPUT=/workspace/scratch/a79210f47ccd/sbox/../tooling/verification-stage3-ledger node web/scripts/history-verify.mjs
 {
   "browser": "158.0.8127.0",
   "viewport": {
@@ -318,12 +320,12 @@ $ env SBOX_HISTORY_OUTPUT=/workspace/scratch/a79210f47ccd/sbox/../tooling/verifi
   "measuredPageActions": 62,
   "session": {
     "entries": 8192,
-    "replayElapsedMs": 1861.0005810000002,
+    "replayElapsedMs": 2242.2296400000014,
     "mountedAtHead": 19,
     "mountedAtTail": 19
   },
-  "medianPageActionMs": 135.11224200000015,
-  "p95PageActionMs": 167.13604699999996,
+  "medianPageActionMs": 132.57209699999999,
+  "p95PageActionMs": 156.80317999999988,
   "checks": [
     "retry cursor",
     "DOM bound",
@@ -334,7 +336,61 @@ $ env SBOX_HISTORY_OUTPUT=/workspace/scratch/a79210f47ccd/sbox/../tooling/verifi
     "reload restoration",
     "bounded snapshot picker",
     "stale request isolation",
-    "unknown task"
+    "unknown task",
+    "Session scroll latch with a queued notification and incoming messages"
   ]
 }
 PASS selected gates
+
+$ go test -race -count=1 ./...
+ok  	sbox/cmd/sbox-mcp	1.019s
+ok  	sbox/cmd/sboxd	1.014s
+?   	sbox/cmd/sbx	[no test files]
+ok  	sbox/internal/agent	1.024s
+ok  	sbox/internal/control	1.113s
+ok  	sbox/internal/egress	1.017s
+?   	sbox/internal/launch	[no test files]
+ok  	sbox/internal/proxy	1.230s
+ok  	sbox/internal/runtime	1.167s
+ok  	sbox/internal/state	1.160s
+?   	sbox/web	[no test files]
+
+$ go test -v -race -count=3 -run TestSettlementRejectionKeepsReservation ./internal/proxy
+=== RUN   TestSettlementRejectionKeepsReservation
+=== RUN   TestSettlementRejectionKeepsReservation/synchronous
+2026/12/04 05:38:36 task failed: could not reconcile model usage: receipt unavailable
+=== RUN   TestSettlementRejectionKeepsReservation/first-stream-receipt
+2026/12/04 05:38:36 task failed: could not reconcile model usage: receipt unavailable
+=== RUN   TestSettlementRejectionKeepsReservation/after-stream-prefix
+2026/12/04 05:38:36 task failed: could not reconcile model usage: receipt unavailable
+--- PASS: TestSettlementRejectionKeepsReservation (0.04s)
+    --- PASS: TestSettlementRejectionKeepsReservation/synchronous (0.02s)
+    --- PASS: TestSettlementRejectionKeepsReservation/first-stream-receipt (0.01s)
+    --- PASS: TestSettlementRejectionKeepsReservation/after-stream-prefix (0.01s)
+=== RUN   TestSettlementRejectionKeepsReservation
+=== RUN   TestSettlementRejectionKeepsReservation/synchronous
+2026/12/04 05:38:36 task failed: could not reconcile model usage: receipt unavailable
+=== RUN   TestSettlementRejectionKeepsReservation/first-stream-receipt
+2026/12/04 05:38:36 task failed: could not reconcile model usage: receipt unavailable
+=== RUN   TestSettlementRejectionKeepsReservation/after-stream-prefix
+2026/12/04 05:38:36 task failed: could not reconcile model usage: receipt unavailable
+--- PASS: TestSettlementRejectionKeepsReservation (0.04s)
+    --- PASS: TestSettlementRejectionKeepsReservation/synchronous (0.01s)
+    --- PASS: TestSettlementRejectionKeepsReservation/first-stream-receipt (0.01s)
+    --- PASS: TestSettlementRejectionKeepsReservation/after-stream-prefix (0.01s)
+=== RUN   TestSettlementRejectionKeepsReservation
+=== RUN   TestSettlementRejectionKeepsReservation/synchronous
+2026/12/04 05:38:36 task failed: could not reconcile model usage: receipt unavailable
+=== RUN   TestSettlementRejectionKeepsReservation/first-stream-receipt
+2026/12/04 05:38:36 task failed: could not reconcile model usage: receipt unavailable
+=== RUN   TestSettlementRejectionKeepsReservation/after-stream-prefix
+2026/12/04 05:38:36 task failed: could not reconcile model usage: receipt unavailable
+--- PASS: TestSettlementRejectionKeepsReservation (0.03s)
+    --- PASS: TestSettlementRejectionKeepsReservation/synchronous (0.01s)
+    --- PASS: TestSettlementRejectionKeepsReservation/first-stream-receipt (0.01s)
+    --- PASS: TestSettlementRejectionKeepsReservation/after-stream-prefix (0.01s)
+PASS
+ok  	sbox/internal/proxy	1.120s
+
+$ go test -race -count=12 -run TestStorageFailureContainsActiveTask ./internal/control
+ok  	sbox/internal/control	1.112s

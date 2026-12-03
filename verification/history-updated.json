@@ -13,12 +13,12 @@
   "measuredPageActions": 62,
   "session": {
     "entries": 8192,
-    "replayElapsedMs": 1861.0005810000002,
+    "replayElapsedMs": 2242.2296400000014,
     "mountedAtHead": 19,
     "mountedAtTail": 19
   },
-  "medianPageActionMs": 135.11224200000015,
-  "p95PageActionMs": 167.13604699999996,
+  "medianPageActionMs": 132.57209699999999,
+  "p95PageActionMs": 156.80317999999988,
   "checks": [
     "retry cursor",
     "DOM bound",
@@ -29,6 +29,7 @@
     "reload restoration",
     "bounded snapshot picker",
     "stale request isolation",
-    "unknown task"
+    "unknown task",
+    "Session scroll latch with a queued notification and incoming messages"
   ]
 }

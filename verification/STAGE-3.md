@@ -11,15 +11,15 @@
 | 五节点 DAX | 增量 ≤250 MB | 五个 L2 各读同一 1 GiB 只读 EROFS 文件，V10 宿主 MemAvailable 峰值下降 20,623,360 B；V23/V24 分别为 13,578,240 / 22,257,664 B | PASS |
 | 级联打断 | P95 ≤50 ms | 真实 REST、Pi、crun、Guest，每组 24 次，V10 8.347 ms、V12 27.996 ms，V24 24.416 ms，进程树退场 | PASS |
 | 满载控制 API | ≥500k 实收 PPS 且 CPU 满额，P99 ≤15 ms | 32 个独立接收端合计 190,547.2 PPS，网桥 195,249.4 帧/s。CPU/配额 0.9997，930 个 HTTP 调用 P99 1.227 ms | FAIL |
-| 二进制与空载 | daemon ≤35 MB、guest <2.5 MB、CLI <4 MB、RSS ≤40 MB | daemon 12,826,672 B，Rust/musl Guest 643,880 B，CLI 3,141,792 B，daemon RSS 11,448,320 B | PASS |
+| 二进制与空载 | daemon ≤35 MB、guest <2.5 MB、CLI <4 MB、RSS ≤40 MB | daemon 12,834,864 B，Rust/musl Guest 643,880 B，CLI 3,141,792 B，daemon RSS 11,456,512 B | PASS |
 | 凭证隔离 | 四个域真实密钥匹配 0 | Agent Box、L1、L2、L3 内，对可读文件、环境、进程命令行执行相同哨兵检查，四域 0 处匹配；退出及不可读条目另计 | PASS |
 | 模型限额 | $0.05 封顶至 ≤$0.06，429 与级联清场；真实 token 可核对 | TLS 付费夹具 $0.040、下一笔 429。实际 Pi/crun 40,960 token、预留归零、exit 137，加额 IDLE。PVE 外部免费模型回执 1,510 token | PASS |
 | virtio-fs 路径 | 导出目录外读取被拒 | 两种 VM 的正向文件测试、外部哨兵、只读源/可写产物通过。恢复保留说明与私有会话的绑定 | PASS |
 | XFS | 4 GiB 与 250,000 inode 硬限 | 实际 XFS 达限返回 ENOSPC，单次实建 249,994 个空文件。另测近额两个 10 MiB 版本在 16 MiB 项目限额内切换与 SIGKILL 回退 | PASS |
 | 网络边界 | offline、mesh、pull 无泄漏 | 同任务 mesh 连通，offline 拒绝，非白名单 GET/POST 拒绝。负载窗口 conntrack 0→0，默认上联 0 个 mesh 包 | PASS |
 | 故障半径 | Agent 和控制域 CPU/内存均 <2% | V10 的 PID/OOM 窗口控制内存 1.974%/0.729%；V18 OOM 1.759%，V19 OOM 3.600%，W22 OOM 2.479%。V24 的 PID/OOM 分别为 3.500%/3.217%。四次内核 OOM kill、旁路节点存活、任务 RUNNING | FAIL |
-| 流式 UI | ≥60 FPS，长任务 0，CLS 0 | 1440×900，实送约 203 行/s、81 token/s、1.14 Hz。60.0023、58.8605、58.7176 FPS；分别 0、87、53 ms 最大长任务；三组 CLS 均 0。托管 Chromium 60.0026 FPS、0 长任务、CLS 0；本地发布构建 59.4312 至 60.0026 FPS；本次托管 W25 为 59.8597 FPS、0 长任务、CLS 0 | FAIL |
-| 八种 UI 状态 | 八态及键盘路径真实渲染 | Chromium 八个状态截图，真实 daemon 登录、建任务、持久化、实时重放、129 条历史跨页、注销后旧 cookie 401；另在 KVM 里的真实 Pi/L2 执行浏览器恢复，在全新 crun 任务零 token 打开 shell 并重连；WebGL 和 Canvas 降级分别验证 | PASS |
+| 流式 UI | ≥60 FPS，长任务 0，CLS 0 | 1440×900，实送约 203 行/s、81 token/s、1.14 Hz。60.0023、58.8605、58.7176 FPS；分别 0、87、53 ms 最大长任务；三组 CLS 均 0。托管 Chromium 60.0026 FPS、0 长任务、CLS 0；本地发布构建 59.4312 至 60.0026 FPS；W25 托管 59.8597 FPS。本轮最后两次本地运行 59.7172、60.0023 FPS，均 0 长任务、CLS 0 | FAIL |
+| 八种 UI 状态 | 八态及键盘路径真实渲染 | Chromium 八个状态截图，真实 daemon 登录、建任务、持久化、实时重放、129 条历史跨页、注销后旧 cookie 401；8,192 条历史回放期间 Home 保持首条在视口，Latest 返回末尾；另在 KVM 里的真实 Pi/L2 执行浏览器恢复，在全新 crun 任务零 token 打开 shell 并重连；WebGL 和 Canvas 降级分别验证 | PASS |
 
 ## 可复现的同机比较
 
@@ -54,6 +54,7 @@
 - [真实浏览器恢复 Pi/L2、热切 mesh、首次终端与重连](https://github.com/AI4Tuffy/sbox/actions/runs/47203784789/job/144602265662) · [对应 KVM 截图与原始产物](https://github.com/AI4Tuffy/sbox/actions/runs/47203784789/artifacts/15773569558)。
 - [V23 真实 Rust Guest、三种恢复、DAX 和完整浏览器路径](https://github.com/AI4Tuffy/sbox/actions/runs/47205275425)。
 - [V24 并行准备和 XFS 持久化屏障，真实新旧快照与三种 REST 路径](https://github.com/AI4Tuffy/sbox/actions/runs/47206017281)。
+- [托管 Chromium 59.8597 FPS 的失败记录](https://github.com/AI4Tuffy/sbox/actions/runs/47207552097) · [工作台修复后独立托管复验](https://github.com/AI4Tuffy/sbox/actions/runs/47208270162)。
 - [浏览器截图与逐帧指标](../web/evidence/) · [8,192 条历史和 512 个快照](history-updated.json) · [字节级重放](byte-replay.json)。
 
 在已配置的主机上，从仓库执行以下命令。物理验收每次创建独立任务及私有流量，不需要供应商密钥。原生产模型单据保存在 PVE 报告中。
