@@ -1,0 +1,40 @@
+{
+  "browser": "158.0.8127.0",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "workload": {
+    "logLines": 1420,
+    "tokens": 568,
+    "telemetry": 8,
+    "elapsedMs": 7002.380237
+  },
+  "frames": 411,
+  "fps": 58.573972355370856,
+  "frameP95Ms": 16.799999999999272,
+  "maxFrameMs": 100,
+  "longTaskCount": 0,
+  "maxLongTaskMs": 0,
+  "cls": 0,
+  "observedRates": {
+    "logLinesPerSecond": 202.78818800739168,
+    "tokensPerSecond": 81.11527520295667,
+    "telemetryPerSecond": 1.1424686648303757
+  },
+  "gates": {
+    "fps": false,
+    "longTasks": true,
+    "cls": true
+  },
+  "screenshots": [
+    "01-initial",
+    "02-streaming",
+    "03-exec-expanded",
+    "04-terminal-webgl",
+    "05-timeline-restore",
+    "06-interrupt",
+    "07-budget-cap",
+    "08-configuration"
+  ]
+}

@@ -1,0 +1,211 @@
+import { createServer } from 'node:http'
+import { createReadStream } from 'node:fs'
+import { stat } from 'node:fs/promises'
+import { extname, resolve, sep } from 'node:path'
+import { WebSocketServer } from 'ws'
+
+// Test-only HTTP/WebSocket fixture. It does not invoke a shell or any sandbox adapter.
+export async function serveFixture(dist) {
+  const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.woff2': 'font/woff2' }
+  const sockets = new Set()
+  const stream = new WebSocketServer({ noServer: true })
+  const terminal = new WebSocketServer({ noServer: true })
+  const events = []
+  const snapshots = []
+  const log = Buffer.from(Array.from({ length: 1200 }, (_, index) => `line ${String(index).padStart(4, '0')} task output for byte range verification\n`).join(''))
+  const counts = { terminal: 0, interrupt: 0, restore: 0, patch: 0, log: [], sent: 0 }
+  let task
+  let loadTimer
+  let sequence = 0
+  let activeExec = false
+  let activeMessage = false
+  let loadNumber = 0
+  const send = (socket, value) => {
+    if (socket.readyState === 1) socket.send(JSON.stringify(value))
+  }
+  const event = (kind, data) => {
+    const envelope = { seq: ++sequence, task_id: task.id, kind, at: new Date().toISOString(), data }
+    events.push(envelope)
+    for (const socket of sockets) send(socket, envelope)
+  }
+  const state = (value) => {
+    task = { ...task, state: value }
+    event('task.state', task)
+  }
+  const json = (response, status, payload, headers) => {
+    response.writeHead(status, { 'Content-Type': 'application/json', ...headers })
+    response.end(JSON.stringify(payload))
+  }
+  const body = async (request) => {
+    const source = []
+    for await (const chunk of request) source.push(chunk)
+    return source.length ? JSON.parse(Buffer.concat(source).toString()) : {}
+  }
+  const authenticated = (request) => request.headers.cookie?.split('; ').includes('sbox_fixture=ok')
+  const server = createServer(async (request, response) => {
+    try {
+      const url = new URL(request.url, 'http://127.0.0.1')
+      const path = url.pathname
+      if (!path.startsWith('/api/v1/')) {
+        const file = resolve(dist, path === '/' ? 'index.html' : `.${path}`)
+        if (!file.startsWith(`${dist}${sep}`) || !(await stat(file)).isFile()) { response.writeHead(404).end(); return }
+        response.writeHead(200, { 'Content-Type': mime[extname(file)] || 'application/octet-stream' })
+        createReadStream(file).pipe(response)
+        return
+      }
+      if (path === '/api/v1/login') {
+        if ((await body(request)).token !== 'fixture-token') { json(response, 401, { error: 'Invalid token' }); return }
+        json(response, 200, {}, { 'Set-Cookie': 'sbox_fixture=ok; HttpOnly; SameSite=Strict; Path=/' })
+        return
+      }
+      if (!authenticated(request)) { json(response, 401, { error: 'Authentication required' }); return }
+      if (path === '/api/v1/logout') { json(response, 200, {}, { 'Set-Cookie': 'sbox_fixture=; Max-Age=0; Path=/' }); return }
+      if (path === '/api/v1/tasks') {
+        if (request.method === 'POST') {
+          const config = await body(request)
+          task = { ...config, id: 'verification-task', state: 'IDLE', spent_usd: 0, nodes: config.nodes.map((node) => ({ ...node, state: 'READY', pss_bytes: 42 * 1024 ** 2 })) }
+          event('task.created', task)
+          json(response, 201, task)
+        } else json(response, 200, task ? [task] : [])
+        return
+      }
+      const prefix = `/api/v1/tasks/${task?.id}`
+      if (!task || !path.startsWith(prefix)) { json(response, 404, { error: 'Task not found' }); return }
+      const resource = path.slice(prefix.length)
+      if (resource === '') {
+        if (request.method === 'PATCH') {
+          counts.patch++
+          const update = await body(request)
+          task = { ...task, ...update }
+          if (task.state === 'PAUSED' && task.budget_usd > task.spent_usd) task = { ...task, state: 'IDLE' }
+          event('task.updated', task)
+        }
+        json(response, 200, task)
+        return
+      }
+      if (resource === '/events') { json(response, 200, events.filter(({ seq }) => seq > Number(url.searchParams.get('since_seq')))); return }
+      if (resource === '/terminal') { json(response, 409, { error: 'Terminal requires a WebSocket connection' }); return }
+      if (['/prompt', '/steer', '/follow-up'].includes(resource)) {
+        counts.sent++
+        event(`user.${resource.slice(1)}`, await body(request))
+        state('RUNNING')
+        json(response, 202, {})
+        return
+      }
+      if (resource === '/interrupt') {
+        counts.interrupt++
+        state('INTERRUPTING')
+        json(response, 202, {})
+        setTimeout(() => { if (task.state === 'INTERRUPTING') state('IDLE') }, 300)
+        return
+      }
+      if (resource === '/snapshots') {
+        if (request.method === 'POST') {
+          const { tag } = await body(request)
+          const previous = snapshots.at(-1)
+          const snapshot = { id: `snapshot-${snapshots.length + 1}`, tag, at: new Date().toISOString(), parent_id: previous?.id, session_node_id: `branch-${snapshots.length + 1}` }
+          snapshots.push(snapshot)
+          event('snapshot.created', snapshot)
+          event('session.branch', { session_node_id: snapshot.session_node_id, parent_id: previous?.session_node_id, snapshot_id: snapshot.id, label: snapshot.tag })
+          json(response, 201, snapshot)
+        } else json(response, 200, snapshots)
+        return
+      }
+      if (/^\/snapshots\/[^/]+\/restore$/.test(resource)) {
+        const snapshot = snapshots.find(({ id }) => resource === `/snapshots/${id}/restore`)
+        if (!snapshot) { json(response, 404, { error: 'Snapshot not found' }); return }
+        counts.restore++
+        event('snapshot.restored', snapshot)
+        json(response, 200, snapshot)
+        return
+      }
+      if (resource.startsWith('/logs/')) {
+        const offset = Number(url.searchParams.get('offset'))
+        const limit = Number(url.searchParams.get('limit'))
+        counts.log.push({ offset, limit })
+        const end = Math.min(log.length, offset + limit)
+        response.writeHead(206, { 'Content-Type': 'application/octet-stream', 'Content-Range': `bytes ${offset}-${end - 1}/${log.length}` })
+        response.end(log.subarray(offset, end))
+        return
+      }
+      json(response, 404, { error: 'Unknown fixture endpoint' })
+    } catch (error) {
+      json(response, 500, { error: error.message })
+    }
+  })
+  server.on('upgrade', (request, socket, head) => {
+    const url = new URL(request.url, 'http://127.0.0.1')
+    if (!authenticated(request) || !task) { socket.destroy(); return }
+    if (url.pathname === `/api/v1/tasks/${task.id}/stream`) stream.handleUpgrade(request, socket, head, (channel) => {
+      sockets.add(channel)
+      channel.once('close', () => sockets.delete(channel))
+      for (const item of events) if (item.seq > Number(url.searchParams.get('since_seq'))) send(channel, item)
+    })
+    else if (url.pathname === `/api/v1/tasks/${task.id}/terminal`) terminal.handleUpgrade(request, socket, head, (channel) => {
+      counts.terminal++
+      const serial = url.searchParams.get('mode') === 'serial'
+      channel.send(Buffer.from(serial ? '[sbox fixture] serial console connected\r\n' : '\x1b[32mworker-a\x1b[0m\r\n$ '))
+      if (!serial) channel.on('message', (bytes) => channel.send(bytes, { binary: true }))
+    })
+    else socket.destroy()
+  })
+  await new Promise((ready) => server.listen(0, '127.0.0.1', ready))
+  return {
+    url: `http://127.0.0.1:${server.address().port}`,
+    counts,
+    event,
+    state,
+    exhaustion() {
+      task = { ...task, spent_usd: task.budget_usd, state: 'PAUSED' }
+      event('task.state', task)
+      event('budget.exceeded', { spent_usd: task.spent_usd, text: 'Budget limit reached' })
+    },
+    initialize() {
+      event('telemetry', { cpu_percent: 34, ram_bytes: 1.8 * 1024 ** 3, ram_limit: 48 * 1024 ** 3, quota_bytes: 1.2 * 1024 ** 3, quota_limit: 4 * 1024 ** 3 })
+      event('exec.started', { exec_id: 'build-1', argv: ['sbx', 'exec', 'worker-a', '--', 'make', '-j8'], node: 'worker-a' })
+      event('exec.finished', { exec_id: 'build-1', argv: ['sbx', 'exec', 'worker-a', '--', 'make', '-j8'], node: 'worker-a', exit_code: 0, duration_ms: 1428, output: '[info] building targets…\n\nCompiling packages\nLinking executable\nWriting build manifest\nBuild completed successfully.' })
+    },
+    backlog(count) {
+      for (let index = 0; index < count; index++) event('message', { role: index % 2 ? 'user' : 'assistant', text: `Replay message ${index + 1}` })
+    },
+    startLoad() {
+      const execId = `continuous-output-${++loadNumber}`
+      const results = { logLines: 0, tokens: 0, telemetry: 0 }
+      const startedAt = performance.now()
+      let tick = 0
+      const produce = () => {
+        if (!activeExec) {
+          activeExec = true
+          event('exec.started', { exec_id: execId, argv: ['sbx', 'exec', 'worker-a', '--', 'make', '-j8'] })
+        }
+        if (!activeMessage) activeMessage = true
+        for (let i = 0; i < 20; i++) event('exec.output', { exec_id: execId, delta: `compiling target ${++results.logLines}\n` })
+        for (let i = 0; i < 8; i++) {
+          ++results.tokens
+          event('agent.raw', { type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: ` token-${results.tokens}${results.tokens % 24 === 0 ? '\n\n' : ''}` } })
+        }
+        if (++tick % 10 === 1) {
+          results.telemetry++
+          event('telemetry', { cpu_percent: 35 + tick % 20, ram_bytes: 2 * 1024 ** 3, ram_limit: 48 * 1024 ** 3, quota_bytes: 1.2 * 1024 ** 3, quota_limit: 4 * 1024 ** 3 })
+        }
+        loadTimer = setTimeout(produce, Math.max(0, startedAt + tick * 100 - performance.now()))
+      }
+      produce()
+      return () => {
+        clearTimeout(loadTimer)
+        if (activeMessage) event('agent.raw', { type: 'message_end' })
+        if (activeExec) event('exec.finished', { exec_id: execId, exit_code: 0, duration_ms: performance.now() - startedAt })
+        activeMessage = false
+        activeExec = false
+        return { ...results, elapsedMs: performance.now() - startedAt }
+      }
+    },
+    async close() {
+      clearTimeout(loadTimer)
+      for (const channel of [...stream.clients, ...terminal.clients]) channel.terminate()
+      stream.close()
+      terminal.close()
+      await new Promise((done) => server.close(done))
+    },
+  }
+}

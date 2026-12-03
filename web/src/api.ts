@@ -1,0 +1,89 @@
+export const networks = ['offline', 'lab-mesh', 'pull-only', 'audited'] as const
+export const engines = ['pi', 'claude'] as const
+export const levels = ['L1', 'L2', 'L3'] as const
+export type Network = (typeof networks)[number]
+export type Engine = (typeof engines)[number]
+export type Level = (typeof levels)[number]
+export type Node = { name: string; level: Level; state: string; pss_bytes?: number | null }
+export type TaskConfig = { name: string; engine: Engine; network: Network; budget_usd: number }
+export type Task = TaskConfig & {
+  id: string
+  state: 'IDLE' | 'RUNNING' | 'INTERRUPTING' | 'PAUSED' | 'FAILED'
+  spent_usd: number
+  nodes: Node[]
+}
+export type Snapshot = {
+  id: string
+  tag: string
+  at?: string
+  created_at?: string
+  session_node_id?: string
+  parent_id?: string
+}
+export type WireEvent = {
+  seq: number
+  task_id: string
+  kind: string
+  at: string
+  data: Record<string, unknown> | null
+}
+
+export class ApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message)
+    this.name = 'ApiError'
+  }
+}
+
+export const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error)
+
+export function taskPath(task: string, resource = '') {
+  return `/tasks/${encodeURIComponent(task)}${resource ? `/${resource}` : ''}`
+}
+
+export function webSocket(path: string) {
+  const url = new URL(`/api/v1${path}`, location.origin)
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+  return new WebSocket(url)
+}
+
+export async function request(path: string, options: RequestInit = {}): Promise<Response> {
+  const response = await fetch(`/api/v1${path}`, { credentials: 'same-origin', ...options })
+  if (response.ok) return response
+  let message = response.statusText || `HTTP ${response.status}`
+  if (response.headers.get('content-type')?.includes('application/json')) {
+    const payload: unknown = await response.json()
+    if (payload && typeof payload === 'object' && 'error' in payload && typeof payload.error === 'string') {
+      message = payload.error
+    }
+  }
+  throw new ApiError(response.status, message)
+}
+
+export async function json<T>(path: string, options?: RequestInit): Promise<T> {
+  const response = await request(path, options)
+  return response.json() as Promise<T>
+}
+
+export function write(path: string, body?: unknown, method: 'POST' | 'PATCH' = 'POST') {
+  return request(path, {
+    method,
+    headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+}
+
+export const money = (amount: number) => `$${amount.toFixed(2)}`
+export const bytes = (amount?: number | null) => {
+  if (amount == null) return '—'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  const level = amount > 0 ? Math.min(units.length - 1, Math.floor(Math.log(amount) / Math.log(1024))) : 0
+  return `${Number((amount / 1024 ** level).toFixed(1))} ${units[level]}`
+}
+
+const eventTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })
+export function clock(at?: string) {
+  if (!at) return '—'
+  const date = new Date(at)
+  return Number.isNaN(date.getTime()) ? '—' : eventTime.format(date)
+}

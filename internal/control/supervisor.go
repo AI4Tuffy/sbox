@@ -1,0 +1,553 @@
+package control
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"sbox/internal/agent"
+	"sbox/internal/proxy"
+	rt "sbox/internal/runtime"
+	"sbox/internal/state"
+)
+
+var safeName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+var errConflict = errors.New("task state conflict")
+var errInvalid = errors.New("invalid request")
+
+type job struct {
+	node *rt.Node
+	done chan struct{}
+}
+type live struct {
+	op         sync.Mutex // admission to configuration, checkpoints and agent launch
+	mu         sync.Mutex
+	nodes      map[string]*rt.Node
+	jobs       map[string]*job
+	agent      *agent.Session
+	cancel     context.CancelFunc
+	bootCancel context.CancelFunc
+	running    bool
+	retiring   bool
+	servers    []*http.Server
+}
+type Core struct {
+	Store   *state.Store
+	Runtime *rt.Manager
+	Data    string
+	Proxy   proxy.Config
+	Token   string
+	mu      sync.Mutex
+	lives   map[string]*live
+	ctx     context.Context
+	cancel  context.CancelFunc
+}
+
+func New(store *state.Store, m *rt.Manager, data, token string, p proxy.Config) *Core {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Core{Store: store, Runtime: m, Data: data, Token: token, Proxy: p, lives: map[string]*live{}, ctx: ctx, cancel: cancel}
+}
+func (c *Core) box(id string) *live {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v := c.lives[id]
+	if v == nil {
+		v = &live{nodes: map[string]*rt.Node{}, jobs: map[string]*job{}}
+		c.lives[id] = v
+	}
+	return v
+}
+func (c *Core) workspace(id string) string { return filepath.Join(c.Data, "tasks", id, "workspace") }
+func (c *Core) event(id, kind string, data any) {
+	if e := c.Store.Append(id, kind, data); e != nil {
+		panic(e)
+	}
+}
+func conflict(msg string) error              { return fmt.Errorf("%w: %s", errConflict, msg) }
+func invalid(msg string) error               { return fmt.Errorf("%w: %s", errInvalid, msg) }
+func textData(text string) map[string]string { return map[string]string{"text": text} }
+func validConfig(engine, network string) bool {
+	return (engine == "pi" || engine == "claude") && (network == "offline" || network == "lab-mesh" || network == "pull-only" || network == "audited")
+}
+
+type createInput struct {
+	Name, Engine, Network string
+	Budget                *float64 `json:"budget_usd"`
+	Nodes                 []struct{ Name, Level string }
+}
+
+func (c *Core) create(in createInput) (state.Task, error) {
+	t := state.Task{ID: state.ID(), Name: strings.TrimSpace(in.Name), Engine: in.Engine, Network: in.Network, Budget: 2, State: "IDLE"}
+	if t.Engine == "" {
+		t.Engine = "pi"
+	}
+	if t.Network == "" {
+		t.Network = "offline"
+	}
+	if in.Budget != nil {
+		t.Budget = *in.Budget
+	}
+	if t.Name == "" || len(t.Name) > 120 || !validConfig(t.Engine, t.Network) || t.Budget <= 0 || t.Budget > 1e6 || len(in.Nodes) > 64 {
+		return t, invalid("invalid task configuration")
+	}
+	if len(in.Nodes) == 0 {
+		in.Nodes = append(in.Nodes, struct{ Name, Level string }{"worker-a", "L2"})
+	}
+	seen := map[string]bool{}
+	for _, n := range in.Nodes {
+		if seen[n.Name] || !safeName.MatchString(n.Name) || (n.Level != "L1" && n.Level != "L2" && n.Level != "L3") {
+			return t, invalid("invalid or duplicate node")
+		}
+		seen[n.Name] = true
+		t.Nodes = append(t.Nodes, state.Node{Name: n.Name, Level: n.Level, State: "STOPPED"})
+	}
+	dir := filepath.Dir(c.workspace(t.ID))
+	if e := os.MkdirAll(c.workspace(t.ID), 0700); e != nil {
+		return t, e
+	}
+	if e := c.Store.Create(t); e != nil {
+		return t, errors.Join(e, os.RemoveAll(dir))
+	}
+	return t, nil
+}
+func (c *Core) set(id, to string) error {
+	return c.Store.Update(id, "task.state", func(t *state.Task) error {
+		if t.State == to {
+			return nil
+		}
+		allowed := map[string]map[string]bool{"IDLE": {"RUNNING": true, "PAUSED": true, "FAILED": true, "INTERRUPTING": true}, "RUNNING": {"IDLE": true, "INTERRUPTING": true, "FAILED": true}, "INTERRUPTING": {"IDLE": true, "PAUSED": true, "FAILED": true}, "PAUSED": {"IDLE": true, "INTERRUPTING": true, "FAILED": true}, "FAILED": {"IDLE": true, "RUNNING": true, "INTERRUPTING": true, "PAUSED": true}}
+		if !allowed[t.State][to] {
+			panic(fmt.Sprintf("illegal state transition %s -> %s", t.State, to))
+		}
+		t.State = to
+		return nil
+	})
+}
+func (c *Core) Close() error {
+	c.cancel()
+	c.mu.Lock()
+	items := make(map[string]*live, len(c.lives))
+	for k, v := range c.lives {
+		items[k] = v
+	}
+	c.mu.Unlock()
+	var result error
+	for id, b := range items {
+		b.op.Lock()
+		result = errors.Join(result, c.release(id, b, true))
+		b.op.Unlock()
+	}
+	return result
+}
+func (c *Core) release(id string, b *live, stopNodes bool) error {
+	b.mu.Lock()
+	s, cancel, servers := b.agent, b.cancel, b.servers
+	b.agent = nil
+	b.cancel = nil
+	b.servers = nil
+	b.running = false
+	var nodes []*rt.Node
+	if stopNodes {
+		for _, n := range b.nodes {
+			nodes = append(nodes, n)
+		}
+		b.nodes = map[string]*rt.Node{}
+	}
+	b.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	var result error
+	for _, srv := range servers {
+		result = errors.Join(result, srv.Close())
+	}
+	ctx, end := context.WithTimeout(context.Background(), 10*time.Second)
+	defer end()
+	if s != nil {
+		select {
+		case <-s.Done():
+		case <-ctx.Done():
+			result = errors.Join(result, ctx.Err())
+		}
+	}
+	result = errors.Join(result, c.Runtime.CleanupAgent(ctx, id))
+	for _, n := range nodes {
+		result = errors.Join(result, n.Stop(ctx))
+	}
+	if len(nodes) > 0 {
+		result = errors.Join(result, c.Store.Update(id, "task.updated", func(t *state.Task) error {
+			for i := range t.Nodes {
+				t.Nodes[i].State = "STOPPED"
+				t.Nodes[i].PSS = nil
+			}
+			return nil
+		}))
+	}
+	return result
+}
+func (c *Core) unix(b *live, path string, h http.Handler) error {
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	ln, e := net.Listen("unix", path)
+	if e != nil {
+		return e
+	}
+	if e = os.Chmod(path, 0600); e != nil {
+		ln.Close()
+		return e
+	}
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
+	b.mu.Lock()
+	b.servers = append(b.servers, srv)
+	b.mu.Unlock()
+	go func() {
+		if e := srv.Serve(ln); e != nil && !errors.Is(e, http.ErrServerClosed) {
+			panic(e)
+		}
+	}()
+	return nil
+}
+func (c *Core) start(ctx context.Context, t state.Task, b *live) error {
+	workspace := c.workspace(t.ID)
+	for _, ns := range t.Nodes {
+		b.mu.Lock()
+		n := b.nodes[ns.Name]
+		b.mu.Unlock()
+		if n != nil {
+			continue
+		}
+		n, e := c.Runtime.Start(ctx, rt.NodeSpec{TaskID: t.ID, Name: ns.Name, Level: ns.Level, Network: t.Network, Workspace: workspace})
+		if e != nil {
+			return e
+		}
+		b.mu.Lock()
+		b.nodes[ns.Name] = n
+		b.mu.Unlock()
+		go c.watchNode(t.ID, ns.Name, b, n)
+	}
+	if e := c.Store.Update(t.ID, "task.updated", func(v *state.Task) error {
+		for i := range v.Nodes {
+			v.Nodes[i].State = "READY"
+		}
+		return nil
+	}); e != nil {
+		return e
+	}
+	dir := filepath.Dir(workspace)
+	ctl, model := filepath.Join(dir, "control.sock"), filepath.Join(dir, "model.sock")
+	fake := state.ID() + state.ID()
+	if e := c.unix(b, ctl, c.local(t.ID)); e != nil {
+		return e
+	}
+	if e := c.unix(b, model, proxy.Handler{Store: c.Store, Task: t.ID, Token: fake, Config: c.Proxy, Client: proxy.Client(), Pause: func() { go c.pause(t.ID) }}); e != nil {
+		return e
+	}
+	if e := c.instructions(t); e != nil {
+		return e
+	}
+	life, cancel := context.WithCancel(c.ctx)
+	cmd, e := c.Runtime.AgentCommand(life, rt.AgentSpec{TaskID: t.ID, Workspace: workspace, ControlSocket: ctl, ModelSocket: model, Argv: agent.Argv(t.Engine), Env: []string{"ANTHROPIC_BASE_URL=http://127.0.0.1:8174", "OPENAI_BASE_URL=http://127.0.0.1:8174/v1", "ANTHROPIC_API_KEY=" + fake, "OPENAI_API_KEY=" + fake}})
+	if e != nil {
+		cancel()
+		return e
+	}
+	s := agent.New(cmd, t.Engine)
+	if e = s.Start(); e != nil {
+		cancel()
+		return e
+	}
+	b.mu.Lock()
+	b.agent = s
+	b.cancel = cancel
+	b.mu.Unlock()
+	go c.consume(t.ID, b, s)
+	go c.monitor(t.ID, b, s.Done())
+	return nil
+}
+func (c *Core) instructions(t state.Task) error {
+	dir := filepath.Dir(c.workspace(t.ID))
+	nodes := make([]string, 0, len(t.Nodes))
+	for _, n := range t.Nodes {
+		nodes = append(nodes, n.Name+" ("+n.Level+")")
+	}
+	body := fmt.Sprintf("# SBOX task\n\nNodes: %s\nNetwork: %s\nRuntime layers: /opt/runtimes\nBudget: $%.2f of $%.2f spent at launch. For current values run sbx status.\nRun target commands with sbx exec NODE -- PROGRAM [ARGS...].\n", strings.Join(nodes, ", "), t.Network, t.Spent, t.Budget)
+	return os.WriteFile(filepath.Join(dir, "instructions.md"), []byte(body), 0444)
+}
+func (c *Core) watchNode(id, name string, b *live, n *rt.Node) {
+	<-n.Done()
+	if n.Err() == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.nodes[name] != n {
+		return
+	}
+	delete(b.nodes, name)
+	c.event(id, "runtime.error", map[string]any{"text": n.Err().Error(), "node": name, "serial": n.Diagnostics()})
+	if e := c.Store.Update(id, "task.state", func(t *state.Task) error {
+		t.State = "FAILED"
+		for i := range t.Nodes {
+			if t.Nodes[i].Name == name {
+				t.Nodes[i].State = "FAILED"
+				t.Nodes[i].PSS = nil
+			}
+		}
+		return nil
+	}); e != nil {
+		panic(e)
+	}
+	go func() {
+		ctx, end := context.WithTimeout(context.Background(), 5*time.Second)
+		defer end()
+		if e := n.Stop(ctx); e != nil {
+			c.event(id, "runtime.error", textData(e.Error()))
+		}
+	}()
+}
+func (c *Core) consume(id string, b *live, s *agent.Session) {
+	for ev := range s.Events() {
+		c.event(id, ev.Kind, ev.Data)
+		if ev.Kind != "agent.raw" {
+			continue
+		}
+		var v struct {
+			Type    string
+			Success *bool
+			Error   string
+		}
+		if e := json.Unmarshal(ev.Data, &v); e != nil {
+			panic(e)
+		}
+		ended := v.Type == "agent_end" || v.Type == "result"
+		if !ended {
+			continue
+		}
+		b.mu.Lock()
+		if b.agent == s {
+			b.running = false
+			t, e := c.Store.Get(id)
+			if e != nil {
+				panic(e)
+			}
+			if t.State == "RUNNING" && len(b.jobs) == 0 {
+				if e = c.set(id, "IDLE"); e != nil {
+					panic(e)
+				}
+			}
+		}
+		b.mu.Unlock()
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.agent != s {
+		return
+	}
+	b.running = false
+	if !b.retiring {
+		msg := "agent process exited"
+		if e := s.Err(); e != nil {
+			msg = e.Error()
+		}
+		c.event(id, "runtime.error", textData(msg))
+		if e := c.set(id, "FAILED"); e != nil {
+			panic(e)
+		}
+	}
+}
+func (c *Core) message(ctx context.Context, id, kind, msg string) error {
+	if strings.TrimSpace(msg) == "" || len(msg) > 1<<20 {
+		return invalid("message must be 1 byte to 1 MiB")
+	}
+	b := c.box(id)
+	b.op.Lock()
+	defer b.op.Unlock()
+	b.mu.Lock()
+	t, e := c.Store.Get(id)
+	if e != nil {
+		b.mu.Unlock()
+		return e
+	}
+	if t.State == "PAUSED" || t.State == "INTERRUPTING" || b.retiring {
+		b.mu.Unlock()
+		return conflict("task is paused or interrupting")
+	}
+	if t.Spent >= t.Budget {
+		b.mu.Unlock()
+		return state.ErrBudget
+	}
+	if t.State == "RUNNING" && kind == "prompt" {
+		b.mu.Unlock()
+		return conflict("use steer or follow-up during a turn")
+	}
+	if t.State != "RUNNING" && kind != "prompt" {
+		b.mu.Unlock()
+		return conflict("steering requires a running turn")
+	}
+	s := b.agent
+	boot, stop := context.WithCancel(ctx)
+	b.bootCancel = stop
+	b.running = true
+	e = c.set(id, "RUNNING")
+	b.mu.Unlock()
+	defer func() { stop(); b.mu.Lock(); b.bootCancel = nil; b.mu.Unlock() }()
+	if e != nil {
+		return e
+	}
+	if t.State == "FAILED" {
+		if e = c.release(id, b, true); e != nil {
+			return e
+		}
+		s = nil
+	}
+	if s == nil {
+		e = c.start(boot, t, b)
+		b.mu.Lock()
+		s = b.agent
+		b.mu.Unlock()
+	}
+	if e == nil {
+		e = boot.Err()
+	}
+	if e == nil {
+		c.event(id, "user."+kind, textData(msg))
+		switch kind {
+		case "prompt":
+			e = s.Prompt(msg)
+		case "steer":
+			e = s.Steer(msg)
+		case "follow-up":
+			e = s.FollowUp(msg)
+		}
+	}
+	if e != nil {
+		e = errors.Join(e, c.release(id, b, true))
+		c.event(id, "runtime.error", textData(e.Error()))
+		b.mu.Lock()
+		if !b.retiring {
+			if se := c.set(id, "FAILED"); se != nil {
+				e = errors.Join(e, se)
+			}
+		}
+		b.mu.Unlock()
+	}
+	return e
+}
+func (c *Core) pause(id string) {
+	ctx, end := context.WithTimeout(c.ctx, 15*time.Second)
+	defer end()
+	if e := c.interrupt(ctx, id, true); e != nil {
+		c.event(id, "runtime.error", textData(e.Error()))
+	}
+}
+func (c *Core) interrupt(ctx context.Context, id string, pause bool) error {
+	b := c.box(id)
+	b.mu.Lock()
+	t, e := c.Store.Get(id)
+	if e != nil {
+		b.mu.Unlock()
+		return e
+	}
+	if b.retiring {
+		b.mu.Unlock()
+		return conflict("interrupt in progress")
+	}
+	if t.State == "PAUSED" && pause {
+		b.mu.Unlock()
+		return nil
+	}
+	b.retiring = true
+	if b.bootCancel != nil {
+		b.bootCancel()
+	}
+	e = c.set(id, "INTERRUPTING")
+	b.mu.Unlock()
+	defer func() { b.mu.Lock(); b.retiring = false; b.mu.Unlock() }()
+	if e != nil {
+		return e
+	}
+	b.op.Lock()
+	defer b.op.Unlock()
+	b.mu.Lock()
+	s := b.agent
+	jobs := make(map[string]*job, len(b.jobs))
+	for k, j := range b.jobs {
+		jobs[k] = j
+	}
+	b.mu.Unlock()
+	errs := make(chan error, len(jobs)+1)
+	var wg sync.WaitGroup
+	for jid, j := range jobs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			e := j.node.Cancel(ctx, jid)
+			select {
+			case <-j.done:
+			case <-ctx.Done():
+				e = errors.Join(e, ctx.Err())
+			}
+			errs <- e
+		}()
+	}
+	if s != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			endCtx, end := context.WithTimeout(ctx, 2*time.Second)
+			defer end()
+			errs <- s.Abort(endCtx)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		e = errors.Join(e, err)
+	}
+	// Retire the controller process before acknowledging cancellation. The
+	// next Pi start resumes its saved session; no late tool calls survive.
+	e = errors.Join(e, c.release(id, b, e != nil))
+	next := "IDLE"
+	if pause {
+		next = "PAUSED"
+	}
+	if e != nil {
+		next = "FAILED"
+	}
+	return errors.Join(e, c.set(id, next))
+}
+func (c *Core) exec(ctx context.Context, id, name string, argv []string, timeout time.Duration) (rt.Result, error) {
+	b := c.box(id)
+	b.mu.Lock()
+	n := b.nodes[name]
+	t, e := c.Store.Get(id)
+	if e != nil || b.retiring || n == nil || t.State != "RUNNING" {
+		b.mu.Unlock()
+		return rt.Result{}, errors.Join(conflict("node has no active execution lease"), e)
+	}
+	jid := state.ID()
+	j := &job{n, make(chan struct{})}
+	b.jobs[jid] = j
+	b.mu.Unlock()
+	c.event(id, "exec.started", map[string]any{"exec_id": jid, "node": name, "argv": argv})
+	defer func() { b.mu.Lock(); delete(b.jobs, jid); close(j.done); b.mu.Unlock() }()
+	res, e := n.Exec(ctx, jid, argv, timeout)
+	if e != nil {
+		c.event(id, "runtime.error", map[string]string{"text": e.Error(), "exec_id": jid})
+		return res, e
+	}
+	c.event(id, "exec.finished", map[string]any{"exec_id": jid, "node": name, "argv": argv, "exit_code": res.ExitCode, "duration_ms": res.DurationMS, "output": res.Head + res.Tail, "bytes": res.Bytes, "tail_offset": res.TailOffset, "truncated": res.Truncated, "log_path": res.LogPath})
+	return res, nil
+}
+func equal(a, b string) bool { return a != "" && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }

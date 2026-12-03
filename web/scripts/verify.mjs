@@ -1,0 +1,220 @@
+import assert from 'node:assert/strict'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { chromium, expect } from '@playwright/test'
+import { serveFixture } from './fixture.mjs'
+
+const web = fileURLToPath(new URL('../', import.meta.url))
+const output = resolve(process.env.SBOX_EVIDENCE_DIR || resolve(web, 'evidence'))
+const executablePath = process.env.SBOX_CHROMIUM || undefined
+const viewport = { width: 1440, height: 900 }
+await mkdir(output, { recursive: true })
+const fixture = await serveFixture(resolve(web, 'dist'))
+let browser
+const errors = []
+
+try {
+  browser = await chromium.launch({
+    executablePath,
+    headless: true,
+    args: ['--no-sandbox', '--disable-dev-shm-usage', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'],
+  })
+  const page = await browser.newPage({ viewport, deviceScaleFactor: 1 })
+  page.on('pageerror', (error) => errors.push(error.message))
+  const capture = (name) => page.screenshot({ path: resolve(output, `${name}.png`) })
+  const sessionTab = page.getByRole('tab', { name: 'Session' })
+  const terminalTab = page.getByRole('tab', { name: 'Terminal' })
+  const timelineTab = page.getByRole('tab', { name: 'Timeline' })
+  const composer = page.getByRole('textbox', { name: 'Message agent' })
+  const execRow = page.getByRole('button', { name: /sbx exec worker-a.*make -j8/ }).first()
+  const interrupt = page.getByRole('button', { name: /^Interrupt Esc$/ })
+
+  await page.goto(fixture.url)
+  await expect(page.getByRole('heading', { name: 'Connect to SBOX' })).toBeVisible()
+  await page.getByLabel('Access token').fill('fixture-token')
+  await page.getByRole('button', { name: 'Connect', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Create a task' })).toBeVisible()
+  await capture('00-cold-start')
+  await page.locator('main').getByRole('button', { name: 'New task' }).click()
+  await page.getByLabel('Task name').fill('active-env')
+  await page.getByLabel('Node 1 level').selectOption('L2')
+  await page.getByRole('button', { name: 'Add node' }).click()
+  await page.getByLabel('Node 2 name').fill('worker-b')
+  await page.getByLabel('Node 2 level').selectOption('L2')
+  await page.getByLabel('Budget limit (USD)', { exact: true }).fill('2.00')
+  await page.getByRole('button', { name: 'Create task', exact: true }).click()
+  await expect(composer).toBeVisible()
+  fixture.initialize()
+  await expect(execRow).toBeVisible()
+  await expect(page.getByRole('meter', { name: 'CPU' })).toHaveAttribute('aria-valuenow', '34')
+  await page.evaluate(() => document.fonts.ready)
+  assert.equal(await page.getByRole('navigation', { name: 'Projects and compute' }).evaluate((el) => el.getBoundingClientRect().width), 240)
+  assert.equal(await page.getByRole('complementary', { name: 'Resources and configuration' }).evaluate((el) => el.getBoundingClientRect().width), 280)
+  await capture('01-initial')
+
+  await composer.fill('Build the active workspace.')
+  await page.keyboard.press('Control+Enter')
+  await expect(interrupt).toBeEnabled()
+  const stopInitial = fixture.startLoad()
+  await expect(page.getByText(/token-1\b/).first()).toBeVisible()
+  await page.waitForTimeout(380)
+  await capture('02-streaming')
+  stopInitial()
+  await execRow.click()
+  await expect(page.getByText('[info] building targets…', { exact: false })).toBeVisible()
+  await page.getByRole('button', { name: 'Full log' }).first().click()
+  await expect(page.getByText('line 0000 task output for byte range verification')).toBeVisible()
+  await page.getByRole('button', { name: 'Next', exact: true }).first().click()
+  await expect(page.getByText('Byte 8,192')).toBeVisible()
+  assert.deepEqual(fixture.counts.log.slice(0, 2), [{ offset: 0, limit: 8192 }, { offset: 8192, limit: 8192 }])
+  await page.getByRole('button', { name: 'Full log' }).first().click()
+  await page.waitForTimeout(180)
+  await capture('03-exec-expanded')
+
+  await terminalTab.click()
+  await expect(page.locator('.terminal-status')).toHaveText('Connected')
+  await expect(page.locator('.terminal-view')).toHaveAttribute('data-renderer', 'WebGL')
+  await page.locator('.xterm-helper-textarea').focus()
+  await page.keyboard.type('terminal-binary')
+  await expect.poll(() => fixture.counts.terminal).toBe(1)
+  await capture('04-terminal-webgl')
+  await page.keyboard.press('Alt+1')
+  await expect(sessionTab).toHaveAttribute('aria-selected', 'true')
+  await page.keyboard.press('Alt+2')
+  await expect(terminalTab).toHaveAttribute('aria-selected', 'true')
+  assert.equal(fixture.counts.terminal, 1, 'the original terminal WebSocket survives tab switches')
+  await page.getByRole('button', { name: 'Serial Console' }).click()
+  await expect.poll(() => fixture.counts.terminal).toBe(2)
+  await expect(page.locator('.terminal-status')).toHaveText('Connected')
+
+  for (const tag of ['baseline', 'after-build']) {
+    await page.getByRole('button', { name: 'Snapshot', exact: true }).click()
+    await page.getByLabel('Tag', { exact: true }).fill(tag)
+    await page.getByRole('button', { name: 'Create snapshot', exact: true }).click()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+  }
+  await timelineTab.click()
+  await page.getByRole('button', { name: 'Restore after-build' }).click()
+  await expect(page.getByText('Restored after-build', { exact: true })).toBeVisible()
+  assert.equal(fixture.counts.restore, 1)
+  await capture('05-timeline-restore')
+  await sessionTab.click()
+  await page.keyboard.press('Escape')
+  await expect(page.getByText('Interrupt sent', { exact: true })).toBeVisible()
+  assert.equal(fixture.counts.interrupt, 1)
+  await capture('06-interrupt')
+  fixture.exhaustion()
+  const replenish = page.getByRole('button', { name: '+$1.00' })
+  await expect(replenish).toBeVisible()
+  await capture('07-budget-cap')
+  await replenish.click()
+  await expect(replenish).toHaveCount(0)
+  await expect(page.getByLabel('Budget limit in USD')).toHaveValue('3.00')
+
+  await page.getByRole('button', { name: 'audited', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'audited', exact: true })).toHaveAttribute('aria-pressed', 'true')
+  await page.getByRole('button', { name: 'Claude', exact: true }).click()
+  await expect(page.getByText('Agent Claude', { exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Claude', exact: true })).toHaveAttribute('aria-pressed', 'true')
+  await capture('08-configuration')
+  assert.equal(fixture.counts.patch, 3)
+  await page.getByRole('button', { name: 'Manage templates' }).click()
+  await page.getByRole('textbox', { name: 'Template name' }).fill('Review')
+  await page.getByRole('textbox', { name: 'Template prompt' }).fill('Review the latest changes.')
+  await page.getByRole('button', { name: 'Save template' }).click()
+  await page.locator('.template-list').getByRole('button', { name: 'Review' }).click()
+  await expect(composer).toHaveValue('Review the latest changes.')
+  await page.keyboard.press('Control+k')
+  await page.getByRole('textbox', { name: 'Search commands' }).fill('toggle projects')
+  await page.keyboard.press('Enter')
+  await expect(page.getByRole('button', { name: 'Toggle projects' })).toHaveAttribute('aria-pressed', 'false')
+  await page.keyboard.press('Control+b')
+  await expect(page.getByRole('button', { name: 'Toggle projects' })).toHaveAttribute('aria-pressed', 'true')
+
+  fixture.backlog(2400)
+  await expect(page.getByText('Replay message 2400', { exact: true })).toBeVisible({ timeout: 12_000 })
+  assert.ok(await page.locator('.event-slot').count() < 110, 'long session replays into a bounded DOM window')
+  await page.locator('.session-scroll').hover()
+  await page.mouse.wheel(0, -1200)
+  await expect(page.getByRole('button', { name: 'Latest' })).toBeVisible()
+  await page.getByRole('button', { name: 'Latest' }).click()
+  await expect(page.getByText('Replay message 2400', { exact: true })).toBeVisible()
+  assert.equal(errors.length, 0, errors.join('\n'))
+  console.log('PASS Chromium 1440×900 visual states 8/8, cold-start, keyboard, log byte ranges, persistent terminal, virtualization, and scroll latch')
+
+  await page.waitForTimeout(700)
+  await page.evaluate(() => {
+    const measurements = { times: [], tasks: [], shifts: [], running: true }
+    const tasks = new PerformanceObserver((list) => { measurements.tasks.push(...list.getEntries().map(({ duration }) => duration)) })
+    const shifts = new PerformanceObserver((list) => { measurements.shifts.push(...list.getEntries().filter(({ hadRecentInput }) => !hadRecentInput).map(({ value }) => value)) })
+    tasks.observe({ type: 'longtask' })
+    shifts.observe({ type: 'layout-shift' })
+    const tick = (time) => { if (measurements.running) { measurements.times.push(time); requestAnimationFrame(tick) } }
+    requestAnimationFrame(tick)
+    window.sboxMeasurements = { measurements, tasks, shifts }
+  })
+  const stopLoad = fixture.startLoad()
+  const observeMilliseconds = 7000
+  const waiting = page.waitForTimeout(observeMilliseconds)
+  await page.waitForTimeout(700)
+  await page.getByRole('button', { name: /sbx exec worker-a.*make -j8/ }).last().click()
+  const scroll = page.locator('.session-scroll')
+  await scroll.hover()
+  await page.mouse.wheel(0, -500)
+  await expect(page.getByRole('button', { name: 'Latest' })).toBeVisible()
+  await page.getByRole('button', { name: 'Latest' }).click()
+  await page.keyboard.press('Alt+2')
+  await expect(terminalTab).toHaveAttribute('aria-selected', 'true')
+  await page.waitForTimeout(350)
+  await page.keyboard.press('Alt+3')
+  await expect(timelineTab).toHaveAttribute('aria-selected', 'true')
+  await page.waitForTimeout(350)
+  await page.keyboard.press('Alt+1')
+  await expect(sessionTab).toHaveAttribute('aria-selected', 'true')
+  await waiting
+  const workload = stopLoad()
+  const measurements = await page.evaluate(() => {
+    const { measurements, tasks, shifts } = window.sboxMeasurements
+    measurements.running = false
+    measurements.tasks.push(...tasks.takeRecords().map(({ duration }) => duration))
+    measurements.shifts.push(...shifts.takeRecords().filter(({ hadRecentInput }) => !hadRecentInput).map(({ value }) => value))
+    tasks.disconnect()
+    shifts.disconnect()
+    return measurements
+  })
+  const { times, tasks, shifts } = measurements
+  const gaps = times.slice(1).map((duration, index) => duration - times[index]).sort((a, b) => a - b)
+  const fps = gaps.length * 1000 / (times.at(-1) - times[0])
+  const cls = shifts.reduce((sum, value) => sum + value, 0)
+  const results = {
+    browser: browser.version(), viewport, workload,
+    frames: times.length, fps, frameP95Ms: gaps[Math.ceil(gaps.length * 0.95) - 1], maxFrameMs: gaps.at(-1),
+    longTaskCount: tasks.length, maxLongTaskMs: Math.max(0, ...tasks), cls,
+    observedRates: { logLinesPerSecond: workload.logLines * 1000 / workload.elapsedMs, tokensPerSecond: workload.tokens * 1000 / workload.elapsedMs, telemetryPerSecond: workload.telemetry * 1000 / workload.elapsedMs },
+    gates: { fps: fps >= 60, longTasks: tasks.every((ms) => ms <= 50), cls: cls === 0 },
+    screenshots: ['01-initial', '02-streaming', '03-exec-expanded', '04-terminal-webgl', '05-timeline-restore', '06-interrupt', '07-budget-cap', '08-configuration'],
+  }
+  console.log(JSON.stringify(results, null, 2))
+  await writeFile(resolve(output, 'measurements.json'), `${JSON.stringify(results, null, 2)}\n`)
+  assert.equal(errors.length, 0, errors.join('\n'))
+  const fallback = await browser.newPage({ viewport })
+  await fallback.addInitScript(() => {
+    const getContext = HTMLCanvasElement.prototype.getContext
+    HTMLCanvasElement.prototype.getContext = function (type, ...options) {
+      return type === 'webgl2' || type === 'webgl' ? null : getContext.call(this, type, ...options)
+    }
+  })
+  await fallback.goto(fixture.url)
+  await fallback.getByLabel('Access token').fill('fixture-token')
+  await fallback.getByRole('button', { name: 'Connect', exact: true }).click()
+  await fallback.getByRole('tab', { name: 'Terminal' }).click()
+  await expect(fallback.locator('.terminal-view')).toHaveAttribute('data-renderer', 'Canvas')
+  await expect(fallback.locator('.terminal-status')).toHaveText('Connected')
+  await fallback.close()
+  console.log('PASS xterm Canvas fallback with WebGL disabled')
+  if (Object.values(results.gates).some((pass) => !pass)) process.exitCode = 1
+} finally {
+  await browser?.close()
+  await fixture.close()
+}

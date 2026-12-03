@@ -1,0 +1,142 @@
+// sboxd serves the embedded workbench on loopback and launches isolated tasks.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io/fs"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"sbox/internal/control"
+	"sbox/internal/proxy"
+	"sbox/internal/runtime"
+	"sbox/internal/state"
+	"sbox/web"
+	"strconv"
+	"syscall"
+	"time"
+)
+
+func price(key string) int64 {
+	s := os.Getenv("SBOX_" + key)
+	if s == "" {
+		return 0
+	}
+	n, e := strconv.ParseInt(s, 10, 64)
+	if e != nil {
+		log.Fatalf("invalid SBOX_%s", key)
+	}
+	return n
+}
+func run() error {
+	data := flag.String("data", "./state", "private daemon state directory")
+	listen := flag.String("listen", "127.0.0.1:8173", "loopback listen address")
+	flag.Parse()
+	host, _, e := net.SplitHostPort(*listen)
+	if e != nil {
+		return e
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return errors.New("listen on a numeric loopback address")
+	}
+	root, e := filepath.Abs(*data)
+	if e != nil {
+		return e
+	}
+	if e = os.MkdirAll(root, 0700); e != nil {
+		return e
+	}
+	info, e := os.Lstat(root)
+	if e != nil {
+		return e
+	}
+	if !info.IsDir() || info.Mode().Perm()&0077 != 0 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+		return errors.New("daemon data directory must be private and owned by daemon")
+	}
+	lock, e := os.OpenFile(filepath.Join(root, "daemon.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if e != nil {
+		return e
+	}
+	defer lock.Close()
+	if e = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
+		return errors.New("another daemon owns this directory")
+	}
+	token := os.Getenv("SBOX_ADMIN_TOKEN")
+	if token == "" {
+		path := filepath.Join(root, "admin-token")
+		b, e := os.ReadFile(path)
+		if errors.Is(e, os.ErrNotExist) {
+			token = state.ID() + state.ID()
+			e = os.WriteFile(path, []byte(token), 0600)
+		} else {
+			token = string(b)
+		}
+		if e != nil {
+			return e
+		}
+		log.Printf("workbench login token file %s", path)
+	}
+	if len(token) < 16 {
+		return errors.New("admin token must contain at least 16 bytes")
+	}
+	db, e := state.Open(filepath.Join(root, "sbox.sqlite3"))
+	if e != nil {
+		return e
+	}
+	defer db.Close()
+	if e = db.Recover(); e != nil {
+		return e
+	}
+	cfg := proxy.Config{Origin: os.Getenv("SBOX_MODEL_ORIGIN"), Key: os.Getenv("SBOX_MODEL_KEY"), Tariff: proxy.Tariff{Model: os.Getenv("SBOX_MODEL"), MaxInput: price("MODEL_INPUT_LIMIT"), Input: price("INPUT_NUSD"), Cached: price("CACHED_NUSD"), CacheWrite: price("CACHE_WRITE_NUSD"), Output: price("OUTPUT_NUSD")}}
+	if cfg.Key != "" {
+		if e = cfg.Check(); e != nil {
+			return e
+		}
+	}
+	manager := runtime.New(runtime.ConfigFromEnv())
+	recoverCtx, recoverCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	e = manager.Recover(recoverCtx)
+	recoverCancel()
+	if e != nil {
+		return e
+	}
+	defer manager.Close()
+	core := control.New(db, manager, root, token, cfg)
+	assets, e := fs.Sub(web.Assets, "dist")
+	if e != nil {
+		return e
+	}
+	srv := http.Server{Addr: *listen, Handler: core.HTTP(assets), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 64 << 10}
+	ln, e := net.Listen("tcp", *listen)
+	if e != nil {
+		return e
+	}
+	ctx, end := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer end()
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	log.Printf("workbench http://%s", ln.Addr())
+	select {
+	case <-ctx.Done():
+	case e = <-done:
+		if !errors.Is(e, http.ErrServerClosed) {
+			return e
+		}
+	}
+	deadline, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return errors.Join(core.Close(), srv.Shutdown(deadline))
+}
+func main() {
+	if e := run(); e != nil {
+		fmt.Fprintln(os.Stderr, e)
+		os.Exit(1)
+	}
+}

@@ -1,0 +1,9 @@
+[Unit]
+Description=SBOX control plane and Agent Boxes
+
+[Slice]
+CPUAccounting=yes
+MemoryAccounting=yes
+TasksAccounting=yes
+CPUWeight=10000
+MemoryLow=64M

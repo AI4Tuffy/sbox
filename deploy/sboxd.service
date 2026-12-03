@@ -1,0 +1,22 @@
+[Unit]
+Description=SBOX sandbox control plane
+Requires=sbox-control.slice sbox-targets.slice
+After=sbox-control.slice sbox-targets.slice
+RequiresMountsFor=/var/lib/sbox /opt/sbox/rootfs /opt/sbox/agent-rootfs
+
+[Service]
+Type=exec
+Slice=sbox-control.slice
+EnvironmentFile=-/etc/sbox/runtime.env
+WorkingDirectory=/var/lib/sbox
+ExecStart=/opt/sbox/bin/sboxd -data /var/lib/sbox
+RuntimeDirectory=sbox
+RuntimeDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+KillMode=control-group
+Restart=on-failure
+TimeoutStopSec=20s
+
+[Install]
+WantedBy=multi-user.target

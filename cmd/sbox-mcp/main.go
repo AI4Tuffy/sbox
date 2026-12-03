@@ -1,0 +1,206 @@
+// sbox-mcp translates eight MCP stdio tools into the same REST operations as
+// the workbench. It has no task database, execution engine or credentials store.
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type tool struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	Schema      map[string]any `json:"inputSchema"`
+}
+type field struct {
+	name, typ string
+	required  bool
+}
+
+func def(name, desc string, fields ...field) tool {
+	p := map[string]any{}
+	req := []string{}
+	for _, f := range fields {
+		v := map[string]any{"type": f.typ}
+		if f.name == "nodes" {
+			v["items"] = map[string]any{"type": "object", "properties": map[string]any{"name": map[string]string{"type": "string"}, "level": map[string]any{"enum": []string{"L1", "L2", "L3"}}}, "required": []string{"name", "level"}}
+		}
+		p[f.name] = v
+		if f.required {
+			req = append(req, f.name)
+		}
+	}
+	return tool{name, desc, map[string]any{"type": "object", "properties": p, "required": req, "additionalProperties": false}}
+}
+
+var task = field{"task_id", "string", true}
+var message = field{"text", "string", true}
+var catalog = []tool{def("task_create", "Create a task with isolated compute nodes", field{"name", "string", true}, field{"nodes", "array", false}, field{"engine", "string", false}, field{"network", "string", false}, field{"budget_usd", "number", false}), def("task_prompt", "Start an agent turn", task, message), def("task_steer", "Steer the active turn", task, message), def("task_interrupt", "Interrupt the agent and all active commands", task), def("task_status", "Read durable task state", task), def("snapshot_create", "Checkpoint an idle task", task, field{"tag", "string", true}), def("snapshot_restore", "Restore a task checkpoint", task, field{"snapshot_id", "string", true}), def("artifact_read", "Read a bounded byte range from a task artifact", task, field{"path", "string", true}, field{"offset", "integer", false}, field{"limit", "integer", false})}
+
+type rpc struct {
+	JSONRPC string
+	ID      json.RawMessage
+	Method  string
+	Params  json.RawMessage
+}
+
+var segment = regexp.MustCompile(`^[A-Za-z0-9_-]{1,80}$`)
+
+func call(base, token, name string, in map[string]any) (any, error) {
+	method, path := "POST", "/tasks"
+	id, _ := in["task_id"].(string)
+	delete(in, "task_id")
+	if name != "task_create" {
+		if !segment.MatchString(id) {
+			return nil, errors.New("invalid task_id")
+		}
+		path += "/" + id
+	}
+	switch name {
+	case "task_create":
+	case "task_prompt", "task_steer", "task_interrupt":
+		path += "/" + strings.TrimPrefix(name, "task_")
+	case "task_status":
+		method = "GET"
+	case "snapshot_create":
+		path += "/snapshots"
+	case "snapshot_restore":
+		sid, _ := in["snapshot_id"].(string)
+		if !segment.MatchString(sid) {
+			return nil, errors.New("invalid snapshot_id")
+		}
+		path += "/snapshots/" + sid + "/restore"
+		delete(in, "snapshot_id")
+	case "artifact_read":
+		method = "GET"
+		f, _ := in["path"].(string)
+		for _, s := range strings.Split(f, "/") {
+			if s == "" || s == "." || s == ".." {
+				return nil, errors.New("invalid artifact path")
+			}
+		}
+		parts := strings.Split(f, "/")
+		for i, p := range parts {
+			parts[i] = url.PathEscape(p)
+		}
+		q := url.Values{}
+		for _, key := range []string{"offset", "limit"} {
+			if n, ok := in[key].(float64); ok {
+				if float64(int64(n)) != n {
+					return nil, errors.New("expected integer")
+				}
+				q.Set(key, strconv.FormatInt(int64(n), 10))
+			}
+		}
+		path += "/artifacts/" + strings.Join(parts, "/") + "?" + q.Encode()
+	default:
+		return nil, errors.New("unknown tool")
+	}
+	b, e := json.Marshal(in)
+	if e != nil {
+		return nil, e
+	}
+	r, e := http.NewRequest(method, strings.TrimRight(base, "/")+"/api/v1"+path, bytes.NewReader(b))
+	if e != nil {
+		return nil, e
+	}
+	r.Header.Set("Authorization", "Bearer "+token)
+	r.Header.Set("Content-Type", "application/json")
+	client := http.Client{Timeout: 3 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	res, e := client.Do(r)
+	if e != nil {
+		return nil, e
+	}
+	defer res.Body.Close()
+	out, e := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if e != nil {
+		return nil, e
+	}
+	msg := string(out)
+	if res.StatusCode == 204 {
+		msg = "OK"
+	}
+	return map[string]any{"isError": res.StatusCode >= 300, "content": []any{map[string]any{"type": "text", "text": msg}}}, nil
+}
+func serve(in io.Reader, out io.Writer, base, token string) error {
+	scanner := bufio.NewScanner(in)
+	scanner.Buffer(make([]byte, 4096), 2<<20)
+	encoder := json.NewEncoder(out)
+	for scanner.Scan() {
+		var r rpc
+		err := json.Unmarshal(scanner.Bytes(), &r)
+		var result any
+		code := 0
+		msg := ""
+		if err != nil {
+			code, msg = -32700, "parse error"
+		} else if r.JSONRPC != "2.0" || r.Method == "" {
+			code, msg = -32600, "invalid request"
+		} else if len(r.ID) == 0 {
+			continue
+		} else {
+			switch r.Method {
+			case "initialize":
+				var init struct{ ProtocolVersion string }
+				json.Unmarshal(r.Params, &init)
+				v := init.ProtocolVersion
+				switch v {
+				case "2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25":
+				default:
+					v = "2025-06-18"
+				}
+				result = map[string]any{"protocolVersion": v, "capabilities": map[string]any{"tools": map[string]any{}}, "serverInfo": map[string]string{"name": "sbox", "version": "0.1.0"}}
+			case "ping":
+				result = map[string]any{}
+			case "tools/list":
+				result = map[string]any{"tools": catalog}
+			case "tools/call":
+				var p struct {
+					Name      string
+					Arguments map[string]any
+				}
+				if e := json.Unmarshal(r.Params, &p); e != nil {
+					code, msg = -32602, e.Error()
+				} else {
+					result, err = call(base, token, p.Name, p.Arguments)
+					if err != nil {
+						code, msg = -32602, err.Error()
+					}
+				}
+			default:
+				code, msg = -32601, "method not found"
+			}
+		}
+		frame := map[string]any{"jsonrpc": "2.0", "id": r.ID}
+		if code != 0 {
+			frame["error"] = map[string]any{"code": code, "message": msg}
+		} else {
+			frame["result"] = result
+		}
+		if e := encoder.Encode(frame); e != nil {
+			return e
+		}
+	}
+	return scanner.Err()
+}
+func main() {
+	base := os.Getenv("SBOX_URL")
+	if base == "" {
+		base = "http://127.0.0.1:8173"
+	}
+	if e := serve(os.Stdin, os.Stdout, base, os.Getenv("SBOX_ADMIN_TOKEN")); e != nil {
+		fmt.Fprintln(os.Stderr, e)
+		os.Exit(1)
+	}
+}

@@ -1,0 +1,658 @@
+//go:build linux
+
+// Package runtime owns the privileged sandbox adapters. It does not execute
+// task commands directly on the host.
+package runtime
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	goruntime "runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+const (
+	guestPort = 1024
+	execUID   = 1000
+	maxID     = 80
+)
+
+var ErrUnavailable = errors.New("sandbox prerequisite unavailable")
+
+type Config struct {
+	StateDir, Crun, CloudHypervisor, QEMU, Virtiofsd    string
+	Guest, SBX, RootFS, AgentRootFS, RuntimesDir        string
+	Kernel, L3Kernel, BaseImage, RuntimesImage          string
+	TargetsCgroup, AgentCgroup, XFSQuota, QuotaRegistry string
+	HostUID, HostGID                                    int
+	BootTimeout                                         time.Duration
+	L3Debug                                             bool
+}
+
+func ConfigFromEnv() Config {
+	return Config{
+		StateDir: setting("SBOX_RUNTIME_STATE", "/run/sbox/runtime"),
+		Crun:     setting("SBOX_CRUN", "crun"), CloudHypervisor: setting("SBOX_CLOUD_HYPERVISOR", "cloud-hypervisor"),
+		QEMU: setting("SBOX_QEMU", "qemu-system-x86_64"), Virtiofsd: setting("SBOX_VIRTIOFSD", "virtiofsd"),
+		Guest: setting("SBOX_GUEST", "/opt/sbox/bin/sbox-guest"), SBX: setting("SBOX_SBX", "/opt/sbox/bin/sbx"),
+		RootFS: setting("SBOX_ROOTFS", "/opt/sbox/rootfs"), AgentRootFS: setting("SBOX_AGENT_ROOTFS", "/opt/sbox/agent-rootfs"),
+		RuntimesDir: os.Getenv("SBOX_RUNTIMES_DIR"), BaseImage: setting("SBOX_BASE_IMAGE", "/opt/sbox/base.erofs"),
+		Kernel: setting("SBOX_KERNEL", "/opt/sbox/vmlinux"), L3Kernel: setting("SBOX_L3_KERNEL", "/opt/sbox/bzImage"),
+		RuntimesImage: os.Getenv("SBOX_RUNTIMES_IMAGE"),
+		TargetsCgroup: setting("SBOX_TARGETS_CGROUP", "/sys/fs/cgroup/sbox-targets.slice"),
+		AgentCgroup:   setting("SBOX_AGENT_CGROUP", "/sys/fs/cgroup/sbox-control.slice"),
+		XFSQuota:      setting("SBOX_XFS_QUOTA", "xfs_quota"), QuotaRegistry: setting("SBOX_QUOTA_REGISTRY", "/var/lib/sbox/project-ids"),
+		HostUID: 166000, HostGID: 166000, BootTimeout: 10 * time.Second, L3Debug: os.Getenv("SBOX_L3_GDB") == "1",
+	}
+}
+
+func setting(key, fallback string) string {
+	if value := os.Getenv(key); value != "" {
+		return value
+	}
+	return fallback
+}
+
+type NodeSpec struct {
+	TaskID, Name, Level, Workspace, Network string
+	// Kernel overrides the trusted L3 kernel. Do not populate from untrusted requests.
+	Kernel string
+}
+
+type AgentSpec struct {
+	TaskID, Workspace, ControlSocket, ModelSocket string
+	Argv, Env                                     []string
+}
+
+type Manager struct {
+	netMu      sync.Mutex
+	networks   map[string]*taskNetwork
+	cfg        Config
+	mu         sync.Mutex
+	nextCID    uint32
+	workspaces map[string]string
+	lease      *os.File
+}
+
+func New(cfg Config) *Manager {
+	if cfg.BootTimeout <= 0 {
+		cfg.BootTimeout = 10 * time.Second
+	}
+	return &Manager{cfg: cfg, nextCID: 2, workspaces: make(map[string]string)}
+}
+
+func validID(id string) bool {
+	if id == "" || len(id) > maxID {
+		return false
+	}
+	for _, ch := range id {
+		if (ch < 'a' || ch > 'z') && (ch < 'A' || ch > 'Z') && (ch < '0' || ch > '9') && ch != '-' && ch != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func key(parts ...string) string {
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	return fmt.Sprintf("sbox-%x", sum[:10])
+}
+
+func unavailable(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrUnavailable, fmt.Sprintf(format, args...))
+}
+
+func checkTools(paths ...string) error {
+	for _, path := range paths {
+		if _, err := exec.LookPath(path); err != nil {
+			return unavailable("executable %q is required", path)
+		}
+	}
+	return nil
+}
+
+func requireFile(path string, mode os.FileMode) error {
+	info, err := os.Stat(path)
+	if err != nil || info.Mode()&os.ModeType != mode {
+		return unavailable("invalid or missing host prerequisite %q", path)
+	}
+	return nil
+}
+
+func requireReadOnly(path string) error {
+	if err := requireFile(path, os.ModeDir); err != nil {
+		return err
+	}
+	var fs syscall.Statfs_t
+	if err := syscall.Statfs(path, &fs); err != nil || fs.Flags&1 == 0 {
+		return unavailable("rootfs or runtime layer must be mounted read-only: %s", path)
+	}
+	return nil
+}
+
+func (m *Manager) prerequisites(level string) error {
+	c := m.cfg
+	switch level {
+	case "L1":
+		if err := checkTools(c.Crun, c.Guest); err != nil {
+			return err
+		}
+		if err := requireReadOnly(c.RootFS); err != nil {
+			return err
+		}
+		if c.RuntimesDir != "" {
+			if err := requireReadOnly(c.RuntimesDir); err != nil {
+				return err
+			}
+		}
+	case "agent":
+		if err := checkTools(c.Crun, c.Guest, c.SBX); err != nil {
+			return err
+		}
+		if err := requireReadOnly(c.AgentRootFS); err != nil {
+			return err
+		}
+	case "L2", "L3":
+		hypervisor, kernel := c.CloudHypervisor, c.Kernel
+		if level == "L3" {
+			hypervisor, kernel = c.QEMU, c.L3Kernel
+		}
+		if err := checkTools(hypervisor, c.Virtiofsd); err != nil {
+			return err
+		}
+		if err := requireFile("/dev/kvm", os.ModeDevice|os.ModeCharDevice); err != nil {
+			return err
+		}
+		if level == "L3" {
+			if err := requireFile("/dev/vhost-vsock", os.ModeDevice|os.ModeCharDevice); err != nil {
+				return err
+			}
+		}
+		if level == "L2" || kernel != "" {
+			if err := requireFile(kernel, 0); err != nil {
+				return err
+			}
+		}
+		if err := requireFile(c.BaseImage, 0); err != nil {
+			return err
+		}
+		if c.RuntimesImage != "" {
+			if err := requireFile(c.RuntimesImage, 0); err != nil {
+				return err
+			}
+		}
+	default:
+		return fmt.Errorf("unsupported isolation level %q", level)
+	}
+	if os.Geteuid() != 0 {
+		return unavailable("the privileged runtime requires UID 0 on the host")
+	}
+	group := c.TargetsCgroup
+	if level == "agent" {
+		group = c.AgentCgroup
+	}
+	for _, controller := range []string{"cgroup.controllers", "cpu.max", "memory.max", "memory.swap.max", "pids.max"} {
+		if err := requireFile(filepath.Join(group, controller), 0); err != nil {
+			return err
+		}
+	}
+	return checkTools(c.XFSQuota)
+}
+
+func (m *Manager) Capabilities() map[string]string {
+	result := make(map[string]string, 7)
+	for _, level := range []string{"L1", "L2", "L3", "agent"} {
+		if err := m.prerequisites(level); err != nil {
+			result[level] = err.Error()
+		} else {
+			result[level] = "configured"
+		}
+	}
+	result["offline"] = "configured"
+	for _, name := range []string{"lab-mesh", "pull-only", "audited"} {
+		if e := networkReady(); e != nil {
+			result[name] = e.Error()
+		} else {
+			result[name] = "configured"
+		}
+	}
+	return result
+}
+
+type Node struct {
+	network        *link
+	spec           NodeSpec
+	dir, id, group string
+	stateMu        sync.Mutex
+	transition     sync.RWMutex
+	processes      map[*exec.Cmd]*sandboxProcess
+	transport      func(context.Context) (net.Conn, error)
+	vm             *virtualMachine
+	done           chan struct{}
+	err            error
+	stopping       bool
+	stopped        bool
+	doneOnce       sync.Once
+	stopMu         sync.Mutex
+	diagnostics    lines
+}
+
+func (n *Node) Done() <-chan struct{} { return n.done }
+
+func (n *Node) Err() error {
+	n.stateMu.Lock()
+	defer n.stateMu.Unlock()
+	return n.err
+}
+
+func (n *Node) Diagnostics() []string { return n.diagnostics.list() }
+
+func (n *Node) PSS() *int64 {
+	list, err := os.ReadFile(filepath.Join(n.group, "cgroup.procs"))
+	if err != nil {
+		return nil
+	}
+	pids := strings.Fields(string(list))
+	if len(pids) == 0 {
+		return nil
+	}
+	var bytes int64
+	for _, text := range pids {
+		pid, err := strconv.Atoi(text)
+		if err != nil || pid <= 0 {
+			return nil
+		}
+		f, err := os.Open(fmt.Sprintf("/proc/%d/smaps_rollup", pid))
+		if err != nil {
+			return nil
+		}
+		scanner := bufio.NewScanner(f)
+		found := false
+		for scanner.Scan() {
+			fields := strings.Fields(scanner.Text())
+			if len(fields) == 3 && fields[0] == "Pss:" && fields[2] == "kB" {
+				num, err := strconv.ParseInt(fields[1], 10, 64)
+				if err == nil {
+					bytes += num * 1024
+					found = true
+				}
+				break
+			}
+		}
+		f.Close()
+		if !found {
+			return nil
+		}
+	}
+	return &bytes
+}
+
+func (m *Manager) Start(ctx context.Context, spec NodeSpec) (*Node, error) {
+	if !validID(spec.TaskID) || !validID(spec.Name) {
+		return nil, errors.New("invalid task ID or node name")
+	}
+	if spec.Network != "" && !policyValid(spec.Network) {
+		return nil, unavailable("network policy %q has no verified adapter", spec.Network)
+	}
+	if err := m.prerequisites(spec.Level); err != nil {
+		return nil, err
+	}
+	if err := m.prepareWorkspace(ctx, spec.TaskID, spec.Workspace); err != nil {
+		return nil, err
+	}
+	id := key(spec.TaskID, spec.Name, spec.Level)
+	dir, err := m.createStateDir(id)
+	if err != nil {
+		return nil, err
+	}
+	n := &Node{spec: spec, dir: dir, id: id, done: make(chan struct{}), processes: make(map[*exec.Cmd]*sandboxProcess)}
+	if n.group, err = createGroup(m.cfg.TargetsCgroup, id, false); err != nil {
+		return nil, errors.Join(err, os.RemoveAll(dir))
+	}
+	boot, cancel := context.WithTimeout(ctx, m.cfg.BootTimeout)
+	defer cancel()
+	if err = m.attachNetwork(boot, n); err == nil {
+		if spec.Level == "L1" {
+			err = m.startOCI(n)
+		} else {
+			err = m.startVM(boot, n)
+		}
+	}
+	if err == nil {
+		err = n.awaitGuest(boot)
+	}
+	if err != nil {
+		stop, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stopCancel()
+		if tail := n.Diagnostics(); len(tail) > 0 {
+			if len(tail) > 8 {
+				tail = tail[len(tail)-8:]
+			}
+			err = errors.Join(err, fmt.Errorf("sandbox diagnostics: %s", strings.Join(tail, "\n")))
+		}
+		return nil, errors.Join(err, n.Stop(stop))
+	}
+	return n, nil
+}
+
+func (m *Manager) createStateDir(id string) (string, error) {
+	if err := m.stateRoot(); err != nil {
+		return "", err
+	}
+	dir := filepath.Join(m.cfg.StateDir, id)
+	if len(filepath.Join(dir, "run", "guest.sock")) >= 104 {
+		return "", errors.New("runtime state directory is too long for Unix sockets")
+	}
+	return dir, os.Mkdir(dir, 0700)
+}
+
+func (m *Manager) stateRoot() error {
+	if !filepath.IsAbs(m.cfg.StateDir) || strings.ContainsAny(m.cfg.StateDir, ",\n\r") {
+		return errors.New("runtime state directory requires a safe absolute path")
+	}
+	if err := os.MkdirAll(m.cfg.StateDir, 0700); err != nil {
+		return err
+	}
+	info, err := os.Lstat(m.cfg.StateDir)
+	if err != nil {
+		return err
+	}
+	owner, ok := info.Sys().(*syscall.Stat_t)
+	if !info.IsDir() || !ok || owner.Uid != uint32(os.Geteuid()) || info.Mode().Perm()&0077 != 0 {
+		return errors.New("runtime state directory is not private to the host daemon")
+	}
+	return nil
+}
+
+func createGroup(parent, id string, agent bool) (string, error) {
+	if !filepath.IsAbs(parent) || filepath.Clean(parent) != parent || !strings.HasPrefix(parent, "/sys/fs/cgroup/") {
+		return "", unavailable("cgroup path is outside the privileged cgroup hierarchy")
+	}
+	var fs syscall.Statfs_t
+	if err := syscall.Statfs(parent, &fs); err != nil || fs.Type != 0x63677270 {
+		return "", unavailable("a cgroups v2 resource boundary is required at %s", parent)
+	}
+	path := filepath.Join(parent, id)
+	if err := os.Mkdir(path, 0755); err != nil {
+		return "", err
+	}
+	memory := "536870912"
+	if agent {
+		memory = "805306368"
+	}
+	for _, limit := range []struct{ name, value string }{
+		{"cpu.max", "100000 100000"}, {"memory.max", memory}, {"memory.swap.max", "0"}, {"pids.max", "256"}, {"memory.oom.group", "1"},
+	} {
+		if err := os.WriteFile(filepath.Join(path, limit.name), []byte(limit.value), 0); err != nil {
+			return "", errors.Join(unavailable("cannot configure %s: %v", limit.name, err), os.Remove(path))
+		}
+	}
+	return path, nil
+}
+
+func trustedCommand(binary string, args ...string) *exec.Cmd {
+	cmd := exec.Command(binary, args...)
+	cmd.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "HOME=/"}
+	return cmd
+}
+
+func processStart(group string, cmd *exec.Cmd) error {
+	fd, err := os.Open(group)
+	if err != nil {
+		return err
+	}
+	defer fd.Close()
+	cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(fd.Fd()), Pdeathsig: syscall.SIGKILL}
+	return cmd.Start()
+}
+
+type sandboxProcess struct {
+	done     chan struct{}
+	expected bool
+}
+
+func (n *Node) start(cmd *exec.Cmd) (*sandboxProcess, error) {
+	started := make(chan error, 1)
+	p := &sandboxProcess{done: make(chan struct{})}
+	go func() {
+		// Linux parent-death signals follow the creating OS thread.
+		goruntime.LockOSThread()
+		defer goruntime.UnlockOSThread()
+		if err := processStart(n.group, cmd); err != nil {
+			started <- err
+			return
+		}
+		n.stateMu.Lock()
+		n.processes[cmd] = p
+		n.stateMu.Unlock()
+		started <- nil
+		err := cmd.Wait()
+		n.stateMu.Lock()
+		delete(n.processes, cmd)
+		unexpected := !n.stopping && !p.expected
+		n.stateMu.Unlock()
+		close(p.done)
+		if unexpected {
+			if err == nil {
+				err = errors.New("sandbox process exited")
+			}
+			n.fail(fmt.Errorf("%s: %w", filepath.Base(cmd.Path), err))
+		}
+	}()
+	if err := <-started; err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+func (n *Node) fail(err error) {
+	n.stateMu.Lock()
+	n.err = errors.Join(n.err, err)
+	n.stateMu.Unlock()
+	n.doneOnce.Do(func() { close(n.done) })
+	if err := os.WriteFile(filepath.Join(n.group, "cgroup.kill"), []byte("1"), 0); err != nil {
+		n.stateMu.Lock()
+		n.err = errors.Join(n.err, err)
+		n.stateMu.Unlock()
+	}
+}
+
+func (n *Node) Stop(ctx context.Context) error {
+	n.transition.Lock()
+	defer n.transition.Unlock()
+	n.stopMu.Lock()
+	defer n.stopMu.Unlock()
+	if n.stopped {
+		return nil
+	}
+	n.stateMu.Lock()
+	n.stopping = true
+	processes := make([]*sandboxProcess, 0, len(n.processes))
+	for _, p := range n.processes {
+		processes = append(processes, p)
+	}
+	n.stateMu.Unlock()
+	if err := os.WriteFile(filepath.Join(n.group, "cgroup.kill"), []byte("1"), 0); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for _, p := range processes {
+		select {
+		case <-p.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	n.doneOnce.Do(func() { close(n.done) })
+	if err := killGroup(ctx, n.group); err != nil {
+		return err
+	}
+	if n.network != nil {
+		if e := n.network.close(ctx, n.spec.TaskID); e != nil {
+			return e
+		}
+	}
+	if err := os.RemoveAll(n.dir); err != nil {
+		return err
+	}
+	n.stopped = true
+	return nil
+}
+
+func (n *Node) awaitGuest(ctx context.Context) error {
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	var last error
+	for {
+		ping, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		_, last = n.request(ping, request{Op: "ping"})
+		cancel()
+		if last == nil {
+			return nil
+		}
+		select {
+		case <-n.done:
+			return errors.Join(n.Err(), last)
+		case <-ctx.Done():
+			return fmt.Errorf("guest did not answer ping: %w", errors.Join(ctx.Err(), last))
+		case <-ticker.C:
+		}
+	}
+}
+
+func dialUnix(path string) func(context.Context) (net.Conn, error) {
+	return func(ctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", path)
+	}
+}
+
+type lines struct {
+	mu          sync.Mutex
+	ring        [200]string
+	count       uint64
+	pending     []byte
+	subscribers map[chan []byte]struct{}
+	panicOnce   sync.Once
+	onPanic     func()
+}
+
+func (l *lines) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.subscribers) > 0 {
+		batch := append([]byte(nil), p...)
+		for ch := range l.subscribers {
+			select {
+			case ch <- batch:
+			default:
+				delete(l.subscribers, ch)
+				close(ch)
+			}
+		}
+	}
+	for _, b := range p {
+		if b == '\n' {
+			line := strings.TrimSuffix(string(l.pending), "\r")
+			l.ring[l.count%uint64(len(l.ring))] = line
+			if l.onPanic != nil && strings.Contains(line, "Kernel panic - not syncing") {
+				l.panicOnce.Do(func() { go l.onPanic() })
+			}
+			l.count++
+			l.pending = l.pending[:0]
+		} else if len(l.pending) < 4096 {
+			l.pending = append(l.pending, b)
+		}
+	}
+	return len(p), nil
+}
+
+func (l *lines) list() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.listLocked()
+}
+
+func (l *lines) listLocked() []string {
+	count := l.count
+	if l.pending != nil && len(l.pending) > 0 {
+		count++
+	}
+	length := min(count, uint64(len(l.ring)))
+	out := make([]string, 0, length)
+	for i := count - length; i < l.count; i++ {
+		out = append(out, l.ring[i%uint64(len(l.ring))])
+	}
+	if count > l.count {
+		out = append(out, string(l.pending))
+	}
+	return out
+}
+
+func (l *lines) subscribe(ctx context.Context, done <-chan struct{}) <-chan []byte {
+	ch := make(chan []byte, 16)
+	l.mu.Lock()
+	if l.subscribers == nil {
+		l.subscribers = make(map[chan []byte]struct{})
+	}
+	replay := l.listLocked()
+	if len(replay) > 0 {
+		output := strings.Join(replay, "\r\n")
+		if len(l.pending) == 0 {
+			output += "\r\n"
+		}
+		ch <- []byte(output)
+	}
+	l.subscribers[ch] = struct{}{}
+	l.mu.Unlock()
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-done:
+		}
+		l.mu.Lock()
+		if _, ok := l.subscribers[ch]; ok {
+			delete(l.subscribers, ch)
+			close(ch)
+		}
+		l.mu.Unlock()
+	}()
+	return ch
+}
+
+func outputCommand(ctx context.Context, program string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, program, args...)
+	cmd.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "HOME=/"}
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w: %s", filepath.Base(program), err, strings.TrimSpace(string(output)))
+	}
+	return output, nil
+}
+
+func waitSocket(ctx context.Context, path string) error {
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if info, err := os.Stat(path); err == nil && info.Mode()&os.ModeSocket != 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for %s: %w", filepath.Base(path), ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+var _ io.Writer = (*lines)(nil)

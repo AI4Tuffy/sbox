@@ -1,0 +1,323 @@
+package runtime
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"sbox/internal/egress"
+)
+
+// A task has its own network namespace, bridge, ARP domain and no uplink.
+// A trusted Unix socket is the only interface between its proxy and the host.
+type taskNetwork struct {
+	ns    string
+	links map[string]*link
+}
+type link struct {
+	manager                *Manager
+	task                   *taskNetwork
+	dev, peerNS, addr, mac string
+	slot                   int
+	policy                 atomic.Value
+	gateway                *gateway
+	hasDev, hasPeer        bool
+}
+
+func (l *link) port() string { return strconv.Itoa(8100 + l.slot) }
+func networkReady() error {
+	if os.Getenv("SBOX_NETWORK_ENABLED") != "1" {
+		return unavailable("set SBOX_NETWORK_ENABLED=1 on a prepared network host")
+	}
+	if os.Geteuid() != 0 {
+		return unavailable("network namespaces require host root")
+	}
+	return checkTools("ip", "nft", "socat", "tc")
+}
+func policyValid(p string) bool {
+	return p == "offline" || p == "lab-mesh" || p == "pull-only" || p == "audited"
+}
+func ip(ctx context.Context, args ...string) error {
+	_, e := outputCommand(ctx, "ip", args...)
+	return e
+}
+func (t *taskNetwork) in(ctx context.Context, args ...string) error {
+	return ip(ctx, append([]string{"-n", t.ns}, args...)...)
+}
+func (t *taskNetwork) nft(ctx context.Context, rules string) error {
+	cmd := exec.CommandContext(ctx, "ip", "netns", "exec", t.ns, "nft", "-f", "-")
+	cmd.Stdin = strings.NewReader(rules)
+	b, e := cmd.CombinedOutput()
+	if e != nil {
+		return fmt.Errorf("install network rules: %w: %s", e, b)
+	}
+	return nil
+}
+func (t *taskNetwork) rules() string {
+	var b strings.Builder
+	b.WriteString("flush table bridge sbox\ntable bridge sbox {\n chain raw { type filter hook prerouting priority -310; policy drop;\n")
+	var devs []string
+	for d := range t.links {
+		devs = append(devs, d)
+	}
+	sort.Strings(devs)
+	var mesh []string
+	var gatewayRules []string
+	for _, d := range devs {
+		l := t.links[d]
+		p := l.policy.Load().(string)
+		if p == "offline" {
+			continue
+		}
+		// Validate source identity across every protocol allowed on the link. Drop
+		// VLAN/IPv6 and unsolicited ARP claims before bridging or routing.
+		prefix := fmt.Sprintf("iifname \"%s\" ether saddr %s ", d, l.mac)
+		if p == "audited" {
+			fmt.Fprintf(&b, "%slimit rate over 2000/second burst 64 packets drop\n", prefix)
+			fmt.Fprintf(&b, "%slimit rate over 2 mbytes/second drop\n", prefix)
+		}
+		fmt.Fprintf(&b, "%sether type ip ip saddr %s notrack accept\n", prefix, l.addr)
+		fmt.Fprintf(&b, "%sether type arp arp saddr ip %s arp saddr ether %s accept\n", prefix, l.addr, l.mac)
+		if p == "lab-mesh" {
+			mesh = append(mesh, "\""+d+"\"")
+		} else {
+			gatewayRules = append(gatewayRules, fmt.Sprintf("iifname \"%s\" ether type arp arp daddr ip 10.82.0.1 accept\niifname \"%s\" ip daddr 10.82.0.1 tcp dport %s accept\n", d, d, l.port()))
+		}
+	}
+	b.WriteString("}\n chain forward { type filter hook forward priority -210; policy drop;\n")
+	if len(mesh) > 0 {
+		set := "{ " + strings.Join(mesh, ", ") + " }"
+		fmt.Fprintf(&b, "iifname %s oifname %s accept\n", set, set)
+	}
+	b.WriteString("}\n chain input { type filter hook input priority -210; policy drop;\n")
+	for _, s := range gatewayRules {
+		b.WriteString(s)
+	}
+	b.WriteString("}\n}\n")
+	return b.String()
+}
+func (m *Manager) attachNetwork(ctx context.Context, n *Node) (err error) {
+	if os.Getenv("SBOX_NETWORK_ENABLED") != "1" {
+		if n.spec.Network == "offline" || n.spec.Network == "" {
+			return nil
+		}
+		return networkReady()
+	}
+	if e := networkReady(); e != nil {
+		return e
+	}
+	m.netMu.Lock()
+	defer m.netMu.Unlock()
+	if m.networks == nil {
+		m.networks = map[string]*taskNetwork{}
+	}
+	t := m.networks[n.spec.TaskID]
+	if t == nil {
+		t = &taskNetwork{ns: key(n.spec.TaskID, "network"), links: map[string]*link{}}
+		if e := ip(ctx, "netns", "add", t.ns); e != nil {
+			return e
+		}
+		m.networks[n.spec.TaskID] = t
+		defer func() {
+			if err != nil && len(t.links) == 0 {
+				delete(m.networks, n.spec.TaskID)
+				err = errors.Join(err, ip(context.Background(), "netns", "del", t.ns))
+			}
+		}()
+		for _, args := range [][]string{{"link", "add", "br-lab", "type", "bridge"}, {"addr", "add", "10.82.0.1/24", "dev", "br-lab"}, {"link", "set", "br-lab", "up"}, {"link", "set", "lo", "up"}} {
+			if e := t.in(ctx, args...); e != nil {
+				return e
+			}
+		}
+		if e := t.nft(ctx, "add table bridge sbox\n"+t.rules()+"table inet sboxraw { chain raw { type filter hook prerouting priority raw; iifname \"br-lab\" notrack; } chain out { type filter hook output priority raw; oifname \"br-lab\" notrack; } }\n"); e != nil {
+			return e
+		}
+	}
+	used := map[int]bool{}
+	for _, l := range t.links {
+		used[l.slot] = true
+	}
+	slot := 2
+	for used[slot] {
+		slot++
+	}
+	if slot >= 255 {
+		return errors.New("task subnet full")
+	}
+	l := &link{manager: m, task: t, dev: fmt.Sprintf("port%d", slot), slot: slot, addr: fmt.Sprintf("10.82.0.%d", slot), mac: fmt.Sprintf("02:82:00:00:00:%02x", slot)}
+	p := n.spec.Network
+	if p == "" {
+		p = "offline"
+	}
+	l.policy.Store(p)
+	t.links[l.dev] = l
+	n.network = l
+	// Node.Stop releases partially-created interfaces through the same path.
+	if n.spec.Level == "L1" {
+		l.peerNS = key(n.spec.TaskID, n.spec.Name, "netns")
+		if e := ip(ctx, "netns", "add", l.peerNS); e != nil {
+			return e
+		}
+		l.hasPeer = true
+		if e := t.in(ctx, "link", "add", l.dev, "type", "veth", "peer", "name", "eth0", "netns", l.peerNS); e != nil {
+			return e
+		}
+		l.hasDev = true
+		for _, args := range [][]string{{"link", "set", "eth0", "address", l.mac}, {"addr", "add", l.addr + "/24", "dev", "eth0"}, {"link", "set", "eth0", "up"}, {"link", "set", "lo", "up"}} {
+			if e := ip(ctx, append([]string{"-n", l.peerNS}, args...)...); e != nil {
+				return e
+			}
+		}
+	} else {
+		if e := t.in(ctx, "tuntap", "add", "dev", l.dev, "mode", "tap"); e != nil {
+			return e
+		}
+		l.hasDev = true
+	}
+	if e := t.in(ctx, "link", "set", l.dev, "master", "br-lab"); e != nil {
+		return e
+	}
+	if e := t.nft(ctx, t.rules()); e != nil {
+		return e
+	}
+	// Bound packets sent toward a node, including proxy download traffic.
+	if e := ip(ctx, "netns", "exec", t.ns, "tc", "qdisc", "replace", "dev", l.dev, "root", "tbf", "rate", "16mbit", "burst", "32kb", "latency", "40ms"); e != nil {
+		return e
+	}
+	if e := t.in(ctx, "link", "set", l.dev, "up"); e != nil {
+		return e
+	}
+	cache := filepath.Join(n.dir, "pull-cache")
+	if e := os.Mkdir(cache, 0700); e != nil {
+		return e
+	}
+	sock := filepath.Join(n.dir, "egress.sock")
+	g, e := newGateway(sock, egress.New(n.spec.TaskID, n.spec.Name, cache, strings.Split(os.Getenv("SBOX_PULL_HOSTS"), ","), func() string { return l.policy.Load().(string) }))
+	if e != nil {
+		return e
+	}
+	l.gateway = g
+	relay := trustedCommand("ip", "netns", "exec", t.ns, "socat", "TCP4-LISTEN:"+l.port()+",bind=10.82.0.1,reuseaddr,fork,max-children=16", "UNIX-CONNECT:"+sock)
+	relay.Stderr = &n.diagnostics
+	_, e = n.start(relay)
+	return e
+}
+func (l *link) close(ctx context.Context, taskID string) error {
+	m := l.manager
+	m.netMu.Lock()
+	defer m.netMu.Unlock()
+	if _, ok := l.task.links[l.dev]; !ok {
+		return nil
+	}
+	var e error
+	if l.gateway != nil {
+		e = l.gateway.close()
+	}
+	if l.hasDev {
+		e = errors.Join(e, l.task.in(ctx, "link", "del", l.dev))
+	}
+	if l.hasPeer {
+		e = errors.Join(e, ip(ctx, "netns", "del", l.peerNS))
+	}
+	delete(l.task.links, l.dev)
+	if len(l.task.links) == 0 {
+		delete(m.networks, taskID)
+		return errors.Join(e, ip(ctx, "netns", "del", l.task.ns))
+	}
+	return errors.Join(e, l.task.nft(ctx, l.task.rules()))
+}
+func (n *Node) SetNetwork(ctx context.Context, p string) error {
+	if !policyValid(p) {
+		return errors.New("invalid network policy")
+	}
+	l := n.network
+	if l == nil {
+		if p == "offline" {
+			return nil
+		}
+		return unavailable("node started without a managed network interface")
+	}
+	l.manager.netMu.Lock()
+	defer l.manager.netMu.Unlock()
+	old := l.policy.Load().(string)
+	if old == p {
+		return nil
+	}
+	// Revoke existing CONNECT streams and enter the closed policy before
+	// preparing the next one. An nft error leaves the interface administratively down.
+	if e := l.task.in(ctx, "link", "set", l.dev, "down"); e != nil {
+		return e
+	}
+	l.policy.Store("offline")
+	l.gateway.reset()
+	l.policy.Store(p)
+	if e := l.task.nft(ctx, l.task.rules()); e != nil {
+		l.policy.Store("offline")
+		return e
+	}
+	if e := l.task.in(ctx, "link", "set", l.dev, "up"); e != nil {
+		l.policy.Store("offline")
+		return e
+	}
+	return nil
+}
+
+// Track accepted Unix connections, including hijacked CONNECT connections,
+// so switching policy terminates every active transfer.
+type gateway struct {
+	*net.UnixListener
+	mu     sync.Mutex
+	active map[*tracked]bool
+	srv    *http.Server
+}
+type tracked struct {
+	net.Conn
+	g *gateway
+}
+
+func (t *tracked) Close() error {
+	e := t.Conn.Close()
+	t.g.mu.Lock()
+	delete(t.g.active, t)
+	t.g.mu.Unlock()
+	return e
+}
+func (g *gateway) Accept() (net.Conn, error) {
+	c, e := g.UnixListener.Accept()
+	if e != nil {
+		return nil, e
+	}
+	t := &tracked{c, g}
+	g.mu.Lock()
+	g.active[t] = true
+	g.mu.Unlock()
+	return t, nil
+}
+func (g *gateway) reset() {
+	g.mu.Lock()
+	for c := range g.active {
+		c.Conn.Close()
+	}
+	g.mu.Unlock()
+}
+func (g *gateway) close() error { e := g.srv.Close(); g.reset(); return e }
+func newGateway(path string, h http.Handler) (*gateway, error) {
+	ln, e := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if e != nil {
+		return nil, e
+	}
+	g := &gateway{UnixListener: ln, active: map[*tracked]bool{}, srv: &http.Server{Handler: h, ReadHeaderTimeout: 4 * time.Second, IdleTimeout: 12 * time.Second, MaxHeaderBytes: 8192}}
+	go func() { _ = g.srv.Serve(g) }()
+	return g, nil
+}

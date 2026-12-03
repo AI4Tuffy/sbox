@@ -1,0 +1,6 @@
+/bin/
+/state/
+/web/node_modules/
+/web/dist/
+/coverage.out
+*.test

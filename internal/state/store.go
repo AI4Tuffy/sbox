@@ -1,0 +1,308 @@
+// Package state persists each transition together with its replayable event.
+package state
+
+import (
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/url"
+	"sync"
+	"time"
+
+	_ "github.com/mattn/go-sqlite3"
+)
+
+type Node struct {
+	Name  string `json:"name"`
+	Level string `json:"level"`
+	State string `json:"state"`
+	PSS   *int64 `json:"pss_bytes,omitempty"`
+}
+type Task struct {
+	ID      string  `json:"id"`
+	Name    string  `json:"name"`
+	State   string  `json:"state"`
+	Engine  string  `json:"engine"`
+	Network string  `json:"network"`
+	Budget  float64 `json:"budget_usd"`
+	Spent   float64 `json:"spent_usd"`
+	Held    float64 `json:"reserved_usd,omitempty"`
+	Nodes   []Node  `json:"nodes"`
+	Branch  string  `json:"snapshot_id,omitempty"`
+}
+type Event struct {
+	Seq    int64           `json:"seq"`
+	TaskID string          `json:"task_id"`
+	Kind   string          `json:"kind"`
+	At     string          `json:"at"`
+	Data   json.RawMessage `json:"data"`
+}
+type Snapshot struct {
+	ID      string `json:"id"`
+	Tag     string `json:"tag"`
+	At      string `json:"at"`
+	Session string `json:"session_path"`
+	Parent  string `json:"parent_id,omitempty"`
+}
+
+func ID() string {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b[:])
+}
+func Now() string             { return time.Now().UTC().Format(time.RFC3339Nano) }
+func units(v float64) int64   { return int64(math.Round(v * 1e9)) }
+func dollars(v int64) float64 { return float64(v) / 1e9 }
+
+var ErrBudget = errors.New("SBOX_BUDGET_EXCEEDED")
+
+type Store struct {
+	db   *sql.DB
+	mu   sync.Mutex
+	wake map[string]chan struct{}
+}
+
+func Open(path string) (*Store, error) {
+	u := url.URL{Scheme: "file", Path: path, RawQuery: "_journal_mode=WAL&_busy_timeout=5000&_foreign_keys=1&_synchronous=FULL"}
+	db, err := sql.Open("sqlite3", u.String())
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, body BLOB NOT NULL);
+ CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL REFERENCES tasks(id), kind TEXT NOT NULL, at TEXT NOT NULL, data BLOB NOT NULL);
+ CREATE INDEX IF NOT EXISTS task_seq ON events(task,seq);
+ CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id), body BLOB NOT NULL);
+ `)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &Store{db: db, wake: map[string]chan struct{}{}}, nil
+}
+func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Wait(id string) <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.wake[id] == nil {
+		s.wake[id] = make(chan struct{})
+	}
+	return s.wake[id]
+}
+func (s *Store) signal(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ch := s.wake[id]; ch != nil {
+		close(ch)
+		delete(s.wake, id)
+	}
+}
+func (s *Store) transaction(id string, op func(*sql.Tx) error) error {
+	tx, e := s.db.Begin()
+	if e != nil {
+		return e
+	}
+	defer tx.Rollback()
+	if e = op(tx); e != nil {
+		return e
+	}
+	if e = tx.Commit(); e == nil {
+		s.signal(id)
+	}
+	return e
+}
+func emit(tx *sql.Tx, id, kind string, data any) error {
+	b, e := json.Marshal(data)
+	if e != nil {
+		return e
+	}
+	_, e = tx.Exec("INSERT INTO events(task,kind,at,data) VALUES(?,?,?,?)", id, kind, Now(), b)
+	return e
+}
+func save(tx *sql.Tx, t Task) error {
+	b, e := json.Marshal(t)
+	if e != nil {
+		return e
+	}
+	_, e = tx.Exec("UPDATE tasks SET body=? WHERE id=?", b, t.ID)
+	return e
+}
+func (s *Store) Create(t Task) error {
+	return s.transaction(t.ID, func(tx *sql.Tx) error {
+		b, e := json.Marshal(t)
+		if e != nil {
+			return e
+		}
+		if _, e = tx.Exec("INSERT INTO tasks(id,body) VALUES(?,?)", t.ID, b); e != nil {
+			return e
+		}
+		return emit(tx, t.ID, "task.created", t)
+	})
+}
+
+type queryer interface{ QueryRow(string, ...any) *sql.Row }
+
+func get(q queryer, id string) (Task, error) {
+	var t Task
+	var b []byte
+	e := q.QueryRow("SELECT body FROM tasks WHERE id=?", id).Scan(&b)
+	if e == nil {
+		e = json.Unmarshal(b, &t)
+	}
+	return t, e
+}
+func (s *Store) Get(id string) (Task, error) { return get(s.db, id) }
+func (s *Store) List() ([]Task, error) {
+	rows, e := s.db.Query("SELECT body FROM tasks ORDER BY rowid DESC")
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	items := []Task{}
+	for rows.Next() {
+		var b []byte
+		var t Task
+		if e = rows.Scan(&b); e != nil {
+			return nil, e
+		}
+		if e = json.Unmarshal(b, &t); e != nil {
+			return nil, e
+		}
+		items = append(items, t)
+	}
+	return items, rows.Err()
+}
+func (s *Store) Update(id, kind string, f func(*Task) error) error {
+	return s.transaction(id, func(tx *sql.Tx) error {
+		t, e := get(tx, id)
+		if e != nil {
+			return e
+		}
+		if e = f(&t); e != nil {
+			return e
+		}
+		if e = save(tx, t); e != nil {
+			return e
+		}
+		return emit(tx, id, kind, t)
+	})
+}
+func (s *Store) Append(id, kind string, data any) error {
+	return s.transaction(id, func(tx *sql.Tx) error { return emit(tx, id, kind, data) })
+}
+func (s *Store) Events(id string, after int64) ([]Event, error) {
+	rows, e := s.db.Query("SELECT seq,task,kind,at,data FROM events WHERE task=? AND seq>? ORDER BY seq LIMIT 128", id, after)
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	out := []Event{}
+	for rows.Next() {
+		var ev Event
+		if e = rows.Scan(&ev.Seq, &ev.TaskID, &ev.Kind, &ev.At, &ev.Data); e != nil {
+			return nil, e
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+func (s *Store) Reserve(id string, worst int64) error {
+	return s.Update(id, "task.updated", func(t *Task) error {
+		if worst <= 0 {
+			return errors.New("invalid reservation")
+		}
+		if t.State != "RUNNING" || units(t.Budget)-units(t.Spent)-units(t.Held) < worst {
+			return ErrBudget
+		}
+		t.Held = dollars(units(t.Held) + worst)
+		return nil
+	})
+}
+func (s *Store) Settle(id string, held, actual int64) error {
+	return s.Update(id, "task.updated", func(t *Task) error {
+		if units(t.Held) < held || actual < 0 {
+			return fmt.Errorf("invalid budget settlement")
+		}
+		t.Held = dollars(units(t.Held) - held)
+		t.Spent = dollars(units(t.Spent) + actual)
+		return nil
+	})
+}
+func (s *Store) Snapshots(id string) ([]Snapshot, error) {
+	rows, e := s.db.Query("SELECT body FROM snapshots WHERE task=? ORDER BY rowid", id)
+	if e != nil {
+		return nil, e
+	}
+	defer rows.Close()
+	items := []Snapshot{}
+	for rows.Next() {
+		var sn Snapshot
+		var b []byte
+		if e = rows.Scan(&b); e != nil {
+			return nil, e
+		}
+		if e = json.Unmarshal(b, &sn); e != nil {
+			return nil, e
+		}
+		items = append(items, sn)
+	}
+	return items, rows.Err()
+}
+func (s *Store) RecordSnapshot(id string, sn Snapshot, restore bool) error {
+	return s.transaction(id, func(tx *sql.Tx) error {
+		t, e := get(tx, id)
+		if e != nil {
+			return e
+		}
+		kind := "snapshot.restored"
+		if !restore {
+			kind = "snapshot.created"
+			b, e := json.Marshal(sn)
+			if e != nil {
+				return e
+			}
+			if _, e = tx.Exec("INSERT INTO snapshots(id,task,body) VALUES(?,?,?)", sn.ID, id, b); e != nil {
+				return e
+			}
+		}
+		t.Branch = sn.ID
+		if e = save(tx, t); e != nil {
+			return e
+		}
+		return emit(tx, id, kind, sn)
+	})
+}
+func (s *Store) Recover() error {
+	ts, e := s.List()
+	if e != nil {
+		return e
+	}
+	for _, t := range ts {
+		dirty := t.State == "RUNNING" || t.State == "INTERRUPTING" || t.Held > 0
+		for _, n := range t.Nodes {
+			dirty = dirty || n.State == "READY"
+		}
+		if !dirty {
+			continue
+		}
+		if e = s.Update(t.ID, "task.state", func(v *Task) error {
+			v.Spent = dollars(units(v.Spent) + units(v.Held))
+			v.Held = 0
+			v.State = "FAILED"
+			for i := range v.Nodes {
+				v.Nodes[i].State = "STOPPED"
+				v.Nodes[i].PSS = nil
+			}
+			return nil
+		}); e != nil {
+			return e
+		}
+	}
+	return nil
+}

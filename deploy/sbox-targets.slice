@@ -1,0 +1,11 @@
+[Unit]
+Description=SBOX compute sandboxes
+
+[Slice]
+CPUAccounting=yes
+MemoryAccounting=yes
+TasksAccounting=yes
+CPUWeight=100
+MemoryMax=70%
+MemorySwapMax=0
+TasksMax=4096
