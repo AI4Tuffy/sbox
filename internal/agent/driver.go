@@ -30,6 +30,7 @@ type Driver interface {
 }
 type Session struct {
 	cmd         *exec.Cmd
+	start       func() error
 	engine      string
 	input       io.WriteCloser
 	writer      sync.Mutex
@@ -58,7 +59,11 @@ type reply struct {
 }
 
 func New(cmd *exec.Cmd, engine string) *Session {
-	return &Session{cmd: cmd, engine: engine, pending: map[string]chan reply{}, events: make(chan Event, 64), done: make(chan struct{})}
+	return NewCommand(launch.Command{Cmd: cmd}, engine)
+}
+
+func NewCommand(command launch.Command, engine string) *Session {
+	return &Session{cmd: command.Cmd, start: command.Start, engine: engine, pending: map[string]chan reply{}, events: make(chan Event, 64), done: make(chan struct{})}
 }
 func Argv(engine, model, session string) []string {
 	if engine == "pi" {
@@ -94,7 +99,7 @@ func (s *Session) Start() error {
 	errR, errW := io.Pipe()
 	s.cmd.Stdout = outW
 	s.cmd.Stderr = errW
-	if e = launch.Start(s.cmd); e != nil {
+	if e = s.start(); e != nil {
 		in.Close()
 		outR.Close()
 		outW.Close()

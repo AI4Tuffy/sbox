@@ -8,7 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
+	"sbox/internal/launch"
 	"syscall"
 	"time"
 )
@@ -30,7 +30,7 @@ func bind(src, dst string, readonly bool) ociMount {
 	return ociMount{dst, "bind", src, options}
 }
 
-func (m *Manager) oci(rootfs, workspace, hostname string, args, environment []string, extra []ociMount, agent bool, cgroup string) map[string]any {
+func (m *Manager) oci(rootfs, workspace, hostname string, args, environment []string, extra []ociMount, agent bool) map[string]any {
 	mounts := []ociMount{
 		{"/proc", "proc", "proc", []string{"nosuid", "noexec", "nodev"}},
 		{"/dev", "tmpfs", "tmpfs", []string{"nosuid", "strictatime", "mode=755", "size=4m"}},
@@ -71,14 +71,6 @@ func (m *Manager) oci(rootfs, workspace, hostname string, args, environment []st
 		"maskedPaths":   []string{"/proc/acpi", "/proc/kcore", "/proc/keys", "/proc/latency_stats", "/proc/sched_debug", "/proc/scsi", "/proc/timer_list"},
 		"readonlyPaths": []string{"/proc/asound", "/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"},
 		"seccomp":       map[string]any{"defaultAction": "SCMP_ACT_ALLOW", "syscalls": filters},
-	}
-	if cgroup != "" {
-		linux["cgroupsPath"] = strings.TrimPrefix(cgroup, "/sys/fs/cgroup")
-		linux["resources"] = map[string]any{
-			"cpu":    map[string]any{"quota": 100000, "period": 100000},
-			"memory": map[string]any{"limit": 805306368, "swap": 805306368},
-			"pids":   map[string]any{"limit": 256},
-		}
 	}
 	return map[string]any{
 		"ociVersion": "1.1.0", "hostname": hostname,
@@ -122,7 +114,7 @@ func (m *Manager) startOCI(n *Node) error {
 	if n.network != nil {
 		env = append(env, "SBOX_PROXY_PORT="+n.network.port())
 	}
-	spec := m.oci(m.cfg.RootFS, n.spec.Workspace, n.id, []string{"/run/sbox/guest", "--unix", "/run/sbox/guest.sock"}, env, extra, false, "")
+	spec := m.oci(m.cfg.RootFS, n.spec.Workspace, n.id, []string{"/run/sbox/guest", "--unix", "/run/sbox/guest.sock"}, env, extra, false)
 	if n.network != nil {
 		for _, ns := range spec["linux"].(map[string]any)["namespaces"].([]map[string]string) {
 			if ns["type"] == "network" {
@@ -142,7 +134,7 @@ func (m *Manager) startOCI(n *Node) error {
 	return nil
 }
 
-func (m *Manager) AgentCommand(ctx context.Context, spec AgentSpec) (*exec.Cmd, error) {
+func (m *Manager) AgentCommand(ctx context.Context, spec AgentSpec) (*launch.Command, error) {
 	if !validID(spec.TaskID) || len(spec.Argv) == 0 || spec.Argv[0] == "" {
 		return nil, errors.New("invalid agent launch request")
 	}
@@ -179,12 +171,15 @@ func (m *Manager) AgentCommand(ctx context.Context, spec AgentSpec) (*exec.Cmd, 
 	if err := m.writeAgentBundle(spec, dir, id); err != nil {
 		return nil, errors.Join(err, os.RemoveAll(dir))
 	}
-	cmd := exec.CommandContext(ctx, m.cfg.Crun, "--root", filepath.Join(dir, "oci"), "--cgroup-manager=cgroupfs", "run", "--bundle", dir, id)
+	group, err := createGroup(m.cfg.AgentCgroup, id, true)
+	if err != nil {
+		return nil, errors.Join(err, os.RemoveAll(dir))
+	}
+	cmd := exec.CommandContext(ctx, m.cfg.Crun, "--root", filepath.Join(dir, "oci"), "--cgroup-manager=disabled", "run", "--bundle", dir, id)
 	cmd.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "HOME=/"}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 3 * time.Second
-	return cmd, nil
+	return &launch.Command{Cmd: cmd, Group: group}, nil
 }
 
 func (m *Manager) writeAgentBundle(spec AgentSpec, dir, id string) error {
@@ -207,8 +202,8 @@ func (m *Manager) writeAgentBundle(spec AgentSpec, dir, id string) error {
 	}
 	extra := []ociMount{
 		bind(m.cfg.Guest, "/run/sbox/guest", true), bind(m.cfg.SBX, "/bin/sbx", true),
-		bind(filepath.Join(filepath.Dir(spec.Workspace), "agent-sessions"), "/workspace/.sbox/sessions", false),
-		bind(instructionSource, "/workspace/AGENTS.md", true), bind(instructionSource, "/workspace/CLAUDE.md", true),
+		bind(filepath.Join(filepath.Dir(spec.Workspace), "agent-sessions"), filepath.Join("/workspace", agentMetadataDir, agentSessionsDir), false),
+		bind(instructionSource, filepath.Join("/workspace", piInstructions), true), bind(instructionSource, filepath.Join("/workspace", claudeInstructions), true),
 	}
 	if model := filepath.Join(filepath.Dir(spec.Workspace), "models.json"); spec.Argv[0] == "pi" {
 		if st, e := os.Lstat(model); e == nil {
@@ -232,8 +227,7 @@ func (m *Manager) writeAgentBundle(spec AgentSpec, dir, id string) error {
 	}
 	env = append(env, spec.Env...)
 	args := append([]string{"/run/sbox/guest", "--agent"}, spec.Argv...)
-	cgroup := filepath.Join(m.cfg.AgentCgroup, id)
-	return writeOCI(dir, m.oci(m.cfg.AgentRootFS, spec.Workspace, id, args, env, extra, true, cgroup))
+	return writeOCI(dir, m.oci(m.cfg.AgentRootFS, spec.Workspace, id, args, env, extra, true))
 }
 
 // CleanupAgent releases an Agent Box bundle after its returned command has exited.
@@ -250,7 +244,7 @@ func (m *Manager) CleanupAgent(ctx context.Context, taskID string) error {
 	}
 	var deleteErr error
 	if _, err := os.Stat(filepath.Join(dir, "oci", id)); err == nil {
-		_, deleteErr = outputCommand(ctx, m.cfg.Crun, "--root", filepath.Join(dir, "oci"), "--cgroup-manager=cgroupfs", "delete", "--force", id)
+		_, deleteErr = outputCommand(ctx, m.cfg.Crun, "--root", filepath.Join(dir, "oci"), "--cgroup-manager=disabled", "delete", "--force", id)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}

@@ -336,7 +336,7 @@ func (c *Core) start(ctx context.Context, t state.Task, b *live, restoring bool)
 		cancel()
 		return e
 	}
-	s := agent.New(cmd, t.Engine)
+	s := agent.NewCommand(*cmd, t.Engine)
 	if e = s.Start(); e != nil {
 		cancel()
 		return e

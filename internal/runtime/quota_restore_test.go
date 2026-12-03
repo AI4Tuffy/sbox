@@ -174,6 +174,15 @@ func testPhysicalAlternateQuotaFallback(t *testing.T) {
 		}
 	}
 	require(m.prepareWorkspace(t.Context(), spec.TaskID, spec.Workspace))
+	writeAgentMountFixture(t, spec.Workspace)
+	anchors := agentMountAnchors(spec.Workspace)
+	require(os.Remove(filepath.Join(spec.Workspace, agentMetadataDir, agentSessionsDir, "anchor")))
+	mountInodes := make([]os.FileInfo, len(anchors))
+	for i, path := range anchors {
+		info, err := os.Lstat(path)
+		require(err)
+		mountInodes[i] = info
+	}
 	sessions, err := m.sessionDir(t.Context(), spec.Workspace)
 	require(err)
 	root, err := openDirectory(spec.Workspace)
@@ -193,10 +202,11 @@ func testPhysicalAlternateQuotaFallback(t *testing.T) {
 	oldInfo, err := os.Stat(filepath.Join(old, "payload"))
 	require(err)
 	source := makeFixtureDir(t, filepath.Join(scene, "source"))
+	writeAgentMountFixture(t, source)
 	writeQuotaBlocks(t, source, "candidate")
 	writeFixture(t, filepath.Join(source, "which"), "target")
 	begin := func() *restoreJournal {
-		j, err := beginRuntimeRestore(spec.Workspace, "")
+		j, err := beginRuntimeRestore(spec.Workspace, interruptedRestoreID)
 		require(err)
 		require(m.prepareRestoreTree(t.Context(), spec.TaskID, source, j))
 		if j.OriginalProject != attrs.Project || j.TargetProject == 0 || j.TargetProject == attrs.Project {
@@ -242,19 +252,33 @@ func testPhysicalAlternateQuotaFallback(t *testing.T) {
 	}
 	assertProject(spec.Workspace, alternate)
 	assertProject(session, alternate)
+	assertMounts := func(project uint32) {
+		t.Helper()
+		for i, path := range anchors {
+			info, err := os.Lstat(path)
+			if err != nil || !os.SameFile(mountInodes[i], info) {
+				t.Fatalf("Agent mount anchor moved: %s: %v", path, err)
+			}
+			assertProject(path, project)
+		}
+	}
+	assertMounts(alternate)
 	assertProject(filepath.Join(first.files.old, "original", "payload"), attrs.Project)
 	require(first.rollback(t.Context()))
 	require(first.cleanup())
+	require(FinalizeManagedRestore(spec.Workspace, first.ID, false))
 	assertProject(spec.Workspace, attrs.Project)
 	assertProject(session, attrs.Project)
+	assertMounts(attrs.Project)
 	second := begin()
 	if second.TargetProject != alternate {
 		t.Fatal("restore did not reuse its separately capped project")
 	}
 	makeFixtureDir(t, second.files.old)
+	require(second.prepareAgentMountStaging())
 	require(second.advance(restoreMovingOld))
-	require(moveDirectoryEntries(spec.Workspace, second.files.old))
-	require(syncDirectories(spec.Workspace, second.files.old))
+	require(second.moveWorkspaceEntries(spec.Workspace, second.files.old, moveDirectoryEntries))
+	require(second.syncWorkspaceEntries(spec.Workspace, second.files.old))
 	require(second.advance(restoreProjects))
 
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -282,15 +306,16 @@ func testPhysicalAlternateQuotaFallback(t *testing.T) {
 	assertProject(filepath.Join(sessions, "other.jsonl"), attrs.Project)
 	resumed, err := loadRestoreJournal(spec.Workspace)
 	require(err)
-	require(resumed.recover(t.Context(), spec.TaskID, nil))
+	require(resumed.recover(t.Context(), spec.TaskID, func(string, string) (bool, error) { return false, nil }))
 	assertProject(spec.Workspace, attrs.Project)
 	assertProject(session, attrs.Project)
+	assertMounts(attrs.Project)
 	assertRestoreContent(t, session, "existing Pi session")
 	assertRestoreAbsent(t, journalPath(spec.Workspace))
 	if info, err := os.Stat(filepath.Join(old, "payload")); err != nil || !os.SameFile(oldInfo, info) {
 		t.Fatalf("rollback lost the original file inode: %v", err)
 	}
-	t.Log("production quota fallback kept the same hard limits and root/source inode; SIGKILL during Pi project reassignment replayed safely")
+	t.Log("production quota fallback kept the same hard limits and root/source/Agent mount inodes; SIGKILL during Pi project reassignment replayed safely")
 }
 
 func TestRestoreProjectCrashProcess(t *testing.T) {

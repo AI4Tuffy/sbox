@@ -3,6 +3,7 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -305,7 +306,7 @@ func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
 	spec := physicalSpec(t, stage, "L2", "cold")
 	measured(t, "L2 cold heartbeat", physicalColdStarts(t, m, spec), 200*time.Millisecond)
 	t.Run("BootPhases", func(t *testing.T) {
-		physicalBootPhases(t, m, spec, os.Getenv("SBOX_HARDWARE_EXPECT_KASLR"))
+		physicalBootPhases(t, m, spec, setting("SBOX_HARDWARE_EXPECT_KASLR", "true"))
 	})
 	if legacy := os.Getenv("SBOX_HARDWARE_L2_PVH_ELF"); legacy != "" {
 		t.Run("PVHComparison", func(t *testing.T) {
@@ -386,6 +387,14 @@ func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
 		}
 	}
 	measured(t, "L2 reflink, VM-memory restore and virtiofs reattachment", samples, 80*time.Millisecond)
+	if pss := n.PSS(); pss == nil {
+		t.Error("post-restore cgroup PSS unavailable")
+	} else {
+		t.Logf("L2 post-restore PSS including empty standby and filesystem=%d bytes", *pss)
+		if *pss > 45_000_000 {
+			t.Error("L2 post-restore idle PSS threshold exceeded")
+		}
+	}
 	t.Run("RestorePhases", func(t *testing.T) {
 		start := time.Now()
 		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -410,7 +419,7 @@ func TestPhysicalL2RAMFormats(t *testing.T) {
 		m.cfg.AnonymousRAM = anonymous
 		n, _ := startPhysical(t, m, spec)
 		value := fmt.Sprintf("ram-%t", anonymous)
-		if r := execPhysical(t, n, "save-format", "/bin/sh", "-c", "printf "+value+" > /tmp/format"); r.ExitCode != 0 {
+		if r := execPhysical(t, n, "save-"+value, "/bin/sh", "-c", "printf "+value+" > /tmp/format"); r.ExitCode != 0 {
 			t.Fatal(r)
 		}
 		path := filepath.Join(stage, value)
@@ -760,11 +769,15 @@ func TestPhysicalCredentialCanary(t *testing.T) {
 						t.Error(e)
 					}
 				})
-				out, e := cmd.Output()
-				if e != nil || !strings.Contains(string(out), "\"credential_matches\": 0") {
+				var out bytes.Buffer
+				cmd.Cmd.Stdout = &out
+				if e = cmd.Start(); e == nil {
+					e = cmd.Cmd.Wait()
+				}
+				if e != nil || !strings.Contains(out.String(), "\"credential_matches\": 0") {
 					t.Fatal("Agent Box audit failed", e)
 				}
-				t.Logf("Agent Box %s", out)
+				t.Logf("Agent Box %s", out.String())
 			}
 		})
 	}

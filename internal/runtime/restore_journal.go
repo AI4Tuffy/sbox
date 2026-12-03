@@ -26,6 +26,7 @@ type restoreRecord struct {
 	ID              string `json:"id"`
 	Phase           string `json:"phase"`
 	Managed         bool   `json:"managed,omitempty"`
+	AgentMounts     bool   `json:"agent_mounts,omitempty"`
 	OriginalProject uint32 `json:"original_project,omitempty"`
 	TargetProject   uint32 `json:"target_project,omitempty"`
 }
@@ -74,7 +75,7 @@ func restoreFilePaths(workspace, id string) restoreWorkspace {
 	return restoreWorkspace{workspace: workspace, stage: stage, old: filepath.Join(stage, "old"), next: filepath.Join(stage, "next")}
 }
 
-func beginRestore(workspace, id string) (*restoreJournal, error) {
+func beginRestore(workspace, id string, agentMounts bool) (*restoreJournal, error) {
 	managed := id != ""
 	if !managed {
 		var random [12]byte
@@ -89,7 +90,7 @@ func beginRestore(workspace, id string) (*restoreJournal, error) {
 	if err := CheckRestoreResolved(workspace); err != nil {
 		return nil, err
 	}
-	j := &restoreJournal{path: journalPath(workspace), files: restoreFilePaths(workspace, id), restoreRecord: restoreRecord{ID: id, Managed: managed}}
+	j := &restoreJournal{path: journalPath(workspace), files: restoreFilePaths(workspace, id), restoreRecord: restoreRecord{ID: id, Managed: managed, AgentMounts: agentMounts}}
 	if err := j.advance(restorePreparing); err != nil {
 		return nil, err
 	}
@@ -100,7 +101,12 @@ func beginRestore(workspace, id string) (*restoreJournal, error) {
 }
 
 func beginRuntimeRestore(workspace, id string) (*restoreJournal, error) {
-	j, err := beginRestore(workspace, id)
+	if id != "" {
+		if err := validateAgentMounts(workspace); err != nil {
+			return nil, err
+		}
+	}
+	j, err := beginRestore(workspace, id, id != "")
 	if err != nil {
 		return nil, err
 	}
@@ -220,16 +226,22 @@ func (j *restoreJournal) place(ctx context.Context) error {
 	if err := os.Mkdir(w.old, 0700); err != nil {
 		return err
 	}
-	if err := syncDirectories(w.workspace, w.stage, w.old, w.next); err != nil {
+	if err := j.prepareAgentMountStaging(); err != nil {
+		return err
+	}
+	if err := syncDirectories(w.stage); err != nil {
+		return err
+	}
+	if err := j.syncWorkspaceEntries(w.workspace, w.old, w.next); err != nil {
 		return err
 	}
 	if err := j.advance(restoreMovingOld); err != nil {
 		return err
 	}
-	if err := moveDirectoryEntries(w.workspace, w.old); err != nil {
+	if err := j.moveWorkspaceEntries(w.workspace, w.old, moveDirectoryEntries); err != nil {
 		return err
 	}
-	if err := syncDirectories(w.workspace, w.old); err != nil {
+	if err := j.syncWorkspaceEntries(w.workspace, w.old); err != nil {
 		return err
 	}
 	if j.TargetProject != 0 {
@@ -243,10 +255,10 @@ func (j *restoreJournal) place(ctx context.Context) error {
 	if err := j.advance(restoreInstalling); err != nil {
 		return err
 	}
-	if err := moveDirectoryEntries(w.next, w.workspace); err != nil {
+	if err := j.moveWorkspaceEntries(w.next, w.workspace, moveDirectoryEntries); err != nil {
 		return err
 	}
-	return syncDirectories(w.workspace, w.next)
+	return j.syncWorkspaceEntries(w.workspace, w.next)
 }
 
 func (j *restoreJournal) rollback(ctx context.Context) error {
@@ -255,10 +267,10 @@ func (j *restoreJournal) rollback(ctx context.Context) error {
 		// Once installation began, every live entry is from the candidate.
 		// After clearing it, durably mark the reverse-move phase before
 		// moving the first original back. A second crash can repeat either phase.
-		if err := moveDirectoryEntries(w.workspace, w.next); err != nil {
+		if err := j.moveWorkspaceEntries(w.workspace, w.next, moveDirectoryEntries); err != nil {
 			return err
 		}
-		if err := syncDirectories(w.workspace, w.next); err != nil {
+		if err := j.syncWorkspaceEntries(w.workspace, w.next); err != nil {
 			return err
 		}
 		phase := restoreMovingOld
@@ -283,10 +295,10 @@ func (j *restoreJournal) rollback(ctx context.Context) error {
 		}
 	}
 	if j.Phase == restoreMovingOld {
-		if err := restoreOriginalEntries(w.old, w.workspace); err != nil {
+		if err := j.moveWorkspaceEntries(w.old, w.workspace, restoreOriginalEntries); err != nil {
 			return err
 		}
-		if err := syncDirectories(w.workspace, w.old); err != nil {
+		if err := j.syncWorkspaceEntries(w.workspace, w.old); err != nil {
 			return err
 		}
 		return j.advance(restorePreparing)
@@ -299,7 +311,7 @@ func (j *restoreJournal) rollback(ctx context.Context) error {
 // reject moving it back into an inheriting root. Restore its original inode
 // while all writers are stopped, then re-enable inheritance before admitting
 // new work. Replaying this phase also re-enables it after an interrupted retry.
-func restoreOriginalEntries(old, workspace string) (err error) {
+func restoreOriginalEntries(old, workspace string, keep ...string) (err error) {
 	root, err := openDirectory(workspace)
 	if err != nil {
 		return err
@@ -310,7 +322,7 @@ func restoreOriginalEntries(old, workspace string) (err error) {
 		return err
 	}
 	if fs.Type != xfsMagic {
-		return moveDirectoryEntries(old, workspace)
+		return moveDirectoryEntries(old, workspace, keep...)
 	}
 	attrs, err := xfsAttrs(root)
 	if err != nil {
@@ -320,13 +332,13 @@ func restoreOriginalEntries(old, workspace string) (err error) {
 		return errors.New("cannot restore an XFS workspace without its project ID")
 	}
 	defer func() { err = errors.Join(err, setRestoreProject(root, attrs.Project)) }()
-	if err := moveDirectoryEntries(old, workspace); !errors.Is(err, syscall.EXDEV) {
+	if err := moveDirectoryEntries(old, workspace, keep...); !errors.Is(err, syscall.EXDEV) {
 		return err
 	}
 	if err := setRestoreAttributes(root, attrs.Project, false); err != nil {
 		return err
 	}
-	return moveDirectoryEntries(old, workspace)
+	return moveDirectoryEntries(old, workspace, keep...)
 }
 
 func (j *restoreJournal) accept() error {
@@ -395,6 +407,9 @@ func loadRestoreJournal(workspace string) (*restoreJournal, error) {
 	if !validRestoreID(record.ID) {
 		return nil, errors.New("invalid persisted restore operation identifier")
 	}
+	if record.AgentMounts && !record.Managed {
+		return nil, errors.New("unexpected agent mount anchors in an unmanaged restore journal")
+	}
 	switch record.Phase {
 	case restorePreparing, restoreMovingOld, restoreProjects, restoreInstalling, restoreAccepted:
 	default:
@@ -434,11 +449,12 @@ func (j *restoreJournal) finishPi(committed bool) error {
 		if !entry.Mode().IsRegular() {
 			return errors.New("committed Pi session is not a regular file")
 		}
-		return nil
-	}
-	if err := root.Remove(final); err != nil && !errors.Is(err, os.ErrNotExist) {
+	} else if err := root.Remove(final); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	// Pi's native fork has its own complete transcript. The immutable
+	// snapshot already holds the original, so release the temporary copy
+	// from the live workspace project's quota after either outcome.
 	if err := root.RemoveAll(staging); err != nil {
 		return err
 	}
