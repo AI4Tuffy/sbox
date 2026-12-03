@@ -203,7 +203,13 @@ func captureVM(ctx context.Context, n *Node, path string) error {
 	if err := os.Mkdir(path, 0700); err != nil {
 		return err
 	}
-	return n.vm.api(ctx, "vm.snapshot", map[string]any{"destination_url": fileURL(path)})
+	if err := n.vm.api(ctx, "vm.snapshot", map[string]any{"destination_url": fileURL(path)}); err != nil {
+		return err
+	}
+	if cur := n.vm.current.Load(); cur != nil {
+		return captureRAM(cur.ramFile, path)
+	}
+	return nil
 }
 func (n *Node) resumeAfterSnapshot() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -340,11 +346,24 @@ func (m *Manager) Snapshot(ctx context.Context, nodes []*Node, destination strin
 	return os.Rename(staging, destination)
 }
 
-func (m *Manager) restoreVM(ctx context.Context, n *Node, path string) error {
-	if err := n.vm.delete(ctx); err != nil {
-		return err
+func loadCheckpoint(ctx context.Context, n *Node, source, stage string) error {
+	if cur := n.vm.current.Load(); cur != nil {
+		tap := ""
+		if n.network != nil {
+			tap = n.network.dev
+		}
+		if err := retireRAM(cur.ramFile); err != nil {
+			return err
+		}
+		cur.ramFile = ""
+		ram, err := stageCHV(source, stage, cur.vsock, tap, n.ramDir)
+		if err != nil {
+			return err
+		}
+		cur.ramFile = ram
+		source = stage
 	}
-	return loadVM(ctx, n, path)
+	return loadVM(ctx, n, source)
 }
 
 func loadVM(ctx context.Context, n *Node, path string) error {
@@ -501,7 +520,7 @@ func (m *Manager) restoreWithJournal(ctx context.Context, nodes []*Node, source,
 		}
 		detached = append(detached, n)
 	}
-	if err := cloneWorkspace(ctx, filepath.Join(source, "workspace"), files.next); err != nil {
+	if err := m.prepareRestoreTree(ctx, expect.TaskID, filepath.Join(source, "workspace"), journal); err != nil {
 		return err
 	}
 	if err := whilePaused(ctx, nodes, func() error {
@@ -509,24 +528,16 @@ func (m *Manager) restoreWithJournal(ctx context.Context, nodes []*Node, source,
 	}); err != nil {
 		return err
 	}
-	if err := journal.place(); err != nil {
+	if err := journal.place(ctx); err != nil {
 		return err
 	}
 	for _, n := range nodes {
 		image := filepath.Join(source, n.id)
-		if cur := n.vm.current.Load(); cur != nil {
-			tap := ""
-			if n.network != nil {
-				tap = n.network.dev
-			}
-			prepared := filepath.Join(rollback, "target-"+n.id)
-			if e := stageCHV(image, prepared, cur.vsock, tap); e != nil {
-				return e
-			}
-			image = prepared
-		}
 		modified = append(modified, n)
-		if err := m.restoreVM(ctx, n, image); err != nil {
+		if err := n.vm.delete(ctx); err != nil {
+			return err
+		}
+		if err := loadCheckpoint(ctx, n, image, filepath.Join(rollback, "target-"+n.id)); err != nil {
 			return err
 		}
 	}
@@ -610,14 +621,14 @@ func (m *Manager) rollbackRestore(ctx context.Context, detached, modified []*Nod
 	if quiesceErr != nil {
 		return quiesceErr
 	}
-	if err := journal.rollback(); err != nil {
+	if err := journal.rollback(ctx); err != nil {
 		return err
 	}
 	var result error
 	var reattach []*Node
 	for _, n := range detached {
 		if slices.Contains(modified, n) {
-			if err := loadVM(ctx, n, filepath.Join(checkpoint, n.id)); err != nil {
+			if err := loadCheckpoint(ctx, n, filepath.Join(checkpoint, n.id), filepath.Join(checkpoint, "undo-"+n.id)); err != nil {
 				result = errors.Join(result, err)
 				continue
 			}

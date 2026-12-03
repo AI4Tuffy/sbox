@@ -138,7 +138,7 @@ func TestRestoreCrashProcess(t *testing.T) {
 		}
 	}
 	if phase == "before-commit" || phase == "after-commit" {
-		require(journal.place())
+		require(journal.place(t.Context()))
 		if phase == "after-commit" {
 			require(db.CommitRestore("task", state.Snapshot{ID: "checkpoint"}, interruptedRestoreID))
 		}

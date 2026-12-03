@@ -243,6 +243,7 @@ type Node struct {
 	network        *link
 	spec           NodeSpec
 	dir, id, group string
+	ramDir         string
 	stateMu        sync.Mutex
 	transition     sync.RWMutex
 	processes      map[*exec.Cmd]*sandboxProcess
@@ -587,6 +588,11 @@ func (n *Node) Stop(ctx context.Context) error {
 	}
 	if n.network != nil {
 		if err := n.network.close(ctx, n.spec.TaskID); err != nil {
+			return err
+		}
+	}
+	if n.ramDir != "" {
+		if err := os.RemoveAll(n.ramDir); err != nil {
 			return err
 		}
 	}
