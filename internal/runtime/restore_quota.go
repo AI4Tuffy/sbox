@@ -154,19 +154,38 @@ func (m *Manager) configureAlternateProject(ctx context.Context, task, workspace
 		}
 	}
 	if selected == 0 {
-		selected = maxID + 1
+		for selected = maxID + 1; selected != 0; selected++ {
+			var existing diskQuota
+			err := quotaCall(candidate, quotaGet, uintptr(selected), unsafe.Pointer(&existing))
+			if errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ESRCH) {
+				break
+			}
+			if err != nil {
+				return 0, err
+			}
+			if existing.Blocks == 0 && existing.Inodes == 0 && existing.BlockHard == 0 && existing.InodeHard == 0 && existing.BlockSoft == 0 && existing.InodeSoft == 0 {
+				break
+			}
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+		}
 		if selected == 0 {
-			return 0, errors.New("project identifier space exhausted")
+			return 0, errors.New("XFS project identifiers exhausted")
 		}
 		path := filepath.Join(registry, strconv.FormatUint(uint64(selected), 10))
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		f, err := os.CreateTemp(registry, ".workspace-project-")
 		if err != nil {
 			return 0, err
 		}
+		defer os.Remove(f.Name())
 		if _, err = f.Write(record); err == nil {
 			err = f.Sync()
 		}
 		if err = errors.Join(err, f.Close()); err != nil {
+			return 0, err
+		}
+		if err = os.Rename(f.Name(), path); err != nil {
 			return 0, err
 		}
 		if err = syncDirectories(registry); err != nil {

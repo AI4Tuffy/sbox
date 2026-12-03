@@ -3,11 +3,17 @@
 package runtime
 
 import (
+	"bufio"
+	"context"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 	"unsafe"
 )
 
@@ -87,7 +93,225 @@ func TestPhysicalRestoreQuotaAccounting(t *testing.T) {
 			})
 		}
 		t.Run("AlternateRoot", testPhysicalAlternateRestoreProject)
+		t.Run("DurableFallback", testPhysicalAlternateQuotaFallback)
+		t.Run("LegacySymlink", testPhysicalRestoreLegacySymlink)
 	})
+}
+
+func testPhysicalRestoreLegacySymlink(t *testing.T) {
+	m, scene := requirePhysical(t)
+	spec := physicalSpec(t, scene, "L1", "legacy-symlink")
+	if err := m.prepareWorkspace(t.Context(), spec.TaskID, spec.Workspace); err != nil {
+		t.Fatal(err)
+	}
+	root, err := openDirectory(spec.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	attrs, err := xfsAttrs(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Model a symlink that existed before recursive XFS project assignment.
+	// Older xfs_quota releases skip symlink inodes while tagging a tree.
+	if err := setRestoreAttributes(root, attrs.Project, false); err != nil {
+		t.Fatal(err)
+	}
+	symlink := filepath.Join(spec.Workspace, "absolute")
+	if err := os.Symlink("/fixture-target", symlink); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Lstat(symlink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := setRestoreProject(root, attrs.Project); err != nil {
+		t.Fatal(err)
+	}
+	journal, err := beginRuntimeRestore(spec.Workspace, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := makeFixtureDir(t, filepath.Join(scene, "target"))
+	writeFixture(t, filepath.Join(source, "witness"), "restored")
+	if err := m.prepareRestoreTree(t.Context(), spec.TaskID, source, journal); err != nil {
+		t.Fatal(err)
+	}
+	if err := journal.place(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	assertRestoreContent(t, filepath.Join(spec.Workspace, "witness"), "restored")
+	assertRestoreAbsent(t, symlink)
+	if err := journal.rollback(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := journal.cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Lstat(symlink)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatalf("legacy symlink inode changed: %v", err)
+	}
+	if link, err := os.Readlink(symlink); err != nil || link != "/fixture-target" {
+		t.Fatalf("legacy symlink changed: %s %v", link, err)
+	}
+	result, err := xfsAttrs(root)
+	if err != nil || result.Project != attrs.Project || result.Flags&projectInherit == 0 {
+		t.Fatalf("workspace project inheritance was not restored: %+v %v", result, err)
+	}
+	t.Log("legacy symlink moved through neutral XFS staging and rolled back with inode preserved and project inheritance restored")
+}
+
+func testPhysicalAlternateQuotaFallback(t *testing.T) {
+	m, scene := requirePhysical(t)
+	spec := physicalSpec(t, scene, "L1", "fallback")
+	require := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	require(m.prepareWorkspace(t.Context(), spec.TaskID, spec.Workspace))
+	sessions, err := m.sessionDir(t.Context(), spec.Workspace)
+	require(err)
+	root, err := openDirectory(spec.Workspace)
+	require(err)
+	defer root.Close()
+	before, err := root.Stat()
+	require(err)
+	attrs, err := xfsAttrs(root)
+	require(err)
+	quota := diskQuota{Version: 1, Flags: 2, Fields: quotaBlockHard | quotaInodeHard, ID: attrs.Project, BlockHard: (16 << 20) / 512, InodeHard: 23}
+	require(quotaCall(root, quotaSet, uintptr(attrs.Project), unsafe.Pointer(&quota)))
+	session := filepath.Join(sessions, "seed.jsonl")
+	writeFixture(t, session, "existing Pi session")
+	writeFixture(t, filepath.Join(sessions, "other.jsonl"), "another Pi session")
+	old := filepath.Join(spec.Workspace, "original")
+	writeQuotaBlocks(t, makeFixtureDir(t, old), "original")
+	oldInfo, err := os.Stat(filepath.Join(old, "payload"))
+	require(err)
+	source := makeFixtureDir(t, filepath.Join(scene, "source"))
+	writeQuotaBlocks(t, source, "candidate")
+	writeFixture(t, filepath.Join(source, "which"), "target")
+	begin := func() *restoreJournal {
+		j, err := beginRuntimeRestore(spec.Workspace, "")
+		require(err)
+		require(m.prepareRestoreTree(t.Context(), spec.TaskID, source, j))
+		if j.OriginalProject != attrs.Project || j.TargetProject == 0 || j.TargetProject == attrs.Project {
+			t.Fatalf("near-cap restore did not choose an independent alternate project: %+v", j.restoreRecord)
+		}
+		return j
+	}
+	first := begin()
+	alternate := first.TargetProject
+	t.Cleanup(func() {
+		dir, err := openDirectory(scene)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer dir.Close()
+		for _, id := range []uint32{attrs.Project, alternate} {
+			clear := diskQuota{Version: 1, Flags: 2, Fields: quotaBlockHard | quotaInodeHard, ID: id}
+			if err := quotaCall(dir, quotaSet, uintptr(id), unsafe.Pointer(&clear)); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	require(first.place(t.Context()))
+	assertRestoreContent(t, filepath.Join(spec.Workspace, "which"), "target")
+	if info, err := os.Stat(spec.Workspace); err != nil || !os.SameFile(before, info) {
+		t.Fatalf("workspace root inode changed: %v", err)
+	}
+	assertProject := func(path string, want uint32) {
+		t.Helper()
+		file, err := os.Open(path)
+		require(err)
+		defer file.Close()
+		info, err := xfsAttrs(file)
+		if err != nil || info.Project != want {
+			t.Fatalf("wrong project for %s: %+v %v, want %d", path, info, err, want)
+		}
+		var effective diskQuota
+		require(quotaCall(file, quotaGet, uintptr(want), unsafe.Pointer(&effective)))
+		if effective.BlockHard != quota.BlockHard || effective.InodeHard != quota.InodeHard {
+			t.Fatalf("hard quota changed for %s: %+v", path, effective)
+		}
+	}
+	assertProject(spec.Workspace, alternate)
+	assertProject(session, alternate)
+	assertProject(filepath.Join(first.files.old, "original", "payload"), attrs.Project)
+	require(first.rollback(t.Context()))
+	require(first.cleanup())
+	assertProject(spec.Workspace, attrs.Project)
+	assertProject(session, attrs.Project)
+	second := begin()
+	if second.TargetProject != alternate {
+		t.Fatal("restore did not reuse its separately capped project")
+	}
+	makeFixtureDir(t, second.files.old)
+	require(second.advance(restoreMovingOld))
+	require(moveDirectoryEntries(spec.Workspace, second.files.old))
+	require(syncDirectories(spec.Workspace, second.files.old))
+	require(second.advance(restoreProjects))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRestoreProjectCrashProcess$")
+	child.Env = append(os.Environ(), "SBOX_RESTORE_XFS_CRASH_SESSION="+session, "SBOX_RESTORE_XFS_CRASH_PROJECT="+strconv.FormatUint(uint64(alternate), 10))
+	out, err := child.StdoutPipe()
+	require(err)
+	child.Stderr = os.Stderr
+	require(child.Start())
+	defer func() {
+		if child.ProcessState == nil {
+			child.Process.Kill()
+			child.Wait()
+		}
+	}()
+	if line, err := bufio.NewReader(out).ReadString('\n'); err != nil || line != "project reassignment interrupted\n" {
+		t.Fatalf("XFS process did not reach the partial reassignment: %q %v", line, err)
+	}
+	require(child.Process.Kill())
+	if err := child.Wait(); err == nil {
+		t.Fatal("quota switch process survived SIGKILL")
+	}
+	assertProject(session, alternate)
+	assertProject(filepath.Join(sessions, "other.jsonl"), attrs.Project)
+	resumed, err := loadRestoreJournal(spec.Workspace)
+	require(err)
+	require(resumed.recover(t.Context(), spec.TaskID, nil))
+	assertProject(spec.Workspace, attrs.Project)
+	assertProject(session, attrs.Project)
+	assertRestoreContent(t, session, "existing Pi session")
+	assertRestoreAbsent(t, journalPath(spec.Workspace))
+	if info, err := os.Stat(filepath.Join(old, "payload")); err != nil || !os.SameFile(oldInfo, info) {
+		t.Fatalf("rollback lost the original file inode: %v", err)
+	}
+	t.Log("production quota fallback kept the same hard limits and root/source inode; SIGKILL during Pi project reassignment replayed safely")
+}
+
+func TestRestoreProjectCrashProcess(t *testing.T) {
+	name := os.Getenv("SBOX_RESTORE_XFS_CRASH_SESSION")
+	if name == "" {
+		return
+	}
+	project, err := strconv.ParseUint(os.Getenv("SBOX_RESTORE_XFS_CRASH_PROJECT"), 10, 32)
+	if err != nil || project == 0 || !strings.Contains(name, "/.sbox-physical-") || filepath.Base(name) != "seed.jsonl" {
+		t.Fatalf("invalid disposable XFS fixture: %v", err)
+	}
+	file, err := os.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if err := setRestoreProject(file, uint32(project)); err != nil {
+		t.Fatal(err)
+	}
+	fmt.Println("project reassignment interrupted")
+	time.Sleep(time.Minute)
+	t.Fatal("expected SIGKILL in the interrupted quota-switch fixture")
 }
 
 func testPhysicalAlternateRestoreProject(t *testing.T) {

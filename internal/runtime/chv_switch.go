@@ -568,9 +568,6 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 			return err
 		}
 		s.scopeCreated = true
-		if err := retireRAM(s.old.ramFile); err != nil {
-			return err
-		}
 		if err := os.WriteFile(filepath.Join(s.next.group, "memory.max"), []byte(strconv.FormatInt(headroom, 10)), 0); err != nil {
 			return err
 		}

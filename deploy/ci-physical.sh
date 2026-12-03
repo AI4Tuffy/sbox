@@ -196,6 +196,17 @@ save_vm_cache() {
     if [[ -n ${GITHUB_OUTPUT:-} ]]; then printf 'cache_ready=true\n' >> "$GITHUB_OUTPUT"; fi
 }
 
+build_qualification_image() {
+    local kind=$1 work=$2 source=$3 image=$4 log="$2/$1-erofs.log" size digest
+    if ! sudo -n env TMPDIR="$work/tmp" "$repo/deploy/build-image.sh" "$kind" "$source" "$image" "$repo/bin/sbox-guest" |& tee "$log" >/dev/null; then
+        tail -c 16384 "$log" | tr '\r' '\n' | tail -n 24 >&2
+        return 1
+    fi
+    size=$(stat -c %s "$image") || return 1
+    digest=$(sha256sum "$image") || return 1
+    printf 'EROFS %s size=%s bytes SHA256=%s\n' "$kind" "$size" "${digest%% *}"
+}
+
 prepare_vms() {
     local work=$1 vsock=$2
     local source="$work/linux-6.8.12" profile="$work/l2-kernel" baseline="$work/l3-kernel"
@@ -222,7 +233,12 @@ prepare_vms() {
         "$work/linux.tar.xz" 19b31956d229b5b9ca5671fa1c74320179682a3d8d00fc86794114b21da86039 || return 1
     tar -xJf "$work/linux.tar.xz" -C "$work" || return 1
     rm -f -- "$work/linux.tar.xz"
-    SBOX_KERNEL_JOBS=$(nproc) "$repo/deploy/build-l2-kernel.sh" "$source" "$profile" |& tee "$evidence/l2-kernel.log" || return 1
+    printf 'Building Linux 6.8.12 L2 kernel; full output in l2-kernel.log\n'
+    if ! SBOX_KERNEL_JOBS=$(nproc) "$repo/deploy/build-l2-kernel.sh" "$source" "$profile" > "$evidence/l2-kernel.log" 2>&1; then
+        tail -n 30 "$evidence/l2-kernel.log" >&2
+        return 1
+    fi
+    tail -n 4 "$evidence/l2-kernel.log"
     cp -- "$profile/vmlinux" "$work/vmlinux" || return 1
     cp -- "$profile/.config" "$evidence/l2-kernel.config" || return 1
     rm -rf -- "$profile"
@@ -240,9 +256,14 @@ prepare_l3_kernel() {
     local work=$1 source=$2 baseline=$3
     mkdir -p "$baseline" || return 1
     cp -- "$repo/deploy/guest-x86_64.defconfig" "$baseline/.config" || return 1
-    make -C "$source" O="$baseline" olddefconfig |& tee "$evidence/l3-kernel.log" || return 1
-    make -C "$source" O="$baseline" -j"$(nproc)" CFLAGS_security.o=-Wno-error=missing-prototypes \
-        CFLAGS_cpufreq.o=-Wno-error=address bzImage |& tee -a "$evidence/l3-kernel.log" || return 1
+    printf 'Building Linux 6.8.12 L3 kernel; full output in l3-kernel.log\n'
+    if ! (make -C "$source" O="$baseline" olddefconfig && \
+        make -C "$source" O="$baseline" -j"$(nproc)" CFLAGS_security.o=-Wno-error=missing-prototypes \
+            CFLAGS_cpufreq.o=-Wno-error=address bzImage) > "$evidence/l3-kernel.log" 2>&1; then
+        tail -n 30 "$evidence/l3-kernel.log" >&2
+        return 1
+    fi
+    tail -n 4 "$evidence/l3-kernel.log"
     cp -- "$baseline/arch/x86/boot/bzImage" "$work/bzImage" || return 1
     cp -- "$baseline/.config" "$evidence/l3-kernel.config" || return 1
     rm -rf -- "$baseline"
@@ -419,7 +440,7 @@ full() {
     local terminal_ret=0
     target_slice="sboxqualification${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}targets.slice"
     agent_slice="sboxqualification${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}agent.slice"
-    local runtime=() packages=(crun debootstrap erofs-utils xfsprogs iproute2 nftables socat openssl iperf)
+    local runtime=() packages=(crun debootstrap erofs-utils xfsprogs iproute2 nftables tcpdump socat openssl iperf)
     stage=$(mktemp -d --tmpdir="$runner_temp" sbox-physical.XXXXXXXX)
     trap cleanup_full EXIT
     trap 'exit 143' TERM
@@ -448,10 +469,10 @@ full() {
     sudo -n debootstrap --arch=amd64 --variant=minbase --include=curl,iputils-ping,python3,util-linux,libstdc++6 \
         noble "$stage/root-source" https://archive.ubuntu.com/ubuntu
     sudo -n chroot "$stage/root-source" dpkg-query -W | tee "$evidence/rootfs-packages.txt" >/dev/null
-    sudo -n env TMPDIR="$stage/tmp" deploy/build-image.sh base "$stage/root-source" "$stage/base.erofs" "$repo/bin/sbox-guest"
+    build_qualification_image base "$stage" "$stage/root-source" "$stage/base.erofs"
     prepare_pi "$stage" "$stage/root-source" |& tee "$evidence/pi-build.log" || pi_status=$?
     sudo -n install -D -m 0755 "$stage/bin/sbx" "$stage/root-source/usr/local/bin/sbx"
-    sudo -n env TMPDIR="$stage/tmp" deploy/build-image.sh agent "$stage/root-source" "$stage/agent.erofs" "$repo/bin/sbox-guest"
+    build_qualification_image agent "$stage" "$stage/root-source" "$stage/agent.erofs"
     sudo -n rm -rf -- "$stage/root-source"
     sudo -n mount -t erofs -o loop,ro,exec "$stage/base.erofs" "$mounts/root"
     sudo -n mount -t erofs -o loop,ro,exec "$stage/agent.erofs" "$mounts/agent"
@@ -499,7 +520,7 @@ full() {
                 record_status 'Shared DAX image' "UNAVAILABLE (fixture status $dax_status)"
                 unavailable=true
             fi
-            run_suite VM '^(TestPhysical|TestPhysicalVirtiofsWorkspace|TestPhysicalCredentialCanary)$/^(L2|L3|DAX|L3RuntimeImage)$' "${dax_env[@]}"
+            run_suite VM '^(TestPhysical|TestPhysicalL2RAMFormats|TestPhysicalVirtiofsWorkspace|TestPhysicalCredentialCanary)$/^(L2|L3|DAX|L3RuntimeImage)$' "${dax_env[@]}"
         elif (( vm_status == 2 )); then
             record_status VM 'UNAVAILABLE (kernel provisioning prerequisites)'
             unavailable=true

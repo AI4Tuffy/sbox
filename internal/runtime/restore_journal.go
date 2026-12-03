@@ -139,6 +139,10 @@ func inheritRestoreProject(workspace, stage string) error {
 }
 
 func setRestoreProject(file *os.File, project uint32) error {
+	return setRestoreAttributes(file, project, true)
+}
+
+func setRestoreAttributes(file *os.File, project uint32, inherit bool) error {
 	staging, err := xfsAttrs(file)
 	if err != nil {
 		return err
@@ -149,7 +153,11 @@ func setRestoreProject(file *os.File, project uint32) error {
 	}
 	flags := staging.Flags
 	if info.IsDir() {
-		flags |= projectInherit
+		if inherit {
+			flags |= projectInherit
+		} else {
+			flags &^= projectInherit
+		}
 	}
 	if staging.Project == project && staging.Flags == flags {
 		return nil
@@ -160,7 +168,7 @@ func setRestoreProject(file *os.File, project uint32) error {
 		return errno
 	}
 	current, err := xfsAttrs(file)
-	if err != nil || current.Project != project || (info.IsDir() && current.Flags&projectInherit == 0) {
+	if err != nil || current.Project != project || (info.IsDir() && (current.Flags&projectInherit != 0) != inherit) {
 		return errors.Join(err, errors.New("restore inode did not acquire the selected project"))
 	}
 	return file.Sync()
@@ -275,7 +283,7 @@ func (j *restoreJournal) rollback(ctx context.Context) error {
 		}
 	}
 	if j.Phase == restoreMovingOld {
-		if err := moveDirectoryEntries(w.old, w.workspace); err != nil {
+		if err := restoreOriginalEntries(w.old, w.workspace); err != nil {
 			return err
 		}
 		if err := syncDirectories(w.workspace, w.old); err != nil {
@@ -284,6 +292,41 @@ func (j *restoreJournal) rollback(ctx context.Context) error {
 		return j.advance(restorePreparing)
 	}
 	return nil
+}
+
+// Earlier xfs_quota versions skipped existing symlinks when assigning a
+// project. A legacy inode can be moved out into neutral staging, but XFS will
+// reject moving it back into an inheriting root. Restore its original inode
+// while all writers are stopped, then re-enable inheritance before admitting
+// new work. Replaying this phase also re-enables it after an interrupted retry.
+func restoreOriginalEntries(old, workspace string) (err error) {
+	root, err := openDirectory(workspace)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	var fs syscall.Statfs_t
+	if err := syscall.Fstatfs(int(root.Fd()), &fs); err != nil {
+		return err
+	}
+	if fs.Type != xfsMagic {
+		return moveDirectoryEntries(old, workspace)
+	}
+	attrs, err := xfsAttrs(root)
+	if err != nil {
+		return err
+	}
+	if attrs.Project == 0 {
+		return errors.New("cannot restore an XFS workspace without its project ID")
+	}
+	defer func() { err = errors.Join(err, setRestoreProject(root, attrs.Project)) }()
+	if err := moveDirectoryEntries(old, workspace); !errors.Is(err, syscall.EXDEV) {
+		return err
+	}
+	if err := setRestoreAttributes(root, attrs.Project, false); err != nil {
+		return err
+	}
+	return moveDirectoryEntries(old, workspace)
 }
 
 func (j *restoreJournal) accept() error {
@@ -453,8 +496,10 @@ func recoverWorkspaceRestores(ctx context.Context, data string, committed func(t
 			continue
 		}
 		// Every stale VMM has been reaped before opening task storage.
-		if err := os.RemoveAll(filepath.Join(tasks, entry.Name(), ".sbox-live-ram")); err != nil {
-			return err
+		if os.Geteuid() == 0 {
+			if err := os.RemoveAll(filepath.Join(tasks, entry.Name(), ".sbox-live-ram")); err != nil {
+				return err
+			}
 		}
 		workspace := filepath.Join(tasks, entry.Name(), "workspace")
 		j, err := loadRestoreJournal(workspace)

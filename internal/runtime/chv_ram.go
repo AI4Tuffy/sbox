@@ -47,6 +47,9 @@ func (m *Manager) prepareRAM(ctx context.Context, n *Node) (string, error) {
 		return "", err
 	}
 	n.ramDir = dir
+	if m.cfg.AnonymousRAM {
+		return "", nil
+	}
 	return newGuestRAM(dir, "")
 }
 

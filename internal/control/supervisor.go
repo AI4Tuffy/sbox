@@ -445,7 +445,9 @@ func (c *Core) watchNode(id, name string, b *live, n *rt.Node) {
 	delete(b.nodes, name)
 	b.cleanup[name] = n
 	diagnostic := map[string]any{"text": n.Err().Error(), "node": name, "serial": n.Diagnostics()}
-	c.event(id, "runtime.error", diagnostic)
+	if e := c.Store.RecordNodeFailure(id, name, b.agent != nil, diagnostic); e != nil {
+		panic(e)
+	}
 	if b.agent != nil && b.running && b.stopping == nil {
 		session := b.agent
 		encoded, e := json.Marshal(diagnostic)
@@ -457,20 +459,6 @@ func (c *Core) watchNode(id, name string, b *live, n *rt.Node) {
 				c.event(id, "runtime.error", textData(e.Error()))
 			}
 		})
-	}
-	if e := c.Store.Update(id, "task.state", func(t *state.Task) error {
-		if b.agent == nil {
-			t.State = "FAILED"
-		}
-		for i := range t.Nodes {
-			if t.Nodes[i].Name == name {
-				t.Nodes[i].State = "FAILED"
-				t.Nodes[i].PSS = nil
-			}
-		}
-		return nil
-	}); e != nil {
-		panic(e)
 	}
 	c.workers.Go(func() {
 		ctx, end := context.WithTimeout(context.Background(), 5*time.Second)
