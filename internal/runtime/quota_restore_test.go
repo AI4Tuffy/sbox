@@ -94,7 +94,73 @@ func TestPhysicalRestoreQuotaAccounting(t *testing.T) {
 		}
 		t.Run("AlternateRoot", testPhysicalAlternateRestoreProject)
 		t.Run("DurableFallback", testPhysicalAlternateQuotaFallback)
+		t.Run("LegacySymlink", testPhysicalRestoreLegacySymlink)
 	})
+}
+
+func testPhysicalRestoreLegacySymlink(t *testing.T) {
+	m, scene := requirePhysical(t)
+	spec := physicalSpec(t, scene, "L1", "legacy-symlink")
+	if err := m.prepareWorkspace(t.Context(), spec.TaskID, spec.Workspace); err != nil {
+		t.Fatal(err)
+	}
+	root, err := openDirectory(spec.Workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	attrs, err := xfsAttrs(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Model a symlink that existed before recursive XFS project assignment.
+	// Older xfs_quota releases skip symlink inodes while tagging a tree.
+	if err := setRestoreAttributes(root, attrs.Project, false); err != nil {
+		t.Fatal(err)
+	}
+	symlink := filepath.Join(spec.Workspace, "absolute")
+	if err := os.Symlink("/fixture-target", symlink); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Lstat(symlink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := setRestoreProject(root, attrs.Project); err != nil {
+		t.Fatal(err)
+	}
+	journal, err := beginRuntimeRestore(spec.Workspace, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := makeFixtureDir(t, filepath.Join(scene, "target"))
+	writeFixture(t, filepath.Join(source, "witness"), "restored")
+	if err := m.prepareRestoreTree(t.Context(), spec.TaskID, source, journal); err != nil {
+		t.Fatal(err)
+	}
+	if err := journal.place(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	assertRestoreContent(t, filepath.Join(spec.Workspace, "witness"), "restored")
+	assertRestoreAbsent(t, symlink)
+	if err := journal.rollback(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := journal.cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Lstat(symlink)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatalf("legacy symlink inode changed: %v", err)
+	}
+	if link, err := os.Readlink(symlink); err != nil || link != "/fixture-target" {
+		t.Fatalf("legacy symlink changed: %s %v", link, err)
+	}
+	result, err := xfsAttrs(root)
+	if err != nil || result.Project != attrs.Project || result.Flags&projectInherit == 0 {
+		t.Fatalf("workspace project inheritance was not restored: %+v %v", result, err)
+	}
+	t.Log("legacy symlink moved through neutral XFS staging and rolled back with inode preserved and project inheritance restored")
 }
 
 func testPhysicalAlternateQuotaFallback(t *testing.T) {

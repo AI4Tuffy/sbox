@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -132,8 +133,12 @@ def daemon(data, work, env):
                 req = urllib.request.Request(base + "/api/v1/tasks" + route,
                                              headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
                                              data=None if body is None else json.dumps(body).encode())
-                with urllib.request.urlopen(req, timeout=180) as response:
-                    payload = response.read()
+                try:
+                    with urllib.request.urlopen(req, timeout=180) as response:
+                        payload = response.read()
+                except urllib.error.HTTPError as error:
+                    detail = error.read(8192).decode(errors="replace").strip()
+                    raise RuntimeError(f"{req.get_method()} {route}: HTTP {error.code} {detail}") from error
                 return payload if raw else json.loads(payload) if payload else None
 
             yield request

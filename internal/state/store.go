@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -93,14 +94,15 @@ type taskIndex struct {
 }
 
 type Store struct {
-	sessions   browserSessions
-	indexMu    sync.Mutex
-	generation atomic.Uint64
-	index      atomic.Pointer[taskIndex]
-	inserts    [3]*sql.Stmt
-	db         *sql.DB
-	mu         sync.Mutex
-	wake       map[string]chan struct{}
+	sessions     browserSessions
+	indexMu      sync.Mutex
+	generation   atomic.Uint64
+	index        atomic.Pointer[taskIndex]
+	inserts      [3]*sql.Stmt
+	streamInsert *sql.Stmt
+	db           *sql.DB
+	mu           sync.Mutex
+	wake         map[string]chan struct{}
 }
 
 func Open(path string) (*Store, error) {
@@ -110,7 +112,11 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, body BLOB NOT NULL);
+	// This single connection owns both telemetry and authoritative events.
+	// Reuse the WAL sooner so an idle task's one-Hz durable telemetry does
+	// not grow its file cache by multiple megabytes before checkpointing.
+	_, err = db.Exec(`PRAGMA wal_autocheckpoint=64;
+ CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, body BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL REFERENCES tasks(id), kind TEXT NOT NULL, at TEXT NOT NULL, data BLOB NOT NULL);
  CREATE INDEX IF NOT EXISTS task_seq ON events(task,seq);
  CREATE TABLE IF NOT EXISTS revoked_sessions(digest BLOB PRIMARY KEY, expires INTEGER NOT NULL);
@@ -137,6 +143,21 @@ func Open(path string) (*Store, error) {
 			db.Close()
 			return nil, err
 		}
+	}
+	// The agent reader drains at most 64 frames. Token bursts normally
+	// share one event type; bind it once across the whole sqlite3_step.
+	var streamSQL strings.Builder
+	streamSQL.WriteString("INSERT INTO events(task,kind,at,data) VALUES")
+	for row := range 64 {
+		if row != 0 {
+			streamSQL.WriteByte(',')
+		}
+		fmt.Fprintf(&streamSQL, "(?1,?3,?2,?%d)", row+4)
+	}
+	store.streamInsert, err = db.Prepare(streamSQL.String())
+	if err != nil {
+		db.Close()
+		return nil, err
 	}
 	if _, err = db.Exec(migrateTokenLimit, DefaultTokenLimit); err != nil {
 		db.Close()
@@ -290,6 +311,33 @@ func (s *Store) Update(id, kind string, f func(*Task) error) error {
 		return emit(tx, id, kind, t)
 	})
 }
+
+// RecordNodeFailure publishes the serial diagnostic and failed topology
+// together; a restart between them must not resurrect a READY node.
+func (s *Store) RecordNodeFailure(id, node string, agentAlive bool, diagnostic any) error {
+	return s.transaction(id, true, func(tx *sql.Tx) error {
+		task, err := get(tx, id)
+		if err != nil {
+			return err
+		}
+		index := slices.IndexFunc(task.Nodes, func(n Node) bool { return n.Name == node })
+		if index < 0 {
+			return fmt.Errorf("failed node %q absent from persisted task", node)
+		}
+		task.Nodes[index].State, task.Nodes[index].PSS = "FAILED", nil
+		if !agentAlive {
+			task.State = "FAILED"
+		}
+		if err := save(tx, task); err != nil {
+			return err
+		}
+		if err := emit(tx, id, "runtime.error", diagnostic); err != nil {
+			return err
+		}
+		return emit(tx, id, "task.state", task)
+	})
+}
+
 func (s *Store) Append(id, kind string, data any) error {
 	raw, err := json.Marshal(data)
 	if err != nil {
@@ -321,6 +369,27 @@ func (s *Store) AppendBatch(id string, batch []PendingEvent) error {
 		return nil
 	}
 	at := Now()
+	if len(batch) == 64 {
+		same := true
+		for _, ev := range batch[1:] {
+			if ev.Kind != batch[0].Kind {
+				same = false
+				break
+			}
+		}
+		if same {
+			args := make([]any, 3+len(batch))
+			args[0], args[1], args[2] = id, at, batch[0].Kind
+			for i := range batch {
+				args[i+3] = []byte(batch[i].Data)
+			}
+			_, err := s.streamInsert.Exec(args...)
+			if err == nil {
+				s.signal(id)
+			}
+			return err
+		}
+	}
 	sizes := [...]int{64, 8, 1}
 	for i, size := range sizes {
 		if len(batch) == size {

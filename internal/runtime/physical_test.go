@@ -295,6 +295,9 @@ func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
 		if r := execPhysical(t, n, "rollback-output", "cat", "checkpoint.txt", "/tmp/ram-marker"); r.ExitCode != 0 || r.Head != "original:ram-original" {
 			t.Fatalf("failed callback did not restore original workspace: %+v", r)
 		}
+		if err := m.Snapshot(ctx, []*Node{n}, filepath.Join(stage, "after-rejected-restore")); err != nil {
+			t.Fatalf("cannot checkpoint the surviving original RAM generation: %v", err)
+		}
 	})
 	samples = nil
 	for i := 0; i < 20; i++ {
@@ -325,6 +328,42 @@ func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
 			t.Fatal(err)
 		}
 	})
+}
+
+// A mixed deployment can open both stock CHV checkpoints and the newer
+// linked-RAM format. Run the single-VMM recovery path explicitly as well.
+func TestPhysicalL2RAMFormats(t *testing.T) {
+	m, stage := requirePhysical(t)
+	m.cfg.DiskRollback = true
+	spec := physicalSpec(t, stage, "L2", "format")
+	var paths []string
+	for _, anonymous := range []bool{true, false} {
+		m.cfg.AnonymousRAM = anonymous
+		n, _ := startPhysical(t, m, spec)
+		value := fmt.Sprintf("ram-%t", anonymous)
+		if r := execPhysical(t, n, "save-format", "/bin/sh", "-c", "printf "+value+" > /tmp/format"); r.ExitCode != 0 {
+			t.Fatal(r)
+		}
+		path := filepath.Join(stage, value)
+		if err := m.Snapshot(t.Context(), []*Node{n}, path); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, path)
+		stopPhysical(t, n)
+	}
+	n, _ := startPhysical(t, m, spec)
+	for i, path := range paths {
+		if err := m.Restore(t.Context(), []*Node{n}, path); err != nil {
+			t.Fatal(err)
+		}
+		if r := execPhysical(t, n, fmt.Sprintf("read-%d", i), "cat", "/tmp/format"); r.ExitCode != 0 || r.Head != filepath.Base(path) {
+			t.Fatal(r)
+		}
+		if err := m.Snapshot(t.Context(), []*Node{n}, filepath.Join(stage, fmt.Sprintf("repeat-%d", i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Log("restored historical memfd and native XFS RAM on one disk-rollback node; both restored generations can checkpoint again")
 }
 
 func memAvailable() (int64, error) {
