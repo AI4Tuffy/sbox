@@ -159,8 +159,9 @@ func addFilesystem(ctx context.Context, v *virtualMachine) error {
 }
 
 func remountFilesystem(ctx context.Context, v *virtualMachine, tentative bool) error {
-	ticker := time.NewTicker(5 * time.Millisecond)
-	defer ticker.Stop()
+	delay := 250 * time.Microsecond
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
 	for {
 		if _, err := v.node.request(ctx, request{Op: "remount"}); err == nil && v.expectFilesystemExit(tentative) {
 			return nil
@@ -170,7 +171,9 @@ func remountFilesystem(ctx context.Context, v *virtualMachine, tentative bool) e
 			return errors.New("filesystem server exited during remount")
 		case <-ctx.Done():
 			return fmt.Errorf("workspace did not remount: %w", ctx.Err())
-		case <-ticker.C:
+		case <-timer.C:
+			delay = min(3*time.Millisecond, 2*delay)
+			timer.Reset(delay)
 		}
 	}
 }
@@ -376,13 +379,16 @@ func loadVM(ctx context.Context, n *Node, path string) error {
 	return n.awaitGuest(ctx)
 }
 
-func moveDirectoryEntries(from, to string) error {
+func moveDirectoryEntries(from, to string, keep ...string) error {
 	entries, err := os.ReadDir(from)
 	if err != nil {
 		return err
 	}
 	for _, entry := range entries {
 		name := entry.Name()
+		if slices.Contains(keep, name) {
+			continue
+		}
 		destination := filepath.Join(to, name)
 		if _, err := os.Lstat(destination); !errors.Is(err, os.ErrNotExist) {
 			if err == nil {

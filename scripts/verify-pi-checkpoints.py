@@ -24,7 +24,9 @@ SAMPLES = 20
 SEED = "sbox-qualification-original-context"
 MUTATION = "sbox-qualification-discarded-context"
 PROBE = "sbox-qualification-read-restored-state"
+ROLLBACK = "sbox-qualification-read-live-state-after-rejected-restore"
 MODEL_KEY = "private-local-test-fixture"
+AGENT_MOUNTS = "grep -qF '# SBOX task' /workspace/AGENTS.md && grep -qF '# SBOX task' /workspace/CLAUDE.md && test -d /workspace/.sbox/sessions && "
 
 
 @dataclass(frozen=True)
@@ -34,6 +36,7 @@ class Turn:
     result: str
     require_seed: bool = True
     reject_mutation: bool = False
+    require_mutation: bool = False
 
 
 def fixture_turn(prompt, value, require_seed=True):
@@ -41,13 +44,14 @@ def fixture_turn(prompt, value, require_seed=True):
         command = "sbx exec worker -- sh -ec 'printf original > out/qualification.txt; printf ram-original > /tmp/sbox-qualification-ram; printf original:ram-original'"
     else:
         command = "sbx exec worker -- sh -ec 'printf changed > out/qualification.txt; printf ram-changed > /tmp/sbox-qualification-ram; printf changed:ram-changed'"
-    return Turn(prompt, command, f"{value}:ram-{value}", require_seed)
+    return Turn(prompt, AGENT_MOUNTS + command, f"{value}:ram-{value}", require_seed)
 
 
 SEED_TURN = fixture_turn(SEED, "original", False)
 MUTATION_TURN = fixture_turn(MUTATION, "changed")
-PROBE_TURN = Turn(PROBE, "sbx exec worker -- sh -ec 'cat out/qualification.txt; printf :; cat /tmp/sbox-qualification-ram'",
-                  "original:ram-original", reject_mutation=True)
+READ_GUEST_STATE = AGENT_MOUNTS + "sbx exec worker -- sh -ec 'cat out/qualification.txt; printf :; cat /tmp/sbox-qualification-ram'"
+PROBE_TURN = Turn(PROBE, READ_GUEST_STATE, "original:ram-original", reject_mutation=True)
+ROLLBACK_TURN = Turn(ROLLBACK, READ_GUEST_STATE, "changed:ram-changed", require_mutation=True)
 
 
 class Fixture(http.server.BaseHTTPRequestHandler):
@@ -67,6 +71,8 @@ class Fixture(http.server.BaseHTTPRequestHandler):
                     raise RuntimeError("real Pi did not send the expected original conversation branch")
                 if turn.reject_mutation and MUTATION in transcript:
                     raise RuntimeError("abandoned Pi branch remained in the provider request")
+                if turn.require_mutation and MUTATION not in transcript:
+                    raise RuntimeError("rejected restore discarded the live Pi conversation")
                 last = messages[-1]["content"]
                 tool_result = [part for part in last if part.get("type") == "tool_result"] if isinstance(last, list) else []
                 if tool_result:
@@ -224,6 +230,25 @@ def restore(api, route, point):
     return elapsed
 
 
+def reject_restore_without_archive(data, api, route, task_id, point):
+    name = Path(point["session_path"]).name
+    if not re.fullmatch(r"[a-zA-Z0-9_.-]+\.jsonl", name):
+        raise RuntimeError("unexpected archived Pi session name")
+    archive = data / "snapshots" / task_id / point["id"] / "sessions" / name
+    withheld = archive.with_suffix(".withheld")
+    archive.rename(withheld)
+    try:
+        try:
+            restore(api, route, point)
+        except RuntimeError as error:
+            if "HTTP 500" not in str(error) or name not in str(error):
+                raise
+        else:
+            raise RuntimeError("restore unexpectedly committed without the archived Pi conversation")
+    finally:
+        withheld.rename(archive)
+
+
 def exercise(data, work, server):
     env = dict(os.environ, SBOX_RUNTIME_STATE=str(work / "run"), SBOX_ADMIN_TOKEN=secrets.token_hex(32),
                SBOX_QUOTA_REGISTRY=str(data / "quota"), SBOX_MODEL_ORIGIN=f"https://127.0.0.1:{server.server_port}",
@@ -252,6 +277,13 @@ def exercise(data, work, server):
         print(f"MEASURE real Pi + L2 full REST warm restore n={SAMPLES} P95={p95:.3f} ms (gate <=80 ms)", flush=True)
         run_turn(api, route, server, MUTATION_TURN)
         expect_file(api, route, "changed")
+        before = api(route)["used_tokens"]
+        reject_restore_without_archive(data, api, route, task["id"], original)
+        expect_file(api, route, "changed")
+        if api(route)["used_tokens"] != before:
+            raise RuntimeError("rejected restore altered confirmed model usage")
+        run_turn(api, route, server, ROLLBACK_TURN)
+        print("PASS rejected real Pi restore preserved live workspace, RAM, instructions, conversation and confirmed usage", flush=True)
         used = api(route)["used_tokens"]
     with daemon(data, work, env) as api:
         restarted = api(route)

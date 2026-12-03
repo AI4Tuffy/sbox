@@ -121,6 +121,13 @@ func (d *candidateLog) Write(p []byte) (int, error) {
 	}
 	return d.pending.Write(p)
 }
+func (d *candidateLog) park() {
+	d.mu.Lock()
+	d.active = false
+	d.pending = lines{}
+	d.mu.Unlock()
+}
+
 func (d *candidateLog) check(activate bool) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -191,7 +198,12 @@ func newSwitch(n *Node) *chvSwitch {
 	}
 	next := &chvInstance{group: filepath.Join(n.group, group), diagnostic: &candidateLog{node: n}, socket: filepath.Join(n.dir, api), vsock: filepath.Join(n.dir, sock)}
 	next.client = chvClient(next.socket)
-	s := &chvSwitch{node: n, old: old, next: next}
+	reused := n.vm.standby != nil
+	if reused {
+		next = n.vm.standby
+		n.vm.standby = nil
+	}
+	s := &chvSwitch{node: n, old: old, next: next, scopeCreated: reused}
 	s.oldFS = &virtualMachine{node: n}
 	s.oldFS.useFS(n.vm)
 	s.nextFS = &virtualMachine{node: n, client: next.client, fsSocket: filepath.Join(n.dir, "standby-fs.sock"), fsGroup: filepath.Join(next.group, "virtiofs"), log: next.diagnostic}
@@ -234,6 +246,16 @@ func (s *chvSwitch) prepare(ctx context.Context, m *Manager, source, stage strin
 	} else {
 		cmd = trustedCommand(m.cfg.CloudHypervisor, args...)
 	}
+	if s.next.state != nil {
+		select {
+		case <-s.next.state.done:
+			s.next.cmd, s.next.state = nil, nil
+			s.next.client.CloseIdleConnections()
+		default:
+			restorePhase(ctx, "empty VMM reused")
+			return s.restoreRAM(ctx, stage)
+		}
+	}
 	for _, path := range []string{s.next.socket, s.next.vsock} {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -249,7 +271,11 @@ func (s *chvSwitch) prepare(ctx context.Context, m *Manager, source, stage strin
 		return err
 	}
 	restorePhase(ctx, "replacement VMM listening")
-	err = chvAPI(ctx, s.next.client, "vm.restore", map[string]any{"source_url": fileURL(stage)})
+	return s.restoreRAM(ctx, stage)
+}
+
+func (s *chvSwitch) restoreRAM(ctx context.Context, stage string) error {
+	err := chvAPI(ctx, s.next.client, "vm.restore", map[string]any{"source_url": fileURL(stage)})
 	restorePhase(ctx, "replacement RAM restored")
 	return err
 }
@@ -325,8 +351,11 @@ func (s *chvSwitch) route(ctx context.Context, dev string, enable bool) error {
 	if l == nil {
 		return nil
 	}
-	l.manager.netMu.Lock()
-	defer l.manager.netMu.Unlock()
+	slot := l.manager.lockNetwork(s.node.spec.TaskID)
+	defer l.manager.unlockNetwork(s.node.spec.TaskID, slot)
+	if slot.network != l.task || l.task.links[l.dev] != l || l.retiring {
+		return errors.New("restore network link is no longer active")
+	}
 	if s.offline {
 		// Both TAPs are permanently unrouted for this transition and were
 		// created up. No kernel policy changes or relay revocation are needed.
@@ -443,15 +472,36 @@ func (s *chvSwitch) retireOld(ctx context.Context) error {
 		return err
 	}
 	s.oldFS.expectFilesystemExit(true)
-	if err := s.stopInstance(ctx, s.old); err != nil {
-		return err
+	s.node.stateMu.Lock()
+	s.old.state.expected = true
+	s.node.stateMu.Unlock()
+	// vm.delete releases the guest and devices while retaining only an empty
+	// VMM listener. The standby never owns a live guest or a checkpoint.
+	recycled := false
+	if err := chvAPI(ctx, s.old.client, "vm.delete", nil); err == nil {
+		if err := killGroup(ctx, s.oldFS.fsGroup); err != nil {
+			return err
+		}
+		// The node's outer cgroup still caps both generations. Only keep a
+		// lightweight standby. If it cannot fit its own cap, start afresh.
+		if err := os.WriteFile(filepath.Join(s.old.group, "memory.max"), []byte("33554432"), 0); err == nil {
+			s.old.diagnostic.park()
+			s.node.vm.standby = s.old
+			recycled = true
+		}
 	}
-	if err := killGroup(ctx, s.old.group); err != nil {
-		return err
+	if !recycled {
+		if err := s.stopInstance(ctx, s.old); err != nil {
+			return err
+		}
+		if err := killGroup(ctx, s.old.group); err != nil {
+			return err
+		}
 	}
 	if err := retireRAM(s.old.ramFile); err != nil {
 		return err
 	}
+	s.old.ramFile = ""
 	if err := os.WriteFile(filepath.Join(s.next.group, "memory.max"), []byte("max"), 0); err != nil {
 		return err
 	}
@@ -564,10 +614,12 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 		if headroom < 160<<20 {
 			return errors.New("insufficient memory to stage a second VMM")
 		}
-		if err := os.Mkdir(s.next.group, 0755); err != nil {
-			return err
+		if !s.scopeCreated {
+			if err := os.Mkdir(s.next.group, 0755); err != nil {
+				return err
+			}
+			s.scopeCreated = true
 		}
-		s.scopeCreated = true
 		if err := os.WriteFile(filepath.Join(s.next.group, "memory.max"), []byte(strconv.FormatInt(headroom, 10)), 0); err != nil {
 			return err
 		}

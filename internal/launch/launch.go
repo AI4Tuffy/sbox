@@ -2,9 +2,11 @@
 package launch
 
 import (
+	"os"
 	"os/exec"
 	"runtime"
 	"sync"
+	"syscall"
 )
 
 type request struct {
@@ -32,4 +34,24 @@ func Start(cmd *exec.Cmd) error {
 	done := make(chan error, 1)
 	parent() <- request{cmd, done}
 	return <-done
+}
+
+// Command creates the process in its final cgroup before exec. The cgroup
+// descriptor is opened only during Start and is never passed to the child.
+type Command struct {
+	Cmd   *exec.Cmd
+	Group string
+}
+
+func (c Command) Start() error {
+	if c.Group == "" {
+		return Start(c.Cmd)
+	}
+	dir, err := os.Open(c.Group)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	c.Cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(dir.Fd()), Pdeathsig: syscall.SIGKILL}
+	return Start(c.Cmd)
 }

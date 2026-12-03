@@ -73,3 +73,19 @@ func BenchmarkNodePSS(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkNodeUsage(b *testing.B) {
+	group := b.TempDir()
+	for name, data := range map[string]string{"memory.current": "2871296\n", "memory.max": "536870912\n", "cpu.stat": "usage_usec 123456\nuser_usec 305\nsystem_usec 312\n"} {
+		if err := os.WriteFile(filepath.Join(group, name), []byte(data), 0600); err != nil {
+			b.Fatal(err)
+		}
+	}
+	n := &Node{group: group}
+	b.ReportAllocs()
+	for b.Loop() {
+		if u, ok := n.Usage(); !ok || u.CPUMicros != 123456 || u.Memory != 2871296 || u.Limit != 536870912 {
+			b.Fatal(u, ok)
+		}
+	}
+}

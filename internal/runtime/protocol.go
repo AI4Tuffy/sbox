@@ -74,7 +74,7 @@ func (n *Node) request(ctx context.Context, message request) (Result, error) {
 	}
 	conn, err := n.transport(ctx)
 	if err != nil {
-		return result, err
+		return result, fmt.Errorf("connect to guest for %s: %w", message.Op, err)
 	}
 	defer conn.Close()
 	if deadline, ok := ctx.Deadline(); ok {
@@ -85,11 +85,11 @@ func (n *Node) request(ctx context.Context, message request) (Result, error) {
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	if _, err := conn.Write(append(body, '\n')); err != nil {
-		return result, err
+		return result, fmt.Errorf("send guest %s request: %w", message.Op, err)
 	}
 	line, err := guestLine(conn)
 	if err != nil {
-		return result, err
+		return result, fmt.Errorf("read guest %s response: %w", message.Op, err)
 	}
 	decoder := json.NewDecoder(bytes.NewReader(line))
 	decoder.DisallowUnknownFields()

@@ -152,9 +152,9 @@ def aggregate_load(api, prompt, execute, env, base):
     help_result = subprocess.run([iperf, "--help"], capture_output=True, text=True, timeout=5)
     options = set(re.findall(r"(?<![\w-])--[\w-]+", help_result.stdout + help_result.stderr))
     batching = {"--sendmmsg", "--recvmmsg"} <= options
-    sender_batch = ("--sendmmsg=16",) if batching else ()
-    receiver_batch = ("--recvmmsg=16",) if batching else ()
-    print(f"UDP generator: {'sendmmsg/recvmmsg batches of 16 datagrams' if batching else 'individual datagram calls'}", flush=True)
+    sender_batch = ("--sendmmsg=64",) if batching else ()
+    receiver_batch = ("--recvmmsg=64",) if batching else ()
+    print(f"UDP generator: {'sendmmsg/recvmmsg batches of 64 datagrams' if batching else 'individual datagram calls'}", flush=True)
     senders = [f"tx-{index:02}" for index in range(PAIR_COUNT)]
     receivers = [f"rx-{index:02}" for index in range(PAIR_COUNT)]
     names = senders + receivers
@@ -164,7 +164,9 @@ def aggregate_load(api, prompt, execute, env, base):
     targets = Path(env.get("SBOX_TARGETS_CGROUP", "/sys/fs/cgroup/sbox.slice/sbox-targets.slice"))
     processes = []
     try:
+        provisioning = time.monotonic()
         prompt(route, 180)
+        print(f"MEASURE ready task with {len(names)} production mesh nodes after {time.monotonic() - provisioning:.3f} s", flush=True)
         endpoints = verify_lab(task, names)
 
         def launch(name, log, *argv):
@@ -194,7 +196,7 @@ def aggregate_load(api, prompt, execute, env, base):
                 _, destination = endpoints[receiver]
                 clients.append(launch(sender, log, "-u", "-c", destination, "-B", source, "-p", QUALIFICATION_PORT,
                                       "-l", "64", "-b", "24000pps", "-t", "17", *sender_batch))
-            busy = [pool.submit(execute, ["timeout", "16", "sha256sum", "/dev/zero"], 20, name, task)
+            busy = [pool.submit(execute, ["timeout", "16", "nice", "-n", "19", "sha256sum", "/dev/zero"], 20, name, task)
                     for name in names[:parallel]]
             time.sleep(1)
             if any(process.poll() is not None for process in processes):

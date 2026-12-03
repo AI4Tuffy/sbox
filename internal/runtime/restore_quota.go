@@ -286,13 +286,6 @@ func (j *restoreJournal) applyWorkspaceProject(ctx context.Context, project uint
 	if project != j.OriginalProject && project != j.TargetProject {
 		return errors.New("restore project does not match its durable journal")
 	}
-	entries, err := os.ReadDir(j.files.workspace)
-	if err != nil {
-		return err
-	}
-	if len(entries) != 0 {
-		return errors.New("workspace must be empty before a project switch")
-	}
 	workspace, err := openDirectory(j.files.workspace)
 	if err != nil {
 		return err
@@ -302,13 +295,16 @@ func (j *restoreJournal) applyWorkspaceProject(ctx context.Context, project uint
 	if err != nil {
 		return err
 	}
+	if err := j.inspectWorkspaceMounts(&sessions); err != nil {
+		return err
+	}
 	// This is the forward switch only. A replayed rollback may find some
 	// inodes already charged to the old project, and must not count them twice.
 	if project == j.TargetProject {
 		if err := waitForProject(ctx, workspace, project, func(q diskQuota) bool {
 			return q.BlockHard > 0 && q.InodeHard > 0 && q.Blocks+sessions.blocks <= q.BlockHard && q.Inodes+sessions.inodes+1 <= q.InodeHard
 		}); err != nil {
-			return fmt.Errorf("selected workspace and current Pi history do not fit the existing project quota: %w", err)
+			return fmt.Errorf("selected workspace, agent mounts and current Pi history do not fit the existing project quota: %w", err)
 		}
 	}
 	for _, path := range sessions.paths {
@@ -321,7 +317,7 @@ func (j *restoreJournal) applyWorkspaceProject(ctx context.Context, project uint
 		}
 		attrs, err := xfsAttrs(f)
 		if err == nil && attrs.Project != j.OriginalProject && attrs.Project != j.TargetProject {
-			err = errors.New("Pi session inode has an unrelated project ID")
+			err = errors.New("preserved inode has an unrelated project ID")
 		}
 		if err == nil {
 			err = setRestoreProject(f, project)

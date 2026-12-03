@@ -48,7 +48,7 @@ identities = [processes(g) for g in groups]
 if any(not item for item in identities):
     raise RuntimeError("missing live control processes")
 initial = [domain(g) for g in groups]
-memory_types = ("anon", "file", "kernel")
+memory_types = ("anon", "file", "kernel", "sock", "slab_reclaimable", "slab_unreclaimable", "pagetables", "percpu")
 start = time.monotonic()
 time.sleep(2)
 baseline = [domain(g) for g in groups]
@@ -61,26 +61,30 @@ window = "reference window without an induced limit" if args.reference else "tar
 print(f"MEASURE observing the {window} for 10 s", flush=True)
 start = time.monotonic()
 peak = [0., 0.]
+peak_current_delta = [0, 0]
 peak_types = baseline_types.copy()
 for _ in range(40):
     time.sleep(.25)
     for i,g in enumerate(groups):
         ram,_ = domain(g)
-        if not identities[i].issubset(processes(g)):
-            raise RuntimeError("control or agent process exited")
-        change = abs(ram-baseline[i][0])*100/max(1,baseline[i][0])
+        delta = ram-baseline[i][0]
+        change = abs(delta)*100/max(1,baseline[i][0])
         if change > peak[i]:
             peak[i] = change
+            peak_current_delta[i] = delta
             peak_types[i] = counters(g / "memory.stat")
+        if not identities[i].issubset(processes(g)):
+            raise RuntimeError("control or agent process exited")
 elapsed = time.monotonic()-start
 cpu_change = [abs((domain(g)[1]-baseline[i][1])/elapsed/10000-base_cpu[i]) for i,g in enumerate(groups)]
 latest = limit_events()
 print(f"MEASURE OOM-kill/PID-limit counters {events} -> {latest}; peak RAM changes (%) {peak}; CPU changes (percentage points) {cpu_change}")
 for index, (name, group, initial_types, (initial_bytes, _)) in enumerate(zip(("agent", "control"), groups, baseline_types, baseline)):
     final_types = counters(group / "memory.stat")
-    changes = {k: final_types[k] - initial_types[k] for k in memory_types}
-    peak_changes = {k: peak_types[index][k] - initial_types[k] for k in memory_types}
-    print(f"MEASURE {name} baseline={initial_bytes} bytes, memory.stat peak deltas={peak_changes}, final deltas={changes}")
+    changes = {k: final_types.get(k, 0) - initial_types.get(k, 0) for k in memory_types}
+    peak_changes = {k: peak_types[index].get(k, 0) - initial_types.get(k, 0) for k in memory_types}
+    print(f"MEASURE {name} baseline={initial_bytes} bytes, memory.current signed peak delta={peak_current_delta[index]} bytes, "
+          f"memory.stat peak deltas={peak_changes}, final deltas={changes}")
     print(f"MEASURE {name} process RSS baseline={baseline_rss[index]}, final={process_rss(identities[index])}")
 if args.reference:
     if latest != events:

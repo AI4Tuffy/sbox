@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNetworkRulesRestrictEachPort(t *testing.T) {
@@ -55,5 +56,41 @@ func TestParallelBootKeepsDeclaredNodeAddresses(t *testing.T) {
 	}
 	if slot, err := topology.allocateSlot(0); err != nil || slot != 5 {
 		t.Fatal(slot, err)
+	}
+}
+
+func TestNetworkSlotLifetimeAndIndependentTasks(t *testing.T) {
+	m := New(Config{})
+	a := m.lockNetwork("a")
+	other := make(chan struct{})
+	go func() {
+		b := m.lockNetwork("b")
+		m.unlockNetwork("b", b)
+		close(other)
+	}()
+	select {
+	case <-other:
+	case <-time.After(time.Second):
+		t.Fatal("independent task blocked on a network transition")
+	}
+	a.network = &taskNetwork{}
+	m.unlockNetwork("a", a)
+	again := m.lockNetwork("a")
+	if a != again {
+		t.Fatal("live task changed lock identity")
+	}
+	again.network = nil
+	m.unlockNetwork("a", again)
+	if len(m.networks) != 0 {
+		t.Fatal("retired network slots retained")
+	}
+}
+
+func TestIncrementalMembershipKeepsExistingRules(t *testing.T) {
+	l := &link{dev: "port7", slot: 7, mac: "02:82:00:00:00:07", addr: "10.82.0.7"}
+	l.policy.Store("lab-mesh")
+	script := membershipRules([]*link{l}, false)
+	if strings.Contains(script, "flush") || strings.Contains(script, "proxy_ports") || strings.Count(script, "add element") != 3 {
+		t.Fatal(script)
 	}
 }

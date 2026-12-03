@@ -3,6 +3,7 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -386,6 +387,14 @@ func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
 		}
 	}
 	measured(t, "L2 reflink, VM-memory restore and virtiofs reattachment", samples, 80*time.Millisecond)
+	if pss := n.PSS(); pss == nil {
+		t.Error("post-restore cgroup PSS unavailable")
+	} else {
+		t.Logf("L2 post-restore PSS including empty standby and filesystem=%d bytes", *pss)
+		if *pss > 45_000_000 {
+			t.Error("L2 post-restore idle PSS threshold exceeded")
+		}
+	}
 	t.Run("RestorePhases", func(t *testing.T) {
 		start := time.Now()
 		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -760,11 +769,15 @@ func TestPhysicalCredentialCanary(t *testing.T) {
 						t.Error(e)
 					}
 				})
-				out, e := cmd.Output()
-				if e != nil || !strings.Contains(string(out), "\"credential_matches\": 0") {
+				var out bytes.Buffer
+				cmd.Cmd.Stdout = &out
+				if e = cmd.Start(); e == nil {
+					e = cmd.Cmd.Wait()
+				}
+				if e != nil || !strings.Contains(out.String(), "\"credential_matches\": 0") {
 					t.Fatal("Agent Box audit failed", e)
 				}
-				t.Logf("Agent Box %s", out)
+				t.Logf("Agent Box %s", out.String())
 			}
 		})
 	}
