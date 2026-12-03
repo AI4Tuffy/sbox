@@ -66,9 +66,43 @@ Chrome 的布局偏移归因定位到日志从 500 行滚动切换时新插入�
 
 ## 发布前整体验收
 
-在完整的 daemon、Guest、代理、浏览器验收流程中，用相同的流量再次测出了 56.725055 FPS、最长 80 ms 的长任务和 CLS 0。命令预览仍会提交大量不可见文本。保留 500 行数据，按可见行数和少量预渲染行切片提交到 DOM，并复用已解析的 Markdown 段落。复验发出 1,420 行日志、568 token 和 8 次遥测，持续 7.004 秒，录得 60.002606 FPS、最长帧间距 16.8 ms、0 次长任务和 CLS 0。两次运行均使用软件 WebGL。随后两次整体验收分别测得 60.002280 和 60.003187 FPS，均为 0 次长任务、CLS 0。八张状态截图和实际 daemon 截图取自最后一轮。真实 daemon 还通过 Chromium 浏览了 129 条 Pi 格式会话测试记录，跨两页保持父子联系。[优化前](evidence/measurements-before-windowing.json) · [首次复验](evidence/measurements-run-2.json) · [第二次复验](evidence/measurements-run-3.json) · [发布版本](evidence/measurements.json)
+在完整的 daemon、Guest、代理、浏览器验收流程中，用相同的流量再次测出了 56.725055 FPS、最长 80 ms 的长任务和 CLS 0。命令预览仍会提交大量不可见文本。保留 500 行数据，按可见行数和少量预渲染行切片提交到 DOM，并复用已解析的 Markdown 段落。复验发出 1,420 行日志、568 token 和 8 次遥测，持续 7.004 秒，录得 60.002606 FPS、最长帧间距 16.8 ms、0 次长任务和 CLS 0。两次运行均使用软件 WebGL。随后两次整体验收分别测得 60.002280 和 60.003187 FPS，均为 0 次长任务、CLS 0。本目录的八张状态截图和实际 daemon 截图已随最新发布验收刷新。真实 daemon 还通过 Chromium 浏览了 129 条 Pi 格式会话测试记录，跨两页保持父子联系。[优化前](evidence/measurements-before-windowing.json) · [首次复验](evidence/measurements-run-2.json) · [第二次复验](evidence/measurements-run-3.json) · [发布版本](evidence/measurements.json)
 
 ## 未实测范围
 
 - 实际 daemon 检查覆盖认证、任务元数据、持久化、事件接收和终端故障状态。真实节点的终端、三元恢复、真实模型与网络切换的效果仍以宿主机验收为准。
 - 八组截图中的持续输出、资源值、终端字节、回滚和预算事件由验收服务生成。截图可证明工作台在该负载下的表现。
+
+## 大历史浏览器复验
+
+Chromium 158.0.8127.0 在 1440×900 下加载 8,192 条原生记录和 512 个关联快照，共 64 个 128 条记录的页面。分页耗时是 Playwright 点击到页面滚动范围更新的时间，包含浏览器自动化等待。基线是 `0aa680f` 的生产包。
+
+| 指标 | 基线 | 更新后 |
+|---|---:|---:|
+| 全部加载后挂载的时间轴行 | 8,192 | 22 |
+| 分页和滚动期间的挂载行峰值 | 8,192 | 28 |
+| 分页动作中位数 | 233.20 ms | 138.48 ms |
+| 分页动作 P95 | 321.92 ms | 165.20 ms |
+
+同一浏览器测试通过失败页重试、异步切换任务、迟到的恢复响应隔离、键盘焦点、快照选择器虚拟化，以及快照链接的前进、后退与刷新。打开快照链接只定位条目，恢复动作由用户显式执行。8,192 条会话记录从页面打开到显示尾部耗时 2,471.04 ms，首尾各挂载 19 行。切到时间轴期间抵达的消息在返回会话后可查看，`Latest` 将焦点交还会话区域。
+
+八状态回归和 Canvas 后备通过。开发中一轮测得 59.860610 FPS、0 个长任务、CLS 0.00，出现一次 33.3 ms 帧间距。最终发布轮为 60.003187 FPS，最大帧间距 16.8 ms，0 个长任务，CLS 0。前端生产构建和类型检查通过。[基线](../verification/history-baseline.json)、[发布版本](../verification/history-updated.json) 和 [早期掉帧样本](../verification/browser-intermediate.json) 保留供复核。
+
+```bash
+scratch=$(mktemp -d /tmp/sbox-history-workbench.XXXXXX)
+npm --prefix web run typecheck
+npm --prefix web run build -- --outDir "$scratch/dist"
+SBOX_CHROMIUM=/path/to/chromium SBOX_HISTORY_DIST="$scratch/dist" \
+SBOX_HISTORY_OUTPUT="$scratch" node web/scripts/history-verify.mjs
+SBOX_CHROMIUM=/path/to/chromium SBOX_VERIFY_DIST="$scratch/dist" \
+SBOX_EVIDENCE_DIR="$scratch/regression" npm --prefix web run verify
+```
+
+使用 `SBOX_HISTORY_BASELINE=1` 和基线产物路径可生成基线测量。
+
+分页协议另用 Chromium 验证了 4 MiB UTF-8 暂存边界。队列在连续收下第 21 条多字节事件后触发背压，随后按已提交前缀回放。短页携带 `X-Sbox-Has-More: true` 时继续读取，4,500,144 字节的大事件单独回放，128 条的末页以 `false` 停止。恢复 WebSocket 后实时事件继续显示。缺少该头的旧分页协议由八状态验收中的 2,048 条暂存测试覆盖。
+
+```bash
+SBOX_CHROMIUM=/path/to/chromium SBOX_VERIFY_DIST="$scratch/dist" \
+SBOX_REPLAY_OUTPUT="$scratch" node web/scripts/replay-verify.mjs
+```

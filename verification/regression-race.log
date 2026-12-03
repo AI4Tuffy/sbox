@@ -1,0 +1,6 @@
+ok  	sbox/cmd/sbox-mcp	1.089s
+ok  	sbox/internal/control	1.259s
+ok  	sbox/internal/state	2.059s
+ok  	sbox/internal/egress	1.098s
+ok  	sbox/internal/runtime	1.106s
+ok  	sbox/internal/proxy	1.950s

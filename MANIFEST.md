@@ -16,3 +16,8 @@
 - [ ] 物理 GPU 长时间端到端实测，当前 Chromium 使用软件 WebGL。
 - [x] 原生 Pi 会话树按父 ID 和游标分页浏览。恢复后的会话使用原生 clone 获得独立身份。已验证真实 Pi 的 switch、clone 和 fork 序列。
 - [ ] 未建立快照的会话条目的三元回滚。现有可恢复点是已保存快照，未保存 guest RAM 的历史条目缺少对应内存映像。
+
+- [x] 真实 Pi、受控 TLS 上游、REST、Supervisor、SQLite 与命名空间 Guest 联调。覆盖用户 Interrupt 和预算 429 两条回收路径。
+- [x] 多节点恢复失败回退测试；浏览器注销持久化及 WebSocket 回收；MCP 并发打断和取消。
+- [x] 8,192 条会话记录、512 个快照、大帧背压、短页与单条超大事件回放检查。
+- [x] 同机 SQLite 事件持久化基准、Go 漏洞数据库检查与 npm 依赖审计。见 [云端验收](verification/CLOUD.md)。

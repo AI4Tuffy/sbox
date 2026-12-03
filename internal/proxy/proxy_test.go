@@ -55,3 +55,113 @@ func TestStreamBudgetPrefixAndCredentialBoundary(t *testing.T) {
 	}
 	t.Logf("budget=$%.2f upstream_calls=%d accounted=$%.3f next_http=%d pauses=%d", v.Budget, calls, v.Spent, code, pauses)
 }
+
+func TestReceiptsSurviveFragmentationAndAmbiguity(t *testing.T) {
+	tariff := Tariff{Model: "fixture", MaxInput: 10, Input: 3, Output: 5, Cached: 1, CacheWrite: 4}
+	tests := []struct {
+		name, path, stream string
+		want               int64
+	}{
+		{"multiline-openai", "/v1/chat/completions", "\ufeff: ping\r\ndata: {\"usage\":\r\ndata: {\"prompt_tokens\":5,\"completion_tokens\":2,\"prompt_tokens_details\":{\"cached_tokens\":2}}}\r\n\r\ndata: [DONE]\r\n\r\n", 21},
+		{"messages-delta", "/v1/messages", "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":2,\"output_tokens\":0}}}\r\rdata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":3}}\r\rdata: {\"type\":\"message_stop\"}\r\r", 21},
+		{"missing-final-usage", "/v1/messages", "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\ndata: {\"type\":\"message_stop\"}\n\n", 65},
+		{"missing-done", "/v1/chat/completions", "data: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\n", 65},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := state.Open(filepath.Join(t.TempDir(), "db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if err = db.Create(state.Task{ID: "t", Budget: 1, State: "RUNNING"}); err != nil {
+				t.Fatal(err)
+			}
+			up := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				for _, b := range []byte(tc.stream) {
+					w.Write([]byte{b})
+					w.(http.Flusher).Flush()
+				}
+			}))
+			defer up.Close()
+			h := Handler{Store: db, Task: "t", Token: "temporary", Config: Config{Origin: up.URL, Key: "fixture-key", Tariff: tariff}, Pause: func() { t.Error("unexpected pause") }, Client: up.Client()}
+			r := httptest.NewRequest("POST", tc.path, strings.NewReader(`{"model":"fixture","max_tokens":5,"stream":true,"stream_options":{"include_usage":true}}`))
+			r.Header.Set("Authorization", "Bearer temporary")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			v, err := db.Get("t")
+			if err != nil || w.Code != 200 || w.Body.String() != tc.stream || v.Held != 0 || v.Spent != float64(tc.want)/1e9 {
+				t.Fatalf("status=%d spent=%v held=%v %v", w.Code, v.Spent, v.Held, err)
+			}
+			events, err := db.Events("t", 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			estimated := events[len(events)-1].Kind == "billing.estimated"
+			if estimated != (tc.want == 65) {
+				t.Fatal("receipt classification", estimated, tc.want)
+			}
+
+		})
+	}
+}
+func TestReceiptLimitsAndInactiveAdmission(t *testing.T) {
+	p := Tariff{Input: 5, Cached: 1, CacheWrite: 4, Output: 3}
+	for _, data := range []string{`{"usage":{"prompt_tokens":2,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":3}}}`, `{"usage":{"prompt_tokens":9223372036854775807,"completion_tokens":1}}`, `{"usage":{"prompt_tokens":1,"completion_tokens":-1}}`} {
+		m := meter{}
+		if err := m.observe([]byte(data), p, false); err == nil {
+			t.Fatal("invalid receipt accepted")
+		}
+	}
+	db, err := state.Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err = db.Create(state.Task{ID: "t", State: "IDLE", Budget: 1}); err != nil {
+		t.Fatal(err)
+	}
+	h := Handler{Store: db, Task: "t", Token: "fixture", Config: Config{Origin: "https://example.invalid", Key: "fixture", Tariff: Tariff{Model: "m", MaxInput: 1, Input: 1, Cached: 1, CacheWrite: 1, Output: 1}}, Pause: func() { t.Fatal("inactive task was paused") }}
+	r := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"m","max_tokens":1}`))
+	r.Header.Set("x-api-key", "fixture")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != 409 {
+		t.Fatal(w.Code)
+	}
+}
+
+func TestOverCeilingReceiptRecordsDiscrepancyWithoutOverflow(t *testing.T) {
+	up := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"usage":{"input_tokens":1,"output_tokens":9007199254740991}}`)
+	}))
+	defer up.Close()
+	db, err := state.Open(filepath.Join(t.TempDir(), "billing"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err = db.Create(state.Task{ID: "t", Budget: 0.05, State: "RUNNING"}); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	h := Handler{Store: db, Task: "t", Token: "t", Config: Config{Origin: up.URL, Key: "fixture", Tariff: Tariff{Model: "m", MaxInput: 2, Input: 1, Output: 1, Cached: 1, CacheWrite: 1}}, Pause: func() { calls++ }, Client: up.Client()}
+	r := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"m","max_tokens":1}`))
+	r.Header.Set("x-api-key", "t")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	v, err := db.Get("t")
+	if err != nil || w.Code != 429 || calls != 1 || v.Held != 0 || v.Spent != 0.000000003 {
+		t.Fatal(w.Code, calls, v, err)
+	}
+	events, err := db.Events("t", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := events[len(events)-1]
+	if record.Kind != "billing.estimated" || !strings.Contains(string(record.Data), "9007199254740992") {
+		t.Fatal(string(record.Data))
+	}
+}

@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -36,7 +38,7 @@ func def(name, desc string, fields ...field) tool {
 	for _, f := range fields {
 		v := map[string]any{"type": f.typ}
 		if f.name == "nodes" {
-			v["items"] = map[string]any{"type": "object", "properties": map[string]any{"name": map[string]string{"type": "string"}, "level": map[string]any{"enum": []string{"L1", "L2", "L3"}}}, "required": []string{"name", "level"}}
+			v["items"] = map[string]any{"type": "object", "properties": map[string]any{"source_read_only": map[string]string{"type": "boolean"}, "name": map[string]string{"type": "string"}, "level": map[string]any{"enum": []string{"L1", "L2", "L3"}}}, "required": []string{"name", "level"}}
 		}
 		p[f.name] = v
 		if f.required {
@@ -59,7 +61,7 @@ type rpc struct {
 
 var segment = regexp.MustCompile(`^[A-Za-z0-9_-]{1,80}$`)
 
-func call(base, token, name string, in map[string]any) (any, error) {
+func call(ctx context.Context, base, token, name string, in map[string]any) (any, error) {
 	method, path := "POST", "/tasks"
 	id, _ := in["task_id"].(string)
 	delete(in, "task_id")
@@ -113,7 +115,7 @@ func call(base, token, name string, in map[string]any) (any, error) {
 	if e != nil {
 		return nil, e
 	}
-	r, e := http.NewRequest(method, strings.TrimRight(base, "/")+"/api/v1"+path, bytes.NewReader(b))
+	r, e := http.NewRequestWithContext(ctx, method, strings.TrimRight(base, "/")+"/api/v1"+path, bytes.NewReader(b))
 	if e != nil {
 		return nil, e
 	}
@@ -142,6 +144,28 @@ func serve(in io.Reader, out io.Writer, base, token string) error {
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 4096), 2<<20)
 	encoder := json.NewEncoder(out)
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	var writes, activeMu sync.Mutex
+	var writeErr error
+	var workers sync.WaitGroup
+	active := make(map[string]context.CancelFunc)
+	respond := func(id json.RawMessage, result any, code int, msg string) {
+		frame := map[string]any{"jsonrpc": "2.0", "id": id}
+		if code != 0 {
+			frame["error"] = map[string]any{"code": code, "message": msg}
+		} else {
+			frame["result"] = result
+		}
+		writes.Lock()
+		defer writes.Unlock()
+		if writeErr == nil {
+			writeErr = encoder.Encode(frame)
+			if writeErr != nil {
+				stop()
+			}
+		}
+	}
 	for scanner.Scan() {
 		var r rpc
 		err := json.Unmarshal(scanner.Bytes(), &r)
@@ -153,6 +177,16 @@ func serve(in io.Reader, out io.Writer, base, token string) error {
 		} else if r.JSONRPC != "2.0" || r.Method == "" {
 			code, msg = -32600, "invalid request"
 		} else if len(r.ID) == 0 {
+			if r.Method == "notifications/cancelled" {
+				var note struct{ RequestID json.RawMessage }
+				if json.Unmarshal(r.Params, &note) == nil {
+					activeMu.Lock()
+					if cancel := active[string(note.RequestID)]; cancel != nil {
+						cancel()
+					}
+					activeMu.Unlock()
+				}
+			}
 			continue
 		} else {
 			switch r.Method {
@@ -178,26 +212,52 @@ func serve(in io.Reader, out io.Writer, base, token string) error {
 				if e := json.Unmarshal(r.Params, &p); e != nil {
 					code, msg = -32602, e.Error()
 				} else {
-					result, err = call(base, token, p.Name, p.Arguments)
-					if err != nil {
-						code, msg = -32602, err.Error()
+					key := string(r.ID)
+					activeMu.Lock()
+					_, duplicate := active[key]
+					limit := 16
+					if p.Name == "task_interrupt" {
+						limit += 2
 					}
+					if duplicate || len(active) >= limit {
+						activeMu.Unlock()
+						code, msg = -32600, "duplicate active request ID"
+						if !duplicate {
+							code, msg = -32000, "too many active requests"
+						}
+						break
+					}
+					life, cancel := context.WithCancel(ctx)
+					active[key] = cancel
+					activeMu.Unlock()
+					workers.Go(func() {
+						defer cancel()
+						value, err := call(life, base, token, p.Name, p.Arguments)
+						status, text := 0, ""
+						if err != nil {
+							status, text = -32602, err.Error()
+						}
+						if life.Err() != nil {
+							status, text = -32800, "request cancelled"
+						}
+						activeMu.Lock()
+						delete(active, key)
+						activeMu.Unlock()
+						respond(r.ID, value, status, text)
+					})
+					continue
 				}
 			default:
 				code, msg = -32601, "method not found"
 			}
 		}
-		frame := map[string]any{"jsonrpc": "2.0", "id": r.ID}
-		if code != 0 {
-			frame["error"] = map[string]any{"code": code, "message": msg}
-		} else {
-			frame["result"] = result
-		}
-		if e := encoder.Encode(frame); e != nil {
-			return e
-		}
+		respond(r.ID, result, code, msg)
 	}
-	return scanner.Err()
+	if scanner.Err() != nil {
+		stop()
+	}
+	workers.Wait()
+	return errors.Join(scanner.Err(), writeErr)
 }
 func main() {
 	base := os.Getenv("SBOX_URL")

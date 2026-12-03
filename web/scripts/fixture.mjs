@@ -13,7 +13,7 @@ export async function serveFixture(dist) {
   const events = []
   const snapshots = []
   const log = Buffer.from(Array.from({ length: 1200 }, (_, index) => `line ${String(index).padStart(4, '0')} task output for byte range verification\n`).join(''))
-  const counts = { terminal: 0, interrupt: 0, restore: 0, patch: 0, log: [], sent: 0, saturated: 0, replay: [] }
+  const counts = { terminal: 0, interrupt: 0, restore: 0, patch: 0, log: [], sent: 0, saturated: 0, replay: [], replayPages: [] }
   let task
   let loadTimer
   let sequence = 0
@@ -21,6 +21,7 @@ export async function serveFixture(dist) {
   let activeMessage = false
   let loadNumber = 0
   let rejectStream = false
+  let bytePaging = false
   const send = (socket, value) => {
     if (socket.readyState === 1) socket.send(JSON.stringify(value))
   }
@@ -87,7 +88,22 @@ export async function serveFixture(dist) {
       if (resource === '/events') {
         const cursor = Number(url.searchParams.get('since_seq'))
         counts.replay.push(cursor)
-        json(response, 200, events.filter(({ seq }) => seq > cursor).slice(0, 128))
+        const remaining = events.filter(({ seq }) => seq > cursor)
+        if (!bytePaging) {
+          json(response, 200, remaining.slice(0, 128))
+          return
+        }
+        const entries = []
+        let size = 2
+        for (const entry of remaining.slice(0, 128)) {
+          const addition = Buffer.byteLength(JSON.stringify(entry)) + (entries.length ? 1 : 0)
+          if (entries.length && size + addition > 512 * 1024) break
+          size += addition
+          entries.push(entry)
+        }
+        const hasMore = remaining.length > entries.length
+        counts.replayPages.push({ cursor, count: entries.length, bytes: size, hasMore })
+        json(response, 200, entries, { 'X-Sbox-Has-More': String(hasMore) })
         return
       }
       if (resource === '/terminal') { json(response, 409, { error: 'Terminal requires a WebSocket connection' }); return }
@@ -182,6 +198,17 @@ export async function serveFixture(dist) {
       const start = sequence
       rejectStream = true
       for (let index = 0; index < count; index++) event('message', { role: index % 2 ? 'user' : 'assistant', text: `Replay message ${index + 1}` })
+      return { start, end: sequence }
+    },
+    byteBacklog() {
+      const start = sequence
+      bytePaging = true
+      rejectStream = true
+      for (let index = 0; index < 26; index++) {
+        event('message', { text: 'Byte replay entry ' + index, padding: index % 2 ? '界'.repeat(66_000) : '🧪'.repeat(49_500) })
+      }
+      event('message', { text: 'Oversize replay entry', padding: 'x'.repeat(4_500_000) })
+      for (let index = 0; index < 128; index++) event('message', { text: 'Replay tail entry ' + index })
       return { start, end: sequence }
     },
     startLoad() {

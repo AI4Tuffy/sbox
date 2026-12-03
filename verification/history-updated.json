@@ -1,0 +1,34 @@
+{
+  "browser": "158.0.8127.0",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "nativeEntries": 8192,
+  "snapshots": 512,
+  "pages": 64,
+  "finalMounted": 22,
+  "maximumRows": 28,
+  "scrollHeight": 327680,
+  "measuredPageActions": 62,
+  "session": {
+    "entries": 8192,
+    "replayElapsedMs": 2471.0363670000006,
+    "mountedAtHead": 19,
+    "mountedAtTail": 19
+  },
+  "medianPageActionMs": 138.47598800000014,
+  "p95PageActionMs": 165.1965570000002,
+  "checks": [
+    "retry cursor",
+    "DOM bound",
+    "keyboard focus",
+    "tab retention",
+    "deep link",
+    "back navigation",
+    "reload restoration",
+    "bounded snapshot picker",
+    "stale request isolation",
+    "unknown task"
+  ]
+}

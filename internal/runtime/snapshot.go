@@ -27,6 +27,12 @@ func snapshotLock(nodes []*Node) ([]*Node, snapshotManifest, error) {
 		if n == nil || n.spec.Level != "L2" || n.vm == nil {
 			return nil, snapshotManifest{}, unavailable("VM-memory snapshots require Cloud Hypervisor")
 		}
+		n.stateMu.Lock()
+		unavailableNode := n.stopping || n.err != nil
+		n.stateMu.Unlock()
+		if unavailableNode {
+			return nil, snapshotManifest{}, errors.New("snapshot node is no longer active")
+		}
 		if n.spec.TaskID != nodes[0].spec.TaskID || n.spec.Workspace != nodes[0].spec.Workspace {
 			return nil, snapshotManifest{}, errors.New("snapshot nodes must share a task workspace")
 		}
@@ -53,16 +59,24 @@ func unlockSnapshot(nodes []*Node) {
 
 func (m *Manager) freezeAgent(ctx context.Context, task string) (func() error, error) {
 	group := filepath.Join(m.cfg.AgentCgroup, key(task, "agent"))
-	flag := filepath.Join(group, "cgroup.freeze")
-	if _, err := os.Stat(flag); errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(group); errors.Is(err, os.ErrNotExist) {
 		return func() error { return nil }, nil
 	} else if err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(flag, []byte("1"), 0); err != nil {
+	flag := filepath.Join(group, "cgroup.freeze")
+	writeFlag := func(value string) error {
+		file, err := os.OpenFile(flag, os.O_WRONLY, 0)
+		if err != nil {
+			return err
+		}
+		_, err = file.WriteString(value)
+		return errors.Join(err, file.Close())
+	}
+	if err := writeFlag("1"); err != nil {
 		return nil, err
 	}
-	thaw := func() error { return os.WriteFile(flag, []byte("0"), 0) }
+	thaw := func() error { return writeFlag("0") }
 	ticker := time.NewTicker(2 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -85,22 +99,27 @@ func fileURL(path string) string { return (&url.URL{Scheme: "file", Path: path})
 
 func (m *Manager) detachFilesystem(ctx context.Context, v *virtualMachine) error {
 	if _, err := v.node.request(ctx, request{Op: "unmount"}); err != nil {
+		var reply guestFailure
+		if errors.As(err, &reply) {
+			return err
+		}
+		// A lost acknowledgement does not tell us whether the guest unmounted.
+		return errors.Join(err, v.remountAfterFailure())
+	}
+	if !v.expectFilesystemExit(true) {
+		err := errors.New("filesystem server disappeared during detach")
+		v.node.fail(err)
 		return err
 	}
-	v.node.stateMu.Lock()
-	v.fsState.expected = true
-	v.node.stateMu.Unlock()
 	if err := v.api(ctx, "vm.remove-device", map[string]any{"id": "workspace"}); err != nil {
-		v.node.stateMu.Lock()
-		v.fsState.expected = false
-		v.node.stateMu.Unlock()
-		recovery, end := context.WithTimeout(context.Background(), 2*time.Second)
-		defer end()
-		if _, remountErr := v.node.request(recovery, request{Op: "remount"}); remountErr != nil {
-			v.node.fail(remountErr)
-			return errors.Join(err, remountErr)
+		var reply *vmAPIError
+		if !errors.As(err, &reply) {
+			// An unacknowledged hot-unplug could still occur after a remount.
+			v.node.fail(err)
+			return err
 		}
-		return err
+		v.expectFilesystemExit(false)
+		return errors.Join(err, v.remountAfterFailure())
 	}
 	select {
 	case <-v.fsState.done:
@@ -111,8 +130,18 @@ func (m *Manager) detachFilesystem(ctx context.Context, v *virtualMachine) error
 	}
 }
 
+func (v *virtualMachine) remountAfterFailure() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := v.node.request(ctx, request{Op: "remount"})
+	if err != nil {
+		v.node.fail(err)
+	}
+	return err
+}
+
 func (m *Manager) attachFilesystem(ctx context.Context, v *virtualMachine) error {
-	if err := m.startFilesystem(ctx, v); err != nil {
+	if err := m.startFilesystem(ctx, v, true); err != nil {
 		return err
 	}
 	if err := v.api(ctx, "vm.add-fs", map[string]any{"id": "workspace", "tag": "workspace", "socket": v.fsSocket, "num_queues": 1, "queue_size": 128}); err != nil {
@@ -121,10 +150,12 @@ func (m *Manager) attachFilesystem(ctx context.Context, v *virtualMachine) error
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if _, err := v.node.request(ctx, request{Op: "remount"}); err == nil {
+		if _, err := v.node.request(ctx, request{Op: "remount"}); err == nil && v.expectFilesystemExit(false) {
 			return nil
 		}
 		select {
+		case <-v.fsState.done:
+			return errors.New("filesystem server exited during remount")
 		case <-ctx.Done():
 			return fmt.Errorf("workspace did not remount: %w", ctx.Err())
 		case <-ticker.C:
@@ -137,17 +168,32 @@ func (m *Manager) snapshotVM(ctx context.Context, n *Node, path string) (err err
 		return err
 	}
 	if err := n.vm.api(ctx, "vm.pause", nil); err != nil {
+		var reply *vmAPIError
+		if errors.As(err, &reply) {
+			return err
+		}
+		return errors.Join(err, n.resumeAfterSnapshot())
+	}
+	defer func() { err = errors.Join(err, n.resumeAfterSnapshot()) }()
+	return n.vm.api(ctx, "vm.snapshot", map[string]any{"destination_url": fileURL(path)})
+}
+
+func (n *Node) resumeAfterSnapshot() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err := n.vm.api(ctx, "vm.resume", nil)
+	if err == nil {
+		return nil
+	}
+	// A resumed guest can answer even if the VMM acknowledgement was lost.
+	probe, endProbe := context.WithTimeout(context.Background(), time.Second)
+	defer endProbe()
+	if heartbeat := n.awaitGuest(probe); heartbeat != nil {
+		err = errors.Join(err, heartbeat)
+		n.fail(err)
 		return err
 	}
-	defer func() {
-		recovery, end := context.WithTimeout(context.Background(), 3*time.Second)
-		defer end()
-		if resumeErr := n.vm.api(recovery, "vm.resume", nil); resumeErr != nil {
-			n.fail(resumeErr)
-			err = errors.Join(err, resumeErr)
-		}
-	}()
-	return n.vm.api(ctx, "vm.snapshot", map[string]any{"destination_url": fileURL(path)})
+	return nil
 }
 
 func cloneWorkspace(ctx context.Context, src, dest string) error {
@@ -185,7 +231,11 @@ func (m *Manager) Snapshot(ctx context.Context, nodes []*Node, destination strin
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, thaw()) }()
+	defer func() {
+		if thaw != nil {
+			err = errors.Join(err, thaw())
+		}
+	}()
 	staging, err := os.MkdirTemp(filepath.Dir(destination), ".snapshot-")
 	if err != nil {
 		return err
@@ -229,21 +279,30 @@ func (m *Manager) Snapshot(ctx context.Context, nodes []*Node, destination strin
 	if err := os.WriteFile(filepath.Join(staging, "manifest.json"), data, 0600); err != nil {
 		return err
 	}
-	if err := m.reattach(ctx, detached); err != nil {
-		detached = nil
+	// Reattach with a fresh deadline even if the operation context expired
+	// after the last capture acknowledgement.
+	recovery, end := context.WithTimeout(context.Background(), 5*time.Second)
+	defer end()
+	reattachErr := m.reattach(recovery, detached)
+	detached = nil
+	if err := errors.Join(ctx.Err(), reattachErr); err != nil {
 		return err
 	}
-	detached = nil
+	if err := thaw(); err != nil {
+		return err
+	}
+	thaw = nil
 	return os.Rename(staging, destination)
 }
 
 func (m *Manager) restoreVM(ctx context.Context, n *Node, path string) error {
-	if err := n.vm.api(ctx, "vm.delete", nil); err != nil {
-		var apiErr *vmAPIError
-		if !errors.As(err, &apiErr) || apiErr.code != 404 {
-			return err
-		}
+	if err := n.vm.delete(ctx); err != nil {
+		return err
 	}
+	return loadVM(ctx, n, path)
+}
+
+func loadVM(ctx context.Context, n *Node, path string) error {
 	if err := n.vm.api(ctx, "vm.restore", map[string]any{"source_url": fileURL(path)}); err != nil {
 		return err
 	}
@@ -280,10 +339,48 @@ func undoEntries(from, to string, moved []string) error {
 	return result
 }
 
+type restoreWorkspace struct {
+	workspace, stage, old, next string
+	removed, installed          []string
+}
+
+func (w *restoreWorkspace) place() (err error) {
+	w.removed, err = moveDirectoryEntries(w.workspace, w.old, filepath.Base(w.stage))
+	if err != nil {
+		return err
+	}
+	w.installed, err = moveDirectoryEntries(w.next, w.workspace, "")
+	return err
+}
+
+func (w *restoreWorkspace) rollback() error {
+	if err := undoEntries(w.workspace, w.next, w.installed); err != nil {
+		return err
+	}
+	return undoEntries(w.old, w.workspace, w.removed)
+}
+
+type committedRestoreError struct{ err error }
+
+func (e *committedRestoreError) Error() string {
+	return fmt.Sprintf("restore committed, cleanup incomplete: %v", e.err)
+}
+func (e *committedRestoreError) Unwrap() error { return e.err }
+
+// RestoreCommitted reports whether a restore committed before a subsequent cleanup error.
+func RestoreCommitted(err error) bool {
+	var committed *committedRestoreError
+	return errors.As(err, &committed)
+}
+
 func (m *Manager) Restore(ctx context.Context, nodes []*Node, source string) error {
 	return m.RestoreWithSession(ctx, nodes, source, nil)
 }
-func (m *Manager) RestoreWithSession(ctx context.Context, nodes []*Node, source string, switchSession func() error) (err error) {
+
+// RestoreWithSession reattaches all restored nodes before invoking commitSession.
+// The callback returns nil only after the agent session and its metadata commit.
+// A later cleanup error carries the committed result via RestoreCommitted.
+func (m *Manager) RestoreWithSession(ctx context.Context, nodes []*Node, source string, commitSession func() error) (err error) {
 	if !filepath.IsAbs(source) {
 		return errors.New("snapshot source must be absolute")
 	}
@@ -292,28 +389,25 @@ func (m *Manager) RestoreWithSession(ctx context.Context, nodes []*Node, source 
 		return err
 	}
 	defer unlockSnapshot(nodes)
-	data, err := os.ReadFile(filepath.Join(source, "manifest.json"))
-	if err != nil {
+	if err := validateRestoreSource(source, expect); err != nil {
 		return err
 	}
-	var saved snapshotManifest
-	if err := json.Unmarshal(data, &saved); err != nil {
-		return err
-	}
-	if saved.TaskID != expect.TaskID || !slices.Equal(saved.Nodes, expect.Nodes) {
-		return errors.New("snapshot belongs to a different task or node topology")
-	}
-	for _, n := range nodes {
-		if err := requireFile(filepath.Join(source, n.id), os.ModeDir); err != nil {
-			return err
+	committed := false
+	defer func() {
+		if committed && err != nil {
+			err = &committedRestoreError{err}
 		}
-	}
-	workspace := nodes[0].spec.Workspace
+	}()
 	thaw, err := m.freezeAgent(ctx, expect.TaskID)
 	if err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, thaw()) }()
+	defer func() {
+		if thaw != nil {
+			err = errors.Join(err, thaw())
+		}
+	}()
+	workspace := nodes[0].spec.Workspace
 	staging, err := os.MkdirTemp(workspace, ".restore-")
 	if err != nil {
 		return err
@@ -322,30 +416,28 @@ func (m *Manager) RestoreWithSession(ctx context.Context, nodes []*Node, source 
 	if err != nil {
 		return errors.Join(err, os.Remove(staging))
 	}
-	old, next := filepath.Join(staging, "old"), filepath.Join(staging, "next")
+	files := restoreWorkspace{workspace: workspace, stage: staging, old: filepath.Join(staging, "old"), next: filepath.Join(staging, "next")}
 	var detached, modified []*Node
-	var removed, installed []string
-	commit := false
 	defer func() {
-		recovery, end := context.WithTimeout(context.Background(), 10*time.Second)
-		defer end()
-		var rollbackErr error
-		if !commit {
-			rollbackErr = errors.Join(undoEntries(workspace, next, installed), undoEntries(old, workspace, removed))
-			for _, n := range modified {
-				if restoreErr := m.restoreVM(recovery, n, filepath.Join(rollback, n.id)); restoreErr != nil {
-					n.fail(restoreErr)
-					rollbackErr = errors.Join(rollbackErr, restoreErr)
-				}
+		if !committed {
+			recovery, end := context.WithTimeout(context.Background(), 10*time.Second)
+			defer end()
+			var rollbackErr error
+			if thaw == nil {
+				thaw, rollbackErr = m.freezeAgent(recovery, expect.TaskID)
 			}
-			rollbackErr = errors.Join(rollbackErr, m.reattach(recovery, detached))
+			if rollbackErr == nil {
+				rollbackErr = m.rollbackRestore(recovery, detached, modified, &files, rollback)
+			}
+			if rollbackErr != nil {
+				for _, n := range detached {
+					n.fail(rollbackErr)
+				}
+				err = errors.Join(err, fmt.Errorf("cannot roll back restore, retained %s and %s: %w", staging, rollback, rollbackErr))
+				return
+			}
 		}
-		if rollbackErr == nil {
-			err = errors.Join(err, os.RemoveAll(staging), os.RemoveAll(rollback))
-		}
-		if rollbackErr != nil {
-			err = errors.Join(err, fmt.Errorf("cannot roll back restore, retained %s and %s: %w", staging, rollback, rollbackErr))
-		}
+		err = errors.Join(err, os.RemoveAll(staging), os.RemoveAll(rollback))
 	}()
 	for _, n := range nodes {
 		if err := m.detachFilesystem(ctx, n.vm); err != nil {
@@ -353,10 +445,10 @@ func (m *Manager) RestoreWithSession(ctx context.Context, nodes []*Node, source 
 		}
 		detached = append(detached, n)
 	}
-	if err := os.Mkdir(old, 0700); err != nil {
+	if err := os.Mkdir(files.old, 0700); err != nil {
 		return err
 	}
-	if err := cloneWorkspace(ctx, filepath.Join(source, "workspace"), next); err != nil {
+	if err := cloneWorkspace(ctx, filepath.Join(source, "workspace"), files.next); err != nil {
 		return err
 	}
 	for _, n := range nodes {
@@ -364,12 +456,7 @@ func (m *Manager) RestoreWithSession(ctx context.Context, nodes []*Node, source 
 			return err
 		}
 	}
-	removed, err = moveDirectoryEntries(workspace, old, filepath.Base(staging))
-	if err != nil {
-		return err
-	}
-	installed, err = moveDirectoryEntries(next, workspace, "")
-	if err != nil {
+	if err := files.place(); err != nil {
 		return err
 	}
 	for _, n := range nodes {
@@ -378,24 +465,96 @@ func (m *Manager) RestoreWithSession(ctx context.Context, nodes []*Node, source 
 			return err
 		}
 	}
-	if switchSession != nil {
-		if err := thaw(); err != nil {
+	for _, n := range nodes {
+		if err := m.attachFilesystem(ctx, n.vm); err != nil {
 			return err
 		}
-		switchErr := switchSession()
-		freezeCtx, end := context.WithTimeout(context.Background(), 3*time.Second)
-		defer end()
-		thawAgain, freezeErr := m.freezeAgent(freezeCtx, expect.TaskID)
-		if freezeErr != nil {
-			return errors.Join(switchErr, freezeErr)
+	}
+	if commitSession != nil {
+		err := thaw()
+		thaw = nil
+		if err != nil {
+			return err
 		}
-		thaw = thawAgain
-		if switchErr != nil {
-			return switchErr
+		if err := commitSession(); err != nil {
+			return err
 		}
 	}
-	// Guest RAM and files are aligned at this point. A reattachment failure
-	// takes the affected node offline and preserves the restored checkpoint.
-	commit = true
-	return m.reattach(ctx, detached)
+	committed = true
+	return nil
+}
+
+func validateRestoreSource(source string, expected snapshotManifest) error {
+	if err := requireSnapshotEntry(source, os.ModeDir); err != nil {
+		return err
+	}
+	manifest := filepath.Join(source, "manifest.json")
+	if err := requireSnapshotEntry(manifest, 0); err != nil {
+		return err
+	}
+	data, err := os.ReadFile(manifest)
+	if err != nil {
+		return err
+	}
+	var saved snapshotManifest
+	if err := json.Unmarshal(data, &saved); err != nil {
+		return err
+	}
+	if saved.TaskID != expected.TaskID || !slices.Equal(saved.Nodes, expected.Nodes) {
+		return errors.New("snapshot belongs to a different task or node topology")
+	}
+	for _, name := range append([]string{"workspace"}, expected.Nodes...) {
+		if err := requireSnapshotEntry(filepath.Join(source, name), os.ModeDir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func requireSnapshotEntry(path string, mode os.FileMode) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode().Type() != mode {
+		return fmt.Errorf("invalid snapshot entry type: %s", filepath.Base(path))
+	}
+	return nil
+}
+
+func (m *Manager) rollbackRestore(ctx context.Context, detached, modified []*Node, files *restoreWorkspace, checkpoint string) error {
+	// Remove all target filesystem mounts before swapping the original tree back.
+	// An unconnected virtiofsd has no CHV frontend to close its listener.
+	var quiesceErr error
+	for _, n := range modified {
+		v := n.vm
+		v.expectFilesystemExit(true)
+		if err := errors.Join(v.delete(ctx), killGroup(ctx, v.fsGroup)); err != nil {
+			quiesceErr = errors.Join(quiesceErr, err)
+			continue
+		}
+		select {
+		case <-v.fsState.done:
+		case <-ctx.Done():
+			quiesceErr = errors.Join(quiesceErr, ctx.Err())
+		}
+	}
+	if quiesceErr != nil {
+		return quiesceErr
+	}
+	if err := files.rollback(); err != nil {
+		return err
+	}
+	var result error
+	var reattach []*Node
+	for _, n := range detached {
+		if slices.Contains(modified, n) {
+			if err := loadVM(ctx, n, filepath.Join(checkpoint, n.id)); err != nil {
+				result = errors.Join(result, err)
+				continue
+			}
+		}
+		reattach = append(reattach, n)
+	}
+	return errors.Join(result, m.reattach(ctx, reattach))
 }

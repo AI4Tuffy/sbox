@@ -33,8 +33,12 @@ if [[ $mode != --physical ]]; then
     run python3 cmd/sbox-guest/testdata/verify.py
     run scripts/verify-pi.py
     run scripts/verify-claude.py
+    run scripts/verify-cloud.py
     run python3 scripts/verify-daemon.py
     run npm --prefix web run verify
+    evidence=${SBOX_EVIDENCE_DIR:-web/evidence}
+    run env SBOX_REPLAY_OUTPUT="$evidence" SBOX_VERIFY_DIST="$PWD/web/dist" node web/scripts/replay-verify.mjs
+    run env SBOX_HISTORY_OUTPUT="$evidence" node web/scripts/history-verify.mjs
 fi
 if [[ $mode != --portable ]]; then
     run deploy/verify-physical.sh

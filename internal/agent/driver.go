@@ -14,8 +14,9 @@ import (
 )
 
 type Event struct {
-	Kind string
-	Data json.RawMessage
+	Kind                  string
+	Data                  json.RawMessage
+	TurnEnded, TurnFailed bool
 }
 type Driver interface {
 	Start() error
@@ -45,6 +46,8 @@ type reply struct {
 		Subtype string
 		Error   string
 	} `json:"response"`
+	Command string
+	IsError bool            `json:"is_error"`
 	Type    string          `json:"type"`
 	ID      string          `json:"id"`
 	Success bool            `json:"success"`
@@ -105,19 +108,17 @@ func (s *Session) Start() error {
 				continue
 			}
 			var data json.RawMessage
+			var ended, failed bool
 			if kind == "agent.raw" {
-				if !json.Valid(line) {
-					bad <- errors.New("agent emitted invalid NDJSON")
-					s.cmd.Process.Kill()
-					return
-				}
-				data = append(json.RawMessage(nil), line...)
 				var res reply
-				if e := json.Unmarshal(data, &res); e != nil {
+				if e := json.Unmarshal(line, &res); e != nil {
 					bad <- e
 					s.cmd.Process.Kill()
 					return
 				}
+				data = append(json.RawMessage(nil), line...)
+				ended = res.Type == "agent_end" || res.Type == "result"
+				failed = (res.Type == "result" && res.IsError) || (res.Type == "response" && res.Command == "prompt" && !res.Success)
 				if res.Type == "control_response" {
 					res.Type = "response"
 					res.ID = res.Response.ID
@@ -141,7 +142,7 @@ func (s *Session) Start() error {
 			} else {
 				data, _ = json.Marshal(map[string]string{"text": string(line)})
 			}
-			s.events <- Event{kind, data}
+			s.events <- Event{Kind: kind, Data: data, TurnEnded: ended, TurnFailed: failed}
 		}
 		if e := scanner.Err(); e != nil {
 			bad <- e

@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -127,24 +128,20 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("egress task=%s node=%s policy=%s method=%s domain=%q", p.Task, p.Node, policy, r.Method, host)
-	digest := sha256.Sum256([]byte(target.String()))
+	digest := sha256.Sum256([]byte("v2 " + target.String()))
 	name := filepath.Join(p.Dir, hex.EncodeToString(digest[:]))
-	if policy == "pull-only" {
-		if f, e := os.Open(name); e == nil {
-			defer f.Close()
-			st, e := f.Stat()
-			if e == nil && time.Since(st.ModTime()) < time.Hour {
-				if r.Method != "HEAD" {
-					io.Copy(w, f)
-				}
-				return
-			}
-		}
+	if policy == "pull-only" && !requiresRefresh(r.Header) && serveCached(w, r, name) {
+		return
 	}
 	req, e := http.NewRequestWithContext(r.Context(), r.Method, target.String(), nil)
 	if e != nil {
 		http.Error(w, "invalid target", 400)
 		return
+	}
+	for _, key := range []string{"Range", "If-Range", "If-None-Match", "If-Modified-Since", "If-Match", "If-Unmodified-Since"} {
+		if value := r.Header.Get(key); value != "" {
+			req.Header.Set(key, value)
+		}
 	}
 	res, e := p.client.Do(req)
 	if e != nil {
@@ -156,42 +153,41 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "registry redirect requires an explicit allowlisted URL", 403)
 		return
 	}
-	w.Header().Set("Content-Type", res.Header.Get("Content-Type"))
+	headers := representationHeaders(res.Header)
+	for key, values := range headers {
+		w.Header()[key] = values
+	}
+	if res.ContentLength >= 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(res.ContentLength, 10))
+	}
 	w.WriteHeader(res.StatusCode)
-	if r.Method == "HEAD" {
+	if r.Method == "HEAD" || res.StatusCode == http.StatusNotModified {
 		return
 	}
-	if policy != "pull-only" || res.StatusCode != 200 {
-		io.Copy(w, res.Body)
-		return
+	var body io.Reader = res.Body
+	var cache *cacheFill
+	until, ok := cacheExpiry(res.Header, time.Now())
+	if policy == "pull-only" && res.StatusCode == 200 && !ok {
+		p.mu.Lock()
+		os.Remove(name)
+		p.mu.Unlock()
 	}
-	// One private cache per node; bounded files, capacity, concurrency and age.
-	f, e := os.CreateTemp(p.Dir, "partial-")
-	if e != nil {
-		return
+	if policy == "pull-only" && ok && res.StatusCode == 200 && r.Header.Get("Range") == "" && !requestNoStore(r.Header) && res.ContentLength <= maxEntry {
+		cache = beginCache(p.Dir, headers, until)
+		if cache != nil {
+			defer cache.discard()
+			body = io.TeeReader(res.Body, cache)
+		}
 	}
-	defer os.Remove(f.Name())
-	defer f.Close()
-	n, e := io.Copy(io.MultiWriter(w, f), io.LimitReader(res.Body, 32<<20))
-	if e != nil {
-		return
+	written, err := io.Copy(w, body)
+	if err != nil || (res.ContentLength >= 0 && written != res.ContentLength) {
+		panic(http.ErrAbortHandler)
 	}
-	if n == 32<<20 {
-		io.Copy(w, res.Body)
-		return
-	}
-	if e = f.Close(); e != nil {
-		return
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if e = p.trim(128<<20 - n); e != nil {
-		return
-	}
-	if e = os.Rename(f.Name(), name); e != nil {
-		log.Printf("cache commit: %v", e)
+	if cache != nil {
+		cache.publish(p, name)
 	}
 }
+
 func (p *Proxy) trim(limit int64) error {
 	entries, e := os.ReadDir(p.Dir)
 	if e != nil {

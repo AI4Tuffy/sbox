@@ -1,0 +1,16 @@
+goos: linux
+goarch: amd64
+pkg: sbox/internal/state
+cpu: INTEL(R) XEON(R) PLATINUM 8573C
+BenchmarkPersistBurst/individual-9         	     120	   1522606 ns/op	     42120 events/s	   71697 B/op	    1987 allocs/op
+BenchmarkPersistBurst/individual-9         	     120	   1658098 ns/op	     38665 events/s	   70344 B/op	    1984 allocs/op
+BenchmarkPersistBurst/individual-9         	     120	   2015593 ns/op	     31801 events/s	   70717 B/op	    1985 allocs/op
+BenchmarkPersistBurst/individual-9         	     120	   1978491 ns/op	     32472 events/s	   70237 B/op	    1984 allocs/op
+BenchmarkPersistBurst/individual-9         	     120	   1797484 ns/op	     35718 events/s	   70220 B/op	    1984 allocs/op
+BenchmarkPersistBurst/batch64-9            	     120	    331341 ns/op	    197284 events/s	   22921 B/op	     662 allocs/op
+BenchmarkPersistBurst/batch64-9            	     120	    607498 ns/op	    106046 events/s	   22927 B/op	     662 allocs/op
+BenchmarkPersistBurst/batch64-9            	     120	    650991 ns/op	    101310 events/s	   22925 B/op	     662 allocs/op
+BenchmarkPersistBurst/batch64-9            	     120	   1196941 ns/op	     53703 events/s	   22920 B/op	     662 allocs/op
+BenchmarkPersistBurst/batch64-9            	     120	    420353 ns/op	    154608 events/s	   22920 B/op	     662 allocs/op
+PASS
+ok  	sbox/internal/state	1.607s

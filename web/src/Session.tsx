@@ -190,7 +190,9 @@ function ExecStatus({ block }: { block: Block }) {
 }
 
 export function Session({ feed, task, visible }: { feed: Feed; task: string; visible: boolean }) {
-  const ids = useStore(feed, (state) => state.ids)
+  const displayedIds = useRef(feed.getState().ids)
+  const ids = useStore(feed, (state) => visible ? state.ids : displayedIds.current)
+  useLayoutEffect(() => { if (visible) displayedIds.current = ids }, [ids, visible])
   const parent = useRef<HTMLDivElement>(null)
   const pinned = useRef(true)
   const position = useRef({ top: 0, height: 0 })
@@ -208,7 +210,8 @@ export function Session({ feed, task, visible }: { feed: Feed; task: string; vis
     element.scrollTop = element.scrollHeight
     position.current = { top: element.scrollTop, height: element.scrollHeight }
   }, [])
-  const getKey = useCallback((index: number) => ids[index] ?? index, [ids])
+  // Feed IDs only append, so the virtualizer can retain measured history as the tail grows.
+  const getKey = useCallback((index: number) => feed.getState().ids[index] ?? index, [feed])
   const virtual = useVirtualizer({
     count: ids.length,
     getScrollElement: () => parent.current,
@@ -233,7 +236,7 @@ export function Session({ feed, task, visible }: { feed: Feed; task: string; vis
   }
   const releaseLatch = () => updateLatch(false)
   return <div className="session-content">
-    <div className="session-scroll" aria-label="Session events" ref={parent} tabIndex={0}
+    <div className="session-scroll" role="region" aria-label="Session events" ref={parent} tabIndex={0}
       onScroll={reconcileScroll}
       onWheel={(event) => { if (event.deltaY < 0) releaseLatch() }}
       onKeyDown={(event) => { if (event.key === 'ArrowUp' || event.key === 'PageUp' || event.key === 'Home') releaseLatch() }}
@@ -248,6 +251,6 @@ export function Session({ feed, task, visible }: { feed: Feed; task: string; vis
         })}
       </div> : <div className="empty-state"><TerminalIcon size={25} /><h2>Session ready</h2><p>Send a prompt to start.</p></div>}
     </div>
-    {showLatest && ids.length > 0 && <button className="button latest" onClick={() => { updateLatch(true); scrollBottom() }}><ArrowDown size={14} /> Latest</button>}
+    {showLatest && ids.length > 0 && <button className="button latest" onClick={() => { updateLatch(true); scrollBottom(); parent.current?.focus({ preventScroll: true }) }}><ArrowDown size={14} /> Latest</button>}
   </div>
 }

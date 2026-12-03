@@ -1,11 +1,14 @@
 package state
 
 import (
+	"database/sql"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestReservationSurvivesCrashAndSerializesConcurrentRequests(t *testing.T) {
@@ -59,5 +62,146 @@ func TestReservationSurvivesCrashAndSerializesConcurrentRequests(t *testing.T) {
 	v, e := s.Get("one")
 	if e != nil || v.Held != 0 || v.Spent != .05 || v.State != "FAILED" {
 		t.Fatalf("%+v %v", v, e)
+	}
+}
+
+func TestBatchCommitsAndWakesOnce(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "events.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Create(Task{ID: "task"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec("CREATE TRIGGER invalid_event BEFORE INSERT ON events WHEN NEW.kind='reject' BEGIN SELECT RAISE(ABORT,'fixture error'); END;"); err != nil {
+		t.Fatal(err)
+	}
+	wake := s.Wait("task")
+	batch := []PendingEvent{{Kind: "agent.raw", Data: []byte(`{"text":"first"}`)}, {Kind: "reject", Data: []byte("null")}}
+	if err := s.AppendBatch("task", batch); err == nil {
+		t.Fatal("partial batch committed")
+	}
+	select {
+	case <-wake:
+		t.Fatal("partial transaction woke reader")
+	default:
+	}
+	batch[1].Kind = "agent.end"
+	if err := s.AppendBatch("task", batch); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-wake:
+	default:
+		t.Fatal("reader missed commit")
+	}
+	ev, err := s.Events("task", 0)
+	if err != nil || len(ev) != 3 || ev[1].Kind != "agent.raw" || ev[2].Kind != "agent.end" {
+		t.Fatal(ev, err)
+	}
+}
+
+func BenchmarkPersistBurst(b *testing.B) {
+	for _, name := range []string{"individual", "batch64"} {
+		b.Run(name, func(b *testing.B) {
+			s, err := Open(filepath.Join(b.TempDir(), "bench.db"))
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer s.Close()
+			if err = s.Create(Task{ID: "task"}); err != nil {
+				b.Fatal(err)
+			}
+			batch := make([]PendingEvent, 64)
+			for i := range batch {
+				batch[i] = PendingEvent{Kind: "agent.raw", Data: []byte(`{"type":"text_delta","delta":"token"}`)}
+			}
+			b.ResetTimer()
+			for range b.N {
+				if name == "individual" {
+					for _, ev := range batch {
+						if err := s.Append("task", ev.Kind, ev.Data); err != nil {
+							b.Fatal(err)
+						}
+					}
+				} else if err := s.AppendBatch("task", batch); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(b.N*len(batch))/b.Elapsed().Seconds(), "events/s")
+		})
+	}
+}
+
+func TestReplayPagesPreserveLargeEventsAndExactBoundary(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "replay.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err = s.Create(Task{ID: "task"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, size := range []int{300 << 10, 300 << 10, 600 << 10, 1, 1} {
+		data := strings.Repeat("a", size)
+		if err = s.Append("task", "message", data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var cursor int64
+	for i, want := range []int{2, 1, 1, 2} {
+		items, more, err := s.EventPage("task", cursor)
+		if err != nil || len(items) != want || more != (i != 3) {
+			t.Fatal(i, want, len(items), more, err)
+		}
+		for _, v := range items {
+			if v.Seq != cursor+1 {
+				t.Fatal("missing event")
+			}
+			cursor = v.Seq
+		}
+	}
+}
+
+func TestUpgradeExistingWALPreservesBillingAndSnapshot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "previous.db")
+	legacy, err := sql.Open("sqlite3", path+"?_journal_mode=WAL")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const schema = `CREATE TABLE tasks(id TEXT PRIMARY KEY,body BLOB NOT NULL);
+CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL REFERENCES tasks(id), kind TEXT NOT NULL, at TEXT NOT NULL, data BLOB NOT NULL);
+CREATE INDEX task_seq ON events(task,seq);
+CREATE TABLE snapshots(id TEXT PRIMARY KEY,task TEXT NOT NULL REFERENCES tasks(id),body BLOB NOT NULL);
+INSERT INTO tasks VALUES('legacy','{"id":"legacy","name":"Upgrade","state":"RUNNING","budget_usd":0.05,"spent_usd":0.02,"reserved_usd":0.01,"snapshot_id":"saved","nodes":[]}');
+INSERT INTO events VALUES(41,'legacy','user.prompt','2026-01-01','{"text":"keep me"}');
+INSERT INTO snapshots VALUES('saved','legacy','{"id":"saved","tag":"baseline"}');`
+	if _, err = legacy.Exec(schema); err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Close() // The old connection keeps a real WAL present during migration.
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err = s.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	v, err := s.Get("legacy")
+	if err != nil || v.Spent != .03 || v.Held != 0 || v.State != "FAILED" || v.Branch != "saved" {
+		t.Fatal(v, err)
+	}
+	ev, err := s.Events("legacy", 40)
+	if err != nil || len(ev) != 2 || ev[0].Seq != 41 || ev[1].Seq != 42 {
+		t.Fatal(ev, err)
+	}
+	ss, err := s.Snapshots("legacy")
+	if err != nil || len(ss) != 1 || ss[0].Tag != "baseline" {
+		t.Fatal(ss, err)
+	}
+	if err = s.RevokeSession("fixture", time.Now().Add(time.Hour).Unix()); err != nil {
+		t.Fatal(err)
 	}
 }

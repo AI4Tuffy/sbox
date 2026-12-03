@@ -21,6 +21,10 @@ type request struct {
 	TimeoutMS int64    `json:"timeout_ms,omitempty"`
 }
 
+type guestFailure string
+
+func (e guestFailure) Error() string { return string(e) }
+
 type Result struct {
 	OK         bool   `json:"ok"`
 	Error      string `json:"error,omitempty"`
@@ -74,7 +78,7 @@ func (n *Node) request(ctx context.Context, message request) (Result, error) {
 		if result.Error == "" {
 			return result, errors.New("guest failed without an error")
 		}
-		return result, errors.New(result.Error)
+		return result, guestFailure(result.Error)
 	}
 	if message.Op == "exec" && (result.ID != message.ID || result.Bytes < 0 || result.TailOffset < 0 || result.TailOffset > result.Bytes) {
 		return Result{}, errors.New("guest execution response violated the protocol")

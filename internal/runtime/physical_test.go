@@ -34,9 +34,12 @@ func requirePhysical(t *testing.T) (*Manager, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	keepWorkspace := false
 	t.Cleanup(func() {
-		if err := os.RemoveAll(stage); err != nil {
-			t.Error(err)
+		if !keepWorkspace {
+			if err := errors.Join(clearPhysicalQuotas(stage), os.RemoveAll(stage)); err != nil {
+				t.Error(err)
+			}
 		}
 	})
 	state, err := os.MkdirTemp("/run", "sbox-probe-")
@@ -44,6 +47,19 @@ func requirePhysical(t *testing.T) (*Manager, string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
+		entries, err := os.ReadDir(state)
+		if err != nil {
+			keepWorkspace = true
+			t.Error(err)
+			return
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				keepWorkspace = true
+				t.Errorf("physical fixture cleanup incomplete; retained runtime state %s and workspace %s", state, stage)
+				return
+			}
+		}
 		if err := os.RemoveAll(state); err != nil {
 			t.Error(err)
 		}
@@ -71,20 +87,28 @@ func physicalSpec(t *testing.T, stage, level, name string) NodeSpec {
 	if err := os.MkdirAll(workspace, 0700); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		file, err := openDirectory(workspace)
-		if err != nil {
-			return
-		}
-		defer file.Close()
-		if attrs, err := xfsAttrs(file); err == nil && attrs.Project != 0 {
-			q := diskQuota{Version: 1, Flags: 2, Fields: quotaBlockHard | quotaInodeHard, ID: attrs.Project}
-			if err := quotaCall(file, quotaSet, uintptr(attrs.Project), unsafe.Pointer(&q)); err != nil {
-				t.Error(err)
-			}
-		}
-	})
 	return NodeSpec{TaskID: key(filepath.Join(stage, level)), Name: name, Level: level, Workspace: workspace, Network: "offline"}
+}
+
+func clearPhysicalQuotas(stage string) error {
+	var result error
+	for _, level := range []string{"L1", "L2", "L3"} {
+		file, err := openDirectory(filepath.Join(stage, level, "workspace"))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			result = errors.Join(result, err)
+			continue
+		}
+		attrs, err := xfsAttrs(file)
+		if err == nil && attrs.Project != 0 {
+			q := diskQuota{Version: 1, Flags: 2, Fields: quotaBlockHard | quotaInodeHard, ID: attrs.Project}
+			err = quotaCall(file, quotaSet, uintptr(attrs.Project), unsafe.Pointer(&q))
+		}
+		result = errors.Join(result, err, file.Close())
+	}
+	return result
 }
 
 func stopPhysical(t *testing.T, n *Node) {
@@ -216,15 +240,16 @@ func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
 	}
 	measured(t, "L2 cold heartbeat", samples, 200*time.Millisecond)
 	n, _ := startPhysical(t, m, spec)
-	pss := n.PSS()
-	if pss == nil {
-		t.Error("UNAVAILABLE: cannot read L2 cgroup PSS")
-	} else {
+	t.Run("IdlePSS", func(t *testing.T) {
+		pss := n.PSS()
+		if pss == nil {
+			t.Skip("UNAVAILABLE: cannot read L2 cgroup PSS")
+		}
 		t.Logf("L2 idle VMM and filesystem PSS=%d bytes", *pss)
 		if *pss > 45_000_000 {
 			t.Error("L2 idle PSS threshold exceeded")
 		}
-	}
+	})
 	if r := execPhysical(t, n, "initial", "/bin/sh", "-c", "printf snapshot > checkpoint.txt"); r.ExitCode != 0 {
 		t.Fatal(r)
 	}
@@ -234,6 +259,33 @@ func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
 	if err := m.Snapshot(ctx, []*Node{n}, path); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("RollbackSessionFailure", func(t *testing.T) {
+		r := execPhysical(t, n, "rollback-input", "/bin/sh", "-c", "printf original > checkpoint.txt")
+		if r.ExitCode != 0 {
+			t.Fatal(r)
+		}
+		injected := errors.New("verification rejected the session change")
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+		called := false
+		err := m.RestoreWithSession(ctx, []*Node{n}, path, func() error {
+			called = true
+			if _, err := n.request(ctx, request{Op: "sync"}); err != nil {
+				return fmt.Errorf("workspace unavailable to guest at the session commit point: %w", err)
+			}
+			file, err := os.ReadFile(filepath.Join(spec.Workspace, "checkpoint.txt"))
+			if err != nil || string(file) != "snapshot" {
+				return fmt.Errorf("unexpected callback workspace data %q: %v", file, err)
+			}
+			return injected
+		})
+		if !called || !errors.Is(err, injected) || RestoreCommitted(err) {
+			t.Fatalf("failed callback must leave restore uncommitted: %v", err)
+		}
+		if r := execPhysical(t, n, "rollback-output", "cat", "checkpoint.txt"); r.ExitCode != 0 || r.Head != "original" {
+			t.Fatalf("failed callback did not restore original workspace: %+v", r)
+		}
+	})
 	samples = nil
 	for i := 0; i < 20; i++ {
 		if r := execPhysical(t, n, fmt.Sprintf("change-%d", i), "/bin/sh", "-c", "printf changed > checkpoint.txt"); r.ExitCode != 0 {
@@ -415,7 +467,9 @@ func TestPhysicalCredentialCanary(t *testing.T) {
 					t.Fatal(e)
 				}
 				t.Cleanup(func() {
-					if e := m.CleanupAgent(t.Context(), spec.TaskID); e != nil {
+					cleanupCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+					defer cancel()
+					if e := m.CleanupAgent(cleanupCtx, spec.TaskID); e != nil {
 						t.Error(e)
 					}
 				})

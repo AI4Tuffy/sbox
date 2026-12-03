@@ -1,0 +1,22 @@
+Fetching vulnerabilities from the database...
+
+Checking the code against the vulnerabilities...
+
+The package pattern matched the following 10 root packages:
+  sbox/cmd/sbox-mcp
+  sbox/internal/agent
+  sbox/internal/state
+  sbox/internal/proxy
+  sbox/internal/egress
+  sbox/internal/runtime
+  sbox/internal/control
+  sbox/web
+  sbox/cmd/sboxd
+  sbox/cmd/sbx
+Govulncheck scanned the following 4 modules and the go1.27.4 standard library:
+  sbox
+  github.com/gorilla/websocket@v1.5.4-0.20240701034025-d67f41855da4
+  github.com/mattn/go-sqlite3@v1.14.53
+  golang.org/x/net@v0.63.0
+
+No vulnerabilities found.

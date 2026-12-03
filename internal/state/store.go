@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"math"
 	"net/url"
 	"sync"
@@ -34,6 +33,10 @@ type Task struct {
 	Held    float64 `json:"reserved_usd,omitempty"`
 	Nodes   []Node  `json:"nodes"`
 	Branch  string  `json:"snapshot_id,omitempty"`
+}
+type PendingEvent struct {
+	Kind string
+	Data json.RawMessage
 }
 type Event struct {
 	Seq    int64           `json:"seq"`
@@ -62,12 +65,14 @@ func Now() string             { return time.Now().UTC().Format(time.RFC3339Nano)
 func units(v float64) int64   { return int64(math.Round(v * 1e9)) }
 func dollars(v int64) float64 { return float64(v) / 1e9 }
 
+var ErrTaskInactive = errors.New("task is not running")
 var ErrBudget = errors.New("SBOX_BUDGET_EXCEEDED")
 
 type Store struct {
-	db   *sql.DB
-	mu   sync.Mutex
-	wake map[string]chan struct{}
+	sessions browserSessions
+	db       *sql.DB
+	mu       sync.Mutex
+	wake     map[string]chan struct{}
 }
 
 func Open(path string) (*Store, error) {
@@ -80,13 +85,19 @@ func Open(path string) (*Store, error) {
 	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, body BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL REFERENCES tasks(id), kind TEXT NOT NULL, at TEXT NOT NULL, data BLOB NOT NULL);
  CREATE INDEX IF NOT EXISTS task_seq ON events(task,seq);
+ CREATE TABLE IF NOT EXISTS revoked_sessions(digest BLOB PRIMARY KEY, expires INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id), body BLOB NOT NULL);
  `)
 	if err != nil {
 		db.Close()
 		return nil, err
 	}
-	return &Store{db: db, wake: map[string]chan struct{}{}}, nil
+	store := &Store{db: db, wake: map[string]chan struct{}{}}
+	if err = store.sessions.load(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return store, nil
 }
 func (s *Store) Close() error { return s.db.Close() }
 func (s *Store) Wait(id string) <-chan struct{} {
@@ -198,28 +209,77 @@ func (s *Store) Update(id, kind string, f func(*Task) error) error {
 func (s *Store) Append(id, kind string, data any) error {
 	return s.transaction(id, func(tx *sql.Tx) error { return emit(tx, id, kind, data) })
 }
+
+// AppendBatch makes an already-buffered burst visible in one WAL commit.
+func (s *Store) AppendBatch(id string, batch []PendingEvent) error {
+	if len(batch) == 0 {
+		return nil
+	}
+	return s.transaction(id, func(tx *sql.Tx) error {
+		const insert = "INSERT INTO events(task,kind,at,data) VALUES(?,?,?,?)"
+		if len(batch) == 1 {
+			ev := batch[0]
+			_, err := tx.Exec(insert, id, ev.Kind, Now(), []byte(ev.Data))
+			return err
+		}
+		stmt, err := tx.Prepare(insert)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for _, ev := range batch {
+			if _, err = stmt.Exec(id, ev.Kind, Now(), []byte(ev.Data)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+const replayBytes = 512 << 10
+
 func (s *Store) Events(id string, after int64) ([]Event, error) {
-	rows, e := s.db.Query("SELECT seq,task,kind,at,data FROM events WHERE task=? AND seq>? ORDER BY seq LIMIT 128", id, after)
-	if e != nil {
-		return nil, e
+	items, _, err := s.EventPage(id, after)
+	return items, err
+}
+
+// An individual event can exceed the page budget and occupies its own page.
+// Look ahead one row so an exact page boundary never loses a wake-up.
+func (s *Store) EventPage(id string, after int64) ([]Event, bool, error) {
+	rows, err := s.db.Query("SELECT seq,task,kind,at,data FROM events WHERE task=? AND seq>? ORDER BY seq LIMIT 129", id, after)
+	if err != nil {
+		return nil, false, err
 	}
 	defer rows.Close()
-	out := []Event{}
+	items := []Event{}
+	bytes := 0
 	for rows.Next() {
-		var ev Event
-		if e = rows.Scan(&ev.Seq, &ev.TaskID, &ev.Kind, &ev.At, &ev.Data); e != nil {
-			return nil, e
+		if len(items) == 128 || bytes >= replayBytes {
+			return items, true, nil
 		}
-		out = append(out, ev)
+		var ev Event
+		var payload []byte
+		if err = rows.Scan(&ev.Seq, &ev.TaskID, &ev.Kind, &ev.At, &payload); err != nil {
+			return nil, false, err
+		}
+		ev.Data = payload
+		if len(items) > 0 && len(ev.Data) > replayBytes-bytes {
+			return items, true, nil
+		}
+		bytes += len(ev.Data)
+		items = append(items, ev)
 	}
-	return out, rows.Err()
+	return items, false, rows.Err()
 }
 func (s *Store) Reserve(id string, worst int64) error {
 	return s.Update(id, "task.updated", func(t *Task) error {
 		if worst <= 0 {
 			return errors.New("invalid reservation")
 		}
-		if t.State != "RUNNING" || units(t.Budget)-units(t.Spent)-units(t.Held) < worst {
+		if t.State != "RUNNING" {
+			return ErrTaskInactive
+		}
+		if units(t.Budget)-units(t.Spent)-units(t.Held) < worst {
 			return ErrBudget
 		}
 		t.Held = dollars(units(t.Held) + worst)
@@ -227,12 +287,31 @@ func (s *Store) Reserve(id string, worst int64) error {
 	})
 }
 func (s *Store) Settle(id string, held, actual int64) error {
-	return s.Update(id, "task.updated", func(t *Task) error {
-		if units(t.Held) < held || actual < 0 {
-			return fmt.Errorf("invalid budget settlement")
+	return s.FinishCharge(id, held, actual, "", 0)
+}
+
+// A missing or contradictory receipt is recorded beside the conservative
+// charge. Operators can reconcile it against the provider's invoice.
+func (s *Store) FinishCharge(id string, held, actual int64, basis string, reported int64) error {
+	return s.transaction(id, func(tx *sql.Tx) error {
+		t, err := get(tx, id)
+		if err != nil {
+			return err
+		}
+		if held < 0 || actual < 0 || units(t.Held) < held || actual > math.MaxInt64-units(t.Spent) {
+			return errors.New("invalid budget settlement")
 		}
 		t.Held = dollars(units(t.Held) - held)
 		t.Spent = dollars(units(t.Spent) + actual)
+		if err = save(tx, t); err != nil {
+			return err
+		}
+		if err = emit(tx, id, "task.updated", t); err != nil {
+			return err
+		}
+		if basis != "" {
+			return emit(tx, id, "billing.estimated", map[string]any{"reason": basis, "reported_nusd": reported, "reserved_remainder_nusd": held})
+		}
 		return nil
 	})
 }

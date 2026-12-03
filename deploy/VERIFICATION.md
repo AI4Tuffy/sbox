@@ -48,10 +48,23 @@ The static guest passes the 2.5 MB limit. The cancellation sample measures the g
 | L2 restore P95 ≤ 80 ms | Unavailable | Live CHV pause/snapshot/restore, XFS reflink and virtio-fs recreation. Agent session rewind adds control-plane work. |
 | Idle CHV and virtiofsd PSS ≤ 45 MB | Unavailable | Sum PSS from every process in the compute cgroup |
 | Five concurrent 1 GiB DAX reads ≤ 250 MB | Unavailable | Real shared pmem on L2, optional prepared EROFS benchmark file |
-| Interrupt P95 ≤ 50 ms | Fixture P95 0.68 ms. Platform gate unavailable. | Production L1 transport test and application cascade require host setup |
+| Interrupt P95 ≤ 50 ms | Release guest-only P95 0.60 ms. REST through Pi and a namespaced Guest P95 4.466 ms over inherited socket pairs. Platform gate unavailable. | Production L1 transport test and application cascade require host setup |
 | XFS hard storage limit | Unavailable | Real `fallocate` inside crun crosses 4 GiB project hard limit |
 | Confined symlink reads | Guest log sink passed. Production mount gate unavailable. | Real L1 workspace symlink points to a host-only sentinel |
 | Offline, mesh, pull-only and audited network policy | Unavailable | Dedicated network namespace, host kernel rules and a prepared network host |
 | Target load, control API P99 and control-domain disturbance | Unavailable | Dedicated host required for reproducible end-to-end measurement |
 
 The physical verifier includes real runtime entry points. Its missing-prerequisite exit code is 2. Restore also makes a temporary rollback checkpoint before swapping workspace state. A successful runtime timing does not include external session switching. Workspaces and staged rollback data require shared XFS capacity. See [host deployment](README.md) for the full command and assets.
+
+## Restore failure and cleanup regression checks
+
+`go test -race -v ./internal/runtime` exercised these failure cases without privileged host dependencies.
+
+- A partial file installation restores the original workspace tree.
+- An invalid stored workspace is rejected before contacting any virtual machine.
+- A dropped Cloud Hypervisor pause acknowledgement triggers a resume attempt.
+- A dropped guest unmount acknowledgement triggers an idempotent remount.
+- Rollback quiesces every modified VM before replacing the workspace tree.
+- A policy change on a retired network link returns an availability error.
+
+The physical L2 suite also injects a rejected session commit after workspace reattachment. It checks guest workspace availability at the commit callback and original file contents after rollback. That test requires a real CHV guest and remains unavailable in this executor. If physical cleanup cannot remove a sandbox bundle, the verifier retains its runtime state, XFS quota and workspace for recovery.

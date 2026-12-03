@@ -1,3 +1,4 @@
+$ scripts/verify_acceptance.sh --portable
 npm --prefix web ci
 npm warn Unknown env config "http-proxy". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options.
 
@@ -20,7 +21,7 @@ npm warn Unknown env config "http-proxy". This will stop working in the next maj
 
 vite v6.4.6 building for production...
 transforming...
-✓ 1620 modules transformed.
+✓ 1622 modules transformed.
 rendering chunks...
 computing gzip size...
 dist/index.html                                                     0.44 kB │ gzip:   0.28 kB
@@ -37,10 +38,10 @@ dist/assets/jetbrains-mono-latin-wght-normal-B9CIFXIH.woff2        40.40 kB
 dist/assets/inter-latin-wght-normal-Dx4kXJAl.woff2                 48.26 kB
 dist/assets/inter-latin-ext-wght-normal-DO1Apj_S.woff2             85.07 kB
 dist/assets/Terminal-LZoznX6r.css                                   4.08 kB │ gzip:   1.67 kB
-dist/assets/index-6T-tFBrw.css                                     35.20 kB │ gzip:   9.88 kB
-dist/assets/index-CevpYePZ.js                                     429.32 kB │ gzip: 137.73 kB
-dist/assets/Terminal-CFttrkbO.js                                  490.24 kB │ gzip: 123.05 kB
-✓ built in 3.92s
+dist/assets/index-BDzJXPMQ.css                                     36.07 kB │ gzip:  10.07 kB
+dist/assets/index-DfK-CCxr.js                                     436.76 kB │ gzip: 140.17 kB
+dist/assets/Terminal-Bps9LMxD.js                                  490.24 kB │ gzip: 123.05 kB
+✓ built in 4.50s
 mkdir -p bin
 cc -std=gnu11 -O2 -Wall -Wextra -Werror -pthread -static -s cmd/sbox-guest/main.c -o bin/sbox-guest
 mkdir -p bin
@@ -49,15 +50,15 @@ CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags '-s -w' -o bin/sbx ./c
 CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags '-s -w' -o bin/sbox-mcp ./cmd/sbox-mcp
 
 $ go test -race -count=1 ./...
-?   	sbox/cmd/sbox-mcp	[no test files]
+ok  	sbox/cmd/sbox-mcp	1.039s
 ?   	sbox/cmd/sboxd	[no test files]
 ?   	sbox/cmd/sbx	[no test files]
-ok  	sbox/internal/agent	1.042s
-ok  	sbox/internal/control	1.056s
-ok  	sbox/internal/egress	1.020s
-ok  	sbox/internal/proxy	1.059s
-ok  	sbox/internal/runtime	1.021s
-ok  	sbox/internal/state	1.026s
+ok  	sbox/internal/agent	1.044s
+ok  	sbox/internal/control	1.086s
+ok  	sbox/internal/egress	1.029s
+ok  	sbox/internal/proxy	1.150s
+ok  	sbox/internal/runtime	1.025s
+ok  	sbox/internal/state	1.115s
 ?   	sbox/web	[no test files]
 
 $ go vet ./...
@@ -68,23 +69,23 @@ $ go test -v -count=1 -run TestStreamBudgetPrefixAndCredentialBoundary ./interna
 --- PASS: TestStreamBudgetPrefixAndCredentialBoundary (0.01s)
 PASS
 ok  	sbox/internal/proxy	0.015s
-sboxd 11439328 bytes
-bin/sboxd: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, BuildID[sha1]=7c33c0086167985afe5bb89817614d15d0d799ab, for GNU/Linux 3.2.0, stripped
+sboxd 12383920 bytes
+bin/sboxd: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, BuildID[sha1]=8aa479a375874bc55b50030a5643d06e55612dbe, for GNU/Linux 3.2.0, stripped
 	not a dynamic executable
 sbox-guest 823800 bytes
 bin/sbox-guest: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, BuildID[sha1]=5d3ff4aa61f7ae56c9aeb9be3aa8d46751961495, for GNU/Linux 3.2.0, stripped
 	not a dynamic executable
-sbx 2506936 bytes
-bin/sbx: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, BuildID[sha1]=eb8dfdb664044725f12f52d5c07b332bbad81f4f, stripped
+sbx 3141792 bytes
+bin/sbx: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, Go BuildID=7fLqcr5TqCs2IjFCcNcw/3p0jj8BYnKxWIAl-zEN7/jlUud4taXuZDC6d5FSEh/wM5zocuHe3UVF6ABencQ, BuildID[sha1]=01e10d939d1e4fec9afdfa7383220ec382952fa3, stripped
 	not a dynamic executable
-sbox-mcp 6176952 bytes
-bin/sbox-mcp: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, BuildID[sha1]=58ffbe2efa3f8365f85f89f9c4b5627128fee2a6, stripped
+sbox-mcp 6942880 bytes
+bin/sbox-mcp: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, Go BuildID=NcTfQZmYy3Aleyea5g25/WLJZgiBy2zVfv5-2nCfg/GB8hYZZgTuNZUh_9_dd1/rhWJmxPZtdDY9b7Z2D8i, BuildID[sha1]=2838d8c8fad34aa42de39be058dd8aa8fed05772, stripped
 	not a dynamic executable
 
 $ python3 cmd/sbox-guest/testdata/verify.py
 PASS inherited Unix socket pairs (socket() restricted) framing and Unicode arguments
 PASS 130000-byte full log and 8192/24576-byte preview
-PASS timeout and descendant cancellation, guest-only p95 1.75 ms (24 samples)
+PASS timeout and descendant cancellation, guest-only p95 0.60 ms (24 samples)
 PASS cancel-before-exec race
 PASS binary PTY input and output
 PASS symlink target stayed outside the log sink
@@ -100,9 +101,15 @@ $ scripts/verify-claude.py
 PASS 2.1.335 (Claude Code) stream-json initialize
 PASS 2.1.335 (Claude Code) stream-json interrupt
 
+$ scripts/verify-cloud.py
+=== RUN   TestCloudCascade
+    cloud_test.go:216: real Pi + REST + Supervisor + guest namespace: n=24 interrupt P95=4.465801ms; budget 429 -> PAUSED and descendant reaped; TLS fixture calls=25
+--- PASS: TestCloudCascade (1.62s)
+PASS
+
 $ python3 scripts/verify-daemon.py
-PASS unloaded sboxd RSS=9912320 bytes
-MEASURE unloaded task-list API P99=2.629 ms (100 calls)
+PASS unloaded sboxd RSS=11067392 bytes
+MEASURE unloaded task-list API P99=0.730 ms (100 calls)
 PASS eight-tool MCP discovery and task creation via running daemon
 PASS real daemon and Chromium traversed 129 persisted Pi-format entries across two pages
 PASS embedded workbench, HttpOnly login/logout, task creation, persisted selection, live replay, and fail-closed terminal
@@ -125,7 +132,7 @@ PASS Chromium 1440×900 visual states 8/8, cold-start, keyboard, log byte ranges
     "logLines": 1420,
     "tokens": 568,
     "telemetry": 8,
-    "elapsedMs": 7001.708355000001
+    "elapsedMs": 7004.080058
   },
   "frames": 422,
   "fps": 60.00318686759705,
@@ -134,44 +141,44 @@ PASS Chromium 1440×900 visual states 8/8, cold-start, keyboard, log byte ranges
   "interruptedFrames": [],
   "interactions": [
     {
-      "atMs": 786.4940000000006,
+      "atMs": 787.4939999994403,
       "type": "click"
     },
     {
-      "atMs": 838.4940000000006,
+      "atMs": 836.7940000001854,
       "type": "wheel"
     },
     {
-      "atMs": 956.0939999996281,
+      "atMs": 906.9939999994403,
       "type": "click"
     },
     {
-      "atMs": 960.9940000000006,
+      "atMs": 913.5939999999991,
       "type": "keydown",
       "key": "Alt"
     },
     {
-      "atMs": 961.8940000003731,
+      "atMs": 915.5939999999991,
       "type": "keydown",
       "key": "2"
     },
     {
-      "atMs": 1321.093999999628,
+      "atMs": 1283.0939999999991,
       "type": "keydown",
       "key": "Alt"
     },
     {
-      "atMs": 1321.593999999628,
+      "atMs": 1283.8939999998129,
       "type": "keydown",
       "key": "3"
     },
     {
-      "atMs": 1683.9940000000006,
+      "atMs": 1644.7940000001854,
       "type": "keydown",
       "key": "Alt"
     },
     {
-      "atMs": 1684.4940000000006,
+      "atMs": 1645.8939999998129,
       "type": "keydown",
       "key": "1"
     }
@@ -182,9 +189,9 @@ PASS Chromium 1440×900 visual states 8/8, cold-start, keyboard, log byte ranges
   "shiftSources": [],
   "slowRendering": [],
   "observedRates": {
-    "logLinesPerSecond": 202.8076475059064,
-    "tokensPerSecond": 81.12305900236257,
-    "telemetryPerSecond": 1.1425782958079234
+    "logLinesPerSecond": 202.7389733185714,
+    "tokensPerSecond": 81.09558932742857,
+    "telemetryPerSecond": 1.1421913989778671
   },
   "gates": {
     "fps": true,
@@ -204,6 +211,90 @@ PASS Chromium 1440×900 visual states 8/8, cold-start, keyboard, log byte ranges
 }
 PASS xterm Canvas fallback with WebGL disabled
 
+$ env SBOX_REPLAY_OUTPUT=/tmp/sbox-polish-verified SBOX_VERIFY_DIST=/workspace/scratch/a79210f47ccd/sbox/web/dist node web/scripts/replay-verify.mjs
+PASS 4 MiB UTF-8 staging cap, short pages with Has-More, lone oversized record, and exact terminal page
+{
+  "browser": "158.0.8127.0",
+  "backlog": {
+    "start": 1,
+    "end": 156
+  },
+  "saturated": 1,
+  "pages": [
+    {
+      "cursor": 22,
+      "count": 2,
+      "bytes": 396285,
+      "hasMore": true
+    },
+    {
+      "cursor": 24,
+      "count": 2,
+      "bytes": 396285,
+      "hasMore": true
+    },
+    {
+      "cursor": 26,
+      "count": 1,
+      "bytes": 198143,
+      "hasMore": true
+    },
+    {
+      "cursor": 27,
+      "count": 1,
+      "bytes": 4500144,
+      "hasMore": true
+    },
+    {
+      "cursor": 28,
+      "count": 128,
+      "bytes": 16588,
+      "hasMore": false
+    }
+  ]
+}
+
+$ env SBOX_HISTORY_OUTPUT=/tmp/sbox-polish-verified node web/scripts/history-verify.mjs
+{
+  "browser": "158.0.8127.0",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "nativeEntries": 8192,
+  "snapshots": 512,
+  "pages": 64,
+  "finalMounted": 22,
+  "maximumRows": 28,
+  "scrollHeight": 327680,
+  "measuredPageActions": 62,
+  "session": {
+    "entries": 8192,
+    "replayElapsedMs": 2471.0363670000006,
+    "mountedAtHead": 19,
+    "mountedAtTail": 19
+  },
+  "medianPageActionMs": 138.47598800000014,
+  "p95PageActionMs": 165.1965570000002,
+  "checks": [
+    "retry cursor",
+    "DOM bound",
+    "keyboard focus",
+    "tab retention",
+    "deep link",
+    "back navigation",
+    "reload restoration",
+    "bounded snapshot picker",
+    "stale request isolation",
+    "unknown task"
+  ]
+}
+PASS selected gates
+
+exit 0
+
+$ scripts/verify_acceptance.sh --physical
+
 $ deploy/verify-physical.sh
 UNAVAILABLE physical gates require host root and SBOX_HARDWARE_DIR on XFS with project quota and reflink
 
@@ -213,3 +304,5 @@ UNAVAILABLE loaded API needs a running task, compute cgroup and 500k PPS lab wor
 $ scripts/verify-isolation-window.py
 UNAVAILABLE need target, Agent Box and daemon cgroup paths for a limit-event window
 UNAVAILABLE one or more gates
+
+exit 2

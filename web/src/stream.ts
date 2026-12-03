@@ -1,5 +1,5 @@
 import { createStore } from 'zustand/vanilla'
-import { ApiError, errorMessage, json, taskPath, webSocket } from './api'
+import { ApiError, errorMessage, request, taskPath, webSocket } from './api'
 import type { Task, WireEvent } from './api'
 
 export type Telemetry = {
@@ -32,11 +32,29 @@ const emptyTelemetry: Telemetry = {
 }
 const maxPreview = 32 * 1024
 const maximumPending = 2048
+const maximumPendingBytes = 4 * 1024 * 1024
 const tokenKinds = ['token', 'assistant_delta', 'message_delta', 'text_delta', 'agent_token']
 const knownStates = ['IDLE', 'RUNNING', 'INTERRUPTING', 'PAUSED', 'FAILED']
 const textValue = (value: unknown) => typeof value === 'string' ? value : undefined
 const numeric = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value : undefined
 const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' ? value as Record<string, unknown> : {}
+
+function utf8Bytes(text: string) {
+  let size = text.length
+  const nonAscii = text.search(/[^\x00-\x7f]/)
+  if (nonAscii < 0) return size
+  for (let index = nonAscii; index < text.length; index++) {
+    const code = text.charCodeAt(index)
+    if (code < 0x80) continue
+    if (code < 0x800) { size++; continue }
+    size += 2
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const following = text.charCodeAt(index + 1)
+      if (following >= 0xdc00 && following <= 0xdfff) index++
+    }
+  }
+  return size
+}
 
 export function createFeed() {
   return createStore(() => ({
@@ -66,6 +84,7 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
   let nextTelemetry: Telemetry | undefined
   let seq = 0
   let queue: WireEvent[] = []
+  let queueBytes = 0
   let retries = 0
   let replaying = false
   let active: string | undefined
@@ -100,6 +119,7 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
     if (closed || queue.length === 0) return
     const batch = queue
     queue = []
+    queueBytes = 0
     const { blocks, ids, branches } = feed.getState()
     const changed: Partial<ReturnType<Feed['getState']>> = {}
     const newIds: string[] = []
@@ -225,9 +245,10 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
     if (Object.keys(changed).length) feed.setState(changed)
   }
 
-  function push(event: WireEvent) {
-    if (event.task_id !== taskId || !Number.isSafeInteger(event.seq) || event.seq <= seq) return
+  function push(event: WireEvent, size = 0) {
+    if (event.task_id !== taskId || !Number.isSafeInteger(event.seq) || event.seq <= (queue.at(-1)?.seq ?? seq)) return
     queue.push(event)
+    queueBytes += size
     if (frame === undefined) frame = requestAnimationFrame(flush)
   }
 
@@ -235,7 +256,7 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
     if (closed || retryTimer !== undefined) return
     retryTimer = window.setTimeout(() => {
       retryTimer = undefined
-      if (queue.length >= maximumPending) {
+      if (queue.length) {
         scheduleReconnect()
         return
       }
@@ -249,17 +270,22 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
     try {
       let cursor = queue.at(-1)?.seq ?? seq
       while (!closed) {
-        const events = await json<WireEvent[]>(taskPath(taskId, `events?since_seq=${cursor}`), { signal: abort.signal })
+        const response = await request(taskPath(taskId, `events?since_seq=${cursor}`), { signal: abort.signal })
+        const hasMore = response.headers.get('X-Sbox-Has-More')
+        const payload = await response.text()
+        const size = utf8Bytes(payload)
+        const events = JSON.parse(payload) as WireEvent[]
         const last = events.at(-1)
         if (!last || closed) break
         if (last.seq <= cursor) throw new Error('Event replay did not advance.')
-        if (queue.length + events.length > maximumPending) {
+        if (queue.length && (queue.length + events.length > maximumPending || queueBytes + size > maximumPendingBytes)) {
           await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
           if (closed) break
         }
         for (const event of events) push(event)
+        queueBytes += size
         cursor = last.seq
-        if (events.length < 128) break
+        if (hasMore === null ? events.length < 128 : hasMore !== 'true') break
       }
     } catch (error) {
       if (closed) return
@@ -277,6 +303,10 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
     const channel = webSocket(taskPath(taskId, `stream?since_seq=${seq}`))
     socket = channel
     let saturated = false
+    const stopAtPrefix = () => {
+      saturated = true
+      channel.close(1000, 'replay after backpressure')
+    }
     channel.onopen = () => {
       retries = 0
       feed.setState({ connection: 'live', connectionError: '' })
@@ -285,14 +315,15 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
       // Keep accepting a bounded prefix. The next stream starts at the last committed sequence.
       if (closed || saturated) return
       try {
-        push(JSON.parse(message.data) as WireEvent)
-        if (queue.length >= maximumPending) {
-          saturated = true
-          channel.close(1000, 'replay after backpressure')
-        }
+        if (typeof message.data !== 'string') throw new Error('Invalid event frame type.')
+        const size = utf8Bytes(message.data)
+        if (queue.length && queueBytes + size > maximumPendingBytes) { stopAtPrefix(); return }
+        push(JSON.parse(message.data) as WireEvent, size)
+        if (queue.length >= maximumPending || queueBytes >= maximumPendingBytes) stopAtPrefix()
       } catch (error) {
+        saturated = true
         feed.setState({ connectionError: errorMessage(error) })
-        channel.close(1002, 'invalid event frame')
+        channel.close(4002, 'invalid event frame')
       }
     }
     channel.onclose = () => {
@@ -313,5 +344,6 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
     if (telemetryTimer !== undefined) clearTimeout(telemetryTimer)
     if (frame !== undefined) cancelAnimationFrame(frame)
     queue = []
+    queueBytes = 0
   }
 }

@@ -1,10 +1,10 @@
-?   	sbox/cmd/sbox-mcp	[no test files]
+ok  	sbox/cmd/sbox-mcp	1.027s
 ?   	sbox/cmd/sboxd	[no test files]
 ?   	sbox/cmd/sbx	[no test files]
 ok  	sbox/internal/agent	(cached)
-ok  	sbox/internal/control	1.049s
+ok  	sbox/internal/control	1.075s
 ok  	sbox/internal/egress	(cached)
 ok  	sbox/internal/proxy	(cached)
 ok  	sbox/internal/runtime	(cached)
-ok  	sbox/internal/state	(cached)
+ok  	sbox/internal/state	1.128s
 ?   	sbox/web	[no test files]

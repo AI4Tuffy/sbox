@@ -1,0 +1,19 @@
+{
+  "browser": "158.0.8127.0",
+  "viewport": {
+    "width": 1440,
+    "height": 900
+  },
+  "nativeEntries": 8192,
+  "snapshots": 512,
+  "pages": 64,
+  "finalMounted": 8192,
+  "maximumRows": 8192,
+  "scrollHeight": 327704,
+  "measuredPageActions": 63,
+  "medianPageActionMs": 233.20304699999997,
+  "p95PageActionMs": 321.9244010000002,
+  "checks": [
+    "baseline DOM size"
+  ]
+}

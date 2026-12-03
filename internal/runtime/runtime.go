@@ -261,12 +261,8 @@ func (n *Node) Err() error {
 func (n *Node) Diagnostics() []string { return n.diagnostics.list() }
 
 func (n *Node) PSS() *int64 {
-	list, err := os.ReadFile(filepath.Join(n.group, "cgroup.procs"))
-	if err != nil {
-		return nil
-	}
-	pids := strings.Fields(string(list))
-	if len(pids) == 0 {
+	pids, err := groupPIDs(n.group)
+	if err != nil || len(pids) == 0 {
 		return nil
 	}
 	var bytes int64
@@ -298,6 +294,22 @@ func (n *Node) PSS() *int64 {
 		}
 	}
 	return &bytes
+}
+
+func groupPIDs(group string) ([]string, error) {
+	var pids []string
+	err := filepath.WalkDir(group, func(path string, entry os.DirEntry, err error) error {
+		if err != nil || !entry.IsDir() {
+			return err
+		}
+		data, err := os.ReadFile(filepath.Join(path, "cgroup.procs"))
+		if err != nil {
+			return err
+		}
+		pids = append(pids, strings.Fields(string(data))...)
+		return nil
+	})
+	return pids, err
 }
 
 func (m *Manager) Start(ctx context.Context, spec NodeSpec) (*Node, error) {
@@ -425,13 +437,17 @@ type sandboxProcess struct {
 }
 
 func (n *Node) start(cmd *exec.Cmd) (*sandboxProcess, error) {
+	return n.startInGroup(cmd, n.group, false)
+}
+
+func (n *Node) startInGroup(cmd *exec.Cmd, group string, expectedExit bool) (*sandboxProcess, error) {
 	started := make(chan error, 1)
-	p := &sandboxProcess{done: make(chan struct{})}
+	p := &sandboxProcess{done: make(chan struct{}), expected: expectedExit}
 	go func() {
 		// Linux parent-death signals follow the creating OS thread.
 		goruntime.LockOSThread()
 		defer goruntime.UnlockOSThread()
-		if err := processStart(n.group, cmd); err != nil {
+		if err := processStart(group, cmd); err != nil {
 			started <- err
 			return
 		}
@@ -663,7 +679,7 @@ func outputCommand(ctx context.Context, program string, args ...string) ([]byte,
 	return output, nil
 }
 
-func waitSocket(ctx context.Context, path string) error {
+func waitSocket(ctx context.Context, path string, done <-chan struct{}) error {
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -673,6 +689,8 @@ func waitSocket(ctx context.Context, path string) error {
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("waiting for %s: %w", filepath.Base(path), ctx.Err())
+		case <-done:
+			return fmt.Errorf("process exited before opening %s", filepath.Base(path))
 		case <-ticker.C:
 		}
 	}

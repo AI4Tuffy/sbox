@@ -74,17 +74,22 @@ func (c *Core) cookie(expires string) string {
 	mac.Write([]byte("session/" + expires))
 	return expires + "." + hex.EncodeToString(mac.Sum(nil))
 }
-func (c *Core) authorized(r *http.Request) bool {
-	if s, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok && equal(s, c.Token) {
-		return true
+func (c *Core) browserCookie(r *http.Request) (string, int64, bool) {
+	ck, err := r.Cookie("sbox_session")
+	if err != nil {
+		return "", 0, false
 	}
-	ck, e := r.Cookie("sbox_session")
-	if e != nil {
-		return false
+	pos := strings.LastIndexByte(ck.Value, '.')
+	if pos <= 0 {
+		return "", 0, false
 	}
-	expiry, _, ok := strings.Cut(ck.Value, ".")
-	n, e := strconv.ParseInt(expiry, 10, 64)
-	return ok && e == nil && n > time.Now().Unix() && equal(c.cookie(expiry), ck.Value)
+	signed := ck.Value[:pos]
+	stamp, _, _ := strings.Cut(signed, ".")
+	expiry, err := strconv.ParseInt(stamp, 10, 64)
+	if err != nil || expiry <= time.Now().Unix() || !equal(c.cookie(signed), ck.Value) {
+		return "", 0, false
+	}
+	return ck.Value, expiry, true
 }
 func (c *Core) HTTP(assets fs.FS) http.Handler {
 	mux := http.NewServeMux()
@@ -99,10 +104,16 @@ func (c *Core) HTTP(assets fs.FS) http.Handler {
 			return
 		}
 		expiry := time.Now().Add(12 * time.Hour)
-		http.SetCookie(w, &http.Cookie{Name: "sbox_session", Value: c.cookie(strconv.FormatInt(expiry.Unix(), 10)), Path: "/api/v1", HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil, Expires: expiry})
+		http.SetCookie(w, &http.Cookie{Name: "sbox_session", Value: c.cookie(strconv.FormatInt(expiry.Unix(), 10) + "." + state.ID()), Path: "/api/v1", HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil, Expires: expiry})
 		w.WriteHeader(204)
 	})
 	mux.HandleFunc("POST /api/v1/logout", func(w http.ResponseWriter, r *http.Request) {
+		if cookie, expiry, ok := c.browserCookie(r); ok {
+			if err := c.Store.RevokeSession(cookie, expiry); err != nil {
+				fail(w, err)
+				return
+			}
+		}
 		http.SetCookie(w, &http.Cookie{Name: "sbox_session", Path: "/api/v1", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 		w.WriteHeader(204)
 	})
@@ -142,9 +153,32 @@ func (c *Core) HTTP(assets fs.FS) http.Handler {
 				jsonOut(w, 403, map[string]string{"error": "origin rejected"})
 				return
 			}
-			if r.URL.Path != "/api/v1/login" && !c.authorized(r) {
-				jsonOut(w, 401, map[string]string{"error": "access token required"})
-				return
+			token, hasBearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+			bearer := hasBearer && equal(token, c.Token)
+			if r.URL.Path != "/api/v1/login" && !bearer {
+				cookie, expiry, ok := c.browserCookie(r)
+				if !ok || c.Store.SessionRevoked(cookie) {
+					jsonOut(w, 401, map[string]string{"error": "access token required"})
+					return
+				}
+				if websocket.IsWebSocketUpgrade(r) {
+					revoked, unwatch, valid := c.Store.WatchSession(cookie)
+					if !valid {
+						jsonOut(w, 401, map[string]string{"error": "session expired"})
+						return
+					}
+					defer unwatch()
+					life, end := context.WithDeadline(r.Context(), time.Unix(expiry, 0))
+					defer end()
+					go func() {
+						select {
+						case <-revoked:
+							end()
+						case <-life.Done():
+						}
+					}()
+					r = r.WithContext(life)
+				}
 			}
 		}
 		mux.ServeHTTP(w, r)
@@ -251,11 +285,12 @@ func (c *Core) task(w http.ResponseWriter, r *http.Request) {
 			c.stream(w, r, id, after)
 			return
 		}
-		events, err := c.Store.Events(id, after)
+		events, more, err := c.Store.EventPage(id, after)
 		if err != nil {
 			fail(w, err)
 			return
 		}
+		w.Header().Set("X-Sbox-Has-More", strconv.FormatBool(more))
 		jsonOut(w, 200, events)
 		return
 	case "GET terminal":
@@ -342,7 +377,7 @@ func (c *Core) read(w http.ResponseWriter, r *http.Request, id, name string) err
 	_, e = io.Copy(w, io.NewSectionReader(f, offset, n))
 	return e
 }
-func (c *Core) patch(w http.ResponseWriter, r *http.Request, t state.Task) error {
+func (c *Core) patch(w http.ResponseWriter, r *http.Request, t state.Task) (result error) {
 	var in struct {
 		Engine, Network *string
 		Budget          *float64 `json:"budget_usd"`
@@ -388,12 +423,26 @@ func (c *Core) patch(w http.ResponseWriter, r *http.Request, t state.Task) error
 			nodes = append(nodes, n)
 		}
 		b.mu.Unlock()
-		for i, n := range nodes {
-			if e = n.SetNetwork(r.Context(), network); e != nil {
-				for _, prev := range nodes[:i] {
-					e = errors.Join(e, prev.SetNetwork(context.Background(), t.Network))
-				}
-				return e
+		var changed []*rt.Node
+		defer func() {
+			if result == nil {
+				return
+			}
+			rollback, end := context.WithTimeout(context.Background(), 5*time.Second)
+			defer end()
+			var recovery error
+			for _, n := range changed {
+				recovery = errors.Join(recovery, n.SetNetwork(rollback, t.Network))
+			}
+			if recovery != nil {
+				// A mixed policy cannot continue to admit command or shell traffic.
+				result = errors.Join(result, recovery, c.set(t.ID, "FAILED"), c.release(t.ID, b, true))
+			}
+		}()
+		for _, n := range nodes {
+			changed = append(changed, n)
+			if err := n.SetNetwork(r.Context(), network); err != nil {
+				return err
 			}
 		}
 	}
@@ -425,9 +474,14 @@ func (c *Core) checkpoint(ctx context.Context, id, tag, snapID string) error {
 	for _, n := range b.nodes {
 		nodes = append(nodes, n)
 	}
-	busy := b.retiring || len(b.jobs) > 0 || b.running
+	busy := b.stopping != nil || len(b.jobs) > 0 || b.running
+	ctx, end := context.WithTimeout(ctx, 2*time.Minute)
+	defer end()
+	onShutdown := context.AfterFunc(c.ctx, end)
+	defer onShutdown()
+	b.opCancel = end
 	b.checkpointing = true
-	defer func() { b.mu.Lock(); b.checkpointing = false; b.mu.Unlock() }()
+	defer func() { b.mu.Lock(); b.opCancel = nil; b.checkpointing = false; b.mu.Unlock() }()
 	b.mu.Unlock()
 	t, e := c.Store.Get(id)
 	if e != nil {
@@ -440,8 +494,6 @@ func (c *Core) checkpoint(ctx context.Context, id, tag, snapID string) error {
 	if e = os.MkdirAll(root, 0700); e != nil {
 		return e
 	}
-	ctx, end := context.WithTimeout(ctx, 2*time.Minute)
-	defer end()
 	if snapID == "" {
 		path, e := s.SessionPath(ctx)
 		if e != nil {
@@ -483,16 +535,27 @@ func (c *Core) checkpoint(ctx context.Context, id, tag, snapID string) error {
 		return e
 	}
 	newPath := "/workspace/.sbox/sessions/" + restored
-	switched := false
+	switchAttempted := false
+
 	e = c.Runtime.RestoreWithSession(ctx, nodes, checkpoint, func() error {
+		switchAttempted = true
 		if e := s.Switch(ctx, newPath); e != nil {
 			return e
 		}
-		switched = true
-		return s.Clone(ctx)
+		if e := s.Clone(ctx); e != nil {
+			return e
+		}
+		if e := c.Store.RecordSnapshot(id, sn, true); e != nil {
+			return e
+		}
+		return nil
 	})
 	if e != nil {
-		if switched {
+		if rt.RestoreCommitted(e) {
+			c.event(id, "runtime.error", textData("restore committed with a cleanup error: "+e.Error()))
+			return e
+		}
+		if switchAttempted {
 			recoverCtx, end := context.WithTimeout(context.Background(), 3*time.Second)
 			defer end()
 			if err := s.Switch(recoverCtx, previous); err != nil {
@@ -501,7 +564,7 @@ func (c *Core) checkpoint(ctx context.Context, id, tag, snapID string) error {
 		}
 		return errors.Join(e, os.Remove(filepath.Join(filepath.Dir(c.workspace(id)), "agent-sessions", restored)))
 	}
-	return c.Store.RecordSnapshot(id, sn, true)
+	return nil
 }
 
 var upgrade = websocket.Upgrader{CheckOrigin: sameOrigin, HandshakeTimeout: 4 * time.Second}
@@ -541,7 +604,7 @@ func (c *Core) stream(w http.ResponseWriter, r *http.Request, id string, after i
 	defer keep.Stop()
 	for {
 		wake := c.Store.Wait(id)
-		events, e := c.Store.Events(id, after)
+		events, more, e := c.Store.EventPage(id, after)
 		if e != nil {
 			return
 		}
@@ -555,7 +618,7 @@ func (c *Core) stream(w http.ResponseWriter, r *http.Request, id string, after i
 			}
 			after = ev.Seq
 		}
-		if len(events) == 128 {
+		if more {
 			continue
 		}
 		select {
@@ -580,7 +643,7 @@ func (c *Core) terminal(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	b.mu.Lock()
 	n := b.nodes[name]
-	if n == nil || b.retiring || b.checkpointing {
+	if n == nil || b.stopping != nil || b.checkpointing {
 		b.mu.Unlock()
 		fail(w, conflict("node is unavailable"))
 		return
@@ -594,20 +657,30 @@ func (c *Core) terminal(w http.ResponseWriter, r *http.Request, id string) {
 	var conn io.ReadWriteCloser
 	var e error
 	if mode == "shell" {
+		t, err := c.Store.Get(id)
+		if err != nil || (t.State != "RUNNING" && t.State != "IDLE") {
+			b.mu.Unlock()
+			if err == nil {
+				err = conflict("interactive shell requires a running or idle task")
+			}
+			fail(w, err)
+			return
+		}
+		// Register before the guest handshake so Interrupt can revoke a pending PTY.
+		j := &job{n, make(chan struct{})}
+		b.jobs[jid] = j
+		b.mu.Unlock()
+		defer c.finishJob(id, b, jid, j)
 		conn, e = n.Terminal(ctx, jid)
 		if e != nil {
-			b.mu.Unlock()
 			fail(w, e)
 			return
 		}
 		defer conn.Close()
-		j := &job{n, make(chan struct{})}
-		b.jobs[jid] = j
-		defer c.finishJob(id, b, jid, j)
 	} else {
+		b.mu.Unlock()
 		ch = n.Serial(ctx)
 	}
-	b.mu.Unlock()
 	ws, e := upgrade.Upgrade(w, r, nil)
 	if e != nil {
 		return

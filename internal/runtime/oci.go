@@ -248,12 +248,15 @@ func (m *Manager) CleanupAgent(ctx context.Context, taskID string) error {
 	} else if err != nil {
 		return err
 	}
+	var deleteErr error
 	if _, err := os.Stat(filepath.Join(dir, "oci", id)); err == nil {
-		if _, err := outputCommand(ctx, m.cfg.Crun, "--root", filepath.Join(dir, "oci"), "--cgroup-manager=cgroupfs", "delete", "--force", id); err != nil {
-			return fmt.Errorf("clean up Agent Box: %w", err)
-		}
+		_, deleteErr = outputCommand(ctx, m.cfg.Crun, "--root", filepath.Join(dir, "oci"), "--cgroup-manager=cgroupfs", "delete", "--force", id)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
+	}
+	// Remnants can outlive the crun process or its OCI state record.
+	if killErr := killGroup(ctx, filepath.Join(m.cfg.AgentCgroup, id)); killErr != nil {
+		return fmt.Errorf("clean up Agent Box: %w", errors.Join(deleteErr, killErr))
 	}
 	return os.RemoveAll(dir)
 }

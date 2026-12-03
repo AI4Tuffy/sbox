@@ -10,7 +10,7 @@ const output = resolve(process.env.SBOX_EVIDENCE_DIR || resolve(web, 'evidence')
 const executablePath = process.env.SBOX_CHROMIUM || undefined
 const viewport = { width: 1440, height: 900 }
 await mkdir(output, { recursive: true })
-const fixture = await serveFixture(resolve(web, 'dist'))
+const fixture = await serveFixture(resolve(process.env.SBOX_VERIFY_DIST || resolve(web, 'dist')))
 let browser
 const errors = []
 

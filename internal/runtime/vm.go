@@ -23,6 +23,7 @@ import (
 type virtualMachine struct {
 	node             *Node
 	socket, fsSocket string
+	fsGroup          string
 	fsCmd            *exec.Cmd
 	fsState          *sandboxProcess
 	client           *http.Client
@@ -36,10 +37,10 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 	if cid < 3 {
 		return errors.New("guest context IDs exhausted")
 	}
-	vm := &virtualMachine{node: n, socket: filepath.Join(n.dir, "vmm.sock"), fsSocket: filepath.Join(n.dir, "fs.sock")}
+	vm := &virtualMachine{node: n, socket: filepath.Join(n.dir, "vmm.sock"), fsSocket: filepath.Join(n.dir, "fs.sock"), fsGroup: filepath.Join(n.group, "virtiofs")}
 	n.vm = vm
 	n.diagnostics.onPanic = func() { n.fail(errors.New("guest kernel panicked")) }
-	if err := m.startFilesystem(ctx, vm); err != nil {
+	if err := m.startFilesystem(ctx, vm, false); err != nil {
 		return err
 	}
 	c := m.cfg
@@ -121,7 +122,10 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 	return err
 }
 
-func (m *Manager) startFilesystem(ctx context.Context, vm *virtualMachine) error {
+func (m *Manager) startFilesystem(ctx context.Context, vm *virtualMachine, expectedExit bool) error {
+	if err := os.Mkdir(vm.fsGroup, 0755); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
 	for _, path := range []string{vm.fsSocket, vm.fsSocket + ".pid"} {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -149,12 +153,31 @@ func (m *Manager) startFilesystem(ctx context.Context, vm *virtualMachine) error
 	}
 
 	cmd.Stdout, cmd.Stderr = &vm.node.diagnostics, &vm.node.diagnostics
-	state, err := vm.node.start(cmd)
+	state, err := vm.node.startInGroup(cmd, vm.fsGroup, expectedExit)
 	if err != nil {
 		return err
 	}
 	vm.fsCmd, vm.fsState = cmd, state
-	return waitSocket(ctx, vm.fsSocket)
+	return waitSocket(ctx, vm.fsSocket, state.done)
+}
+
+func (v *virtualMachine) expectFilesystemExit(expected bool) bool {
+	v.node.stateMu.Lock()
+	defer v.node.stateMu.Unlock()
+	if _, alive := v.node.processes[v.fsCmd]; !alive {
+		return false
+	}
+	v.fsState.expected = expected
+	return true
+}
+
+func (v *virtualMachine) delete(ctx context.Context) error {
+	err := v.api(ctx, "vm.delete", nil)
+	var reply *vmAPIError
+	if errors.As(err, &reply) && reply.code == http.StatusNotFound {
+		return nil
+	}
+	return err
 }
 
 func dialCHV(path string) func(context.Context) (net.Conn, error) {

@@ -3,6 +3,7 @@ package control
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"github.com/gorilla/websocket"
 	"io"
 	"net/http"
@@ -123,5 +124,126 @@ func TestHTTPBoundaryReplayAndNodeFailure(t *testing.T) {
 	v, _ = db.Get(v.ID)
 	if v.State != "IDLE" {
 		t.Fatal(v)
+	}
+}
+
+func TestInterruptedCallerAndConcurrentBudgetPauseShareCleanup(t *testing.T) {
+	dir := t.TempDir()
+	db, err := state.Open(filepath.Join(dir, "sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	core := New(db, runtime.New(runtime.Config{StateDir: dir}), dir, "token", proxy.Config{})
+	defer core.Close()
+	task, err := core.create(createInput{Name: "coalesced"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.box(task.ID)
+	b.op.Lock() // Hold cleanup at a deterministic admission barrier.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err = core.interrupt(ctx, task.ID, false); !errors.Is(err, context.Canceled) {
+		b.op.Unlock()
+		t.Fatal(err)
+	}
+	if err = core.interrupt(ctx, task.ID, true); !errors.Is(err, context.Canceled) {
+		b.op.Unlock()
+		t.Fatal(err)
+	}
+	b.op.Unlock()
+	if err = core.interrupt(t.Context(), task.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	current, err := db.Get(task.ID)
+	if err != nil || current.State != "PAUSED" {
+		t.Fatal(current, err)
+	}
+	all, err := db.Events(task.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var changes []string
+	for _, v := range all {
+		if v.Kind == "task.state" {
+			var task state.Task
+			if err = json.Unmarshal(v.Data, &task); err != nil {
+				t.Fatal(err)
+			}
+			changes = append(changes, task.State)
+		}
+	}
+	if strings.Join(changes, ",") != "INTERRUPTING,PAUSED" {
+		t.Fatal(changes)
+	}
+}
+
+func TestLogoutRevokesOnlyThisBrowserAndDisconnectsStream(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "db")
+	db, err := state.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	core := New(db, runtime.New(runtime.Config{StateDir: dir}), dir, "fixture-operator-token", proxy.Config{})
+	srv := httptest.NewServer(core.HTTP(fstest.MapFS{}))
+	defer srv.Close()
+	t.Cleanup(func() { core.Close(); db.Close() })
+	login := func() *http.Cookie {
+		resp, err := http.Post(srv.URL+"/api/v1/login", "application/json", strings.NewReader(`{"token":"fixture-operator-token"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 204 || len(resp.Cookies()) != 1 {
+			t.Fatal(resp.Status)
+		}
+		return resp.Cookies()[0]
+	}
+	first, second := login(), login()
+	if first.Value == second.Value {
+		t.Fatal("sessions issued within the same second must differ")
+	}
+	task, err := core.create(createInput{Name: "scope"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/tasks/" + task.ID + "/stream"
+	ws, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Cookie": []string{first.Name + "=" + first.Value}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+	ws.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if _, _, err = ws.ReadMessage(); err != nil {
+		t.Fatal(err)
+	}
+	request := func(cookie *http.Cookie, method, path string) int {
+		req, err := http.NewRequest(method, srv.URL+"/api/v1/"+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.AddCookie(cookie)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		return res.StatusCode
+	}
+	if request(first, "POST", "logout") != 204 || request(first, "GET", "tasks") != 401 || request(second, "GET", "tasks") != 200 {
+		t.Fatal("session revocation scope")
+	}
+	if _, _, err = ws.ReadMessage(); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("live stream did not close on logout: %v", err)
+	}
+	reopened, err := state.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if !reopened.SessionRevoked(first.Value) || reopened.SessionRevoked(second.Value) {
+		t.Fatal("revocation failed to persist")
 	}
 }

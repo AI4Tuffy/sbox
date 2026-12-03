@@ -109,7 +109,7 @@ func (t *taskNetwork) rules() string {
 	b.WriteString("}\n}\n")
 	return b.String()
 }
-func (m *Manager) attachNetwork(ctx context.Context, n *Node) (err error) {
+func (m *Manager) attachNetwork(ctx context.Context, n *Node) error {
 	if os.Getenv("SBOX_NETWORK_ENABLED") != "1" {
 		if n.spec.Network == "offline" || n.spec.Network == "" {
 			return nil
@@ -147,26 +147,10 @@ func (m *Manager) attachNetwork(ctx context.Context, n *Node) (err error) {
 		return e
 	}
 	t := m.networks[n.spec.TaskID]
-	if t == nil {
-		t = &taskNetwork{ns: key(n.spec.TaskID, "network"), links: map[string]*link{}}
-		if e := ip(ctx, "netns", "add", t.ns); e != nil {
-			return e
-		}
+	fresh := t == nil
+	if fresh {
+		t = &taskNetwork{ns: taskNS, links: map[string]*link{}}
 		m.networks[n.spec.TaskID] = t
-		defer func() {
-			if err != nil && len(t.links) == 0 {
-				delete(m.networks, n.spec.TaskID)
-				err = errors.Join(err, ip(context.Background(), "netns", "del", t.ns))
-			}
-		}()
-		for _, args := range [][]string{{"link", "add", "br-lab", "type", "bridge"}, {"addr", "add", "10.82.0.1/24", "dev", "br-lab"}, {"link", "set", "br-lab", "up"}, {"link", "set", "lo", "up"}} {
-			if e := t.in(ctx, args...); e != nil {
-				return e
-			}
-		}
-		if e := t.nft(ctx, "add table bridge sbox\n"+t.rules()+"table inet sboxraw { chain raw { type filter hook prerouting priority raw; iifname \"br-lab\" notrack; } chain out { type filter hook output priority raw; oifname \"br-lab\" notrack; } }\n"); e != nil {
-			return e
-		}
 	}
 	used := map[int]bool{}
 	for _, l := range t.links {
@@ -187,27 +171,41 @@ func (m *Manager) attachNetwork(ctx context.Context, n *Node) (err error) {
 	l.policy.Store(p)
 	t.links[l.dev] = l
 	n.network = l
-	// Node.Stop releases partially-created interfaces through the same path.
+	// Reserve ownership before starting each operation. A command can create
+	// the object and lose its acknowledgement if its context expires.
+	if fresh {
+		if e := ip(ctx, "netns", "add", t.ns); e != nil {
+			return e
+		}
+		for _, args := range [][]string{{"link", "add", "br-lab", "type", "bridge"}, {"addr", "add", "10.82.0.1/24", "dev", "br-lab"}, {"link", "set", "br-lab", "up"}, {"link", "set", "lo", "up"}} {
+			if e := t.in(ctx, args...); e != nil {
+				return e
+			}
+		}
+		if e := t.nft(ctx, "add table bridge sbox\n"+t.rules()+"table inet sboxraw { chain raw { type filter hook prerouting priority raw; iifname \"br-lab\" notrack; } chain out { type filter hook output priority raw; oifname \"br-lab\" notrack; } }\n"); e != nil {
+			return e
+		}
+	}
 	if n.spec.Level == "L1" {
-		l.peerNS = key(n.spec.TaskID, n.spec.Name, "netns")
+		l.peerNS = peerNS
+		l.hasPeer = true
 		if e := ip(ctx, "netns", "add", l.peerNS); e != nil {
 			return e
 		}
-		l.hasPeer = true
+		l.hasDev = true
 		if e := t.in(ctx, "link", "add", l.dev, "type", "veth", "peer", "name", "eth0", "netns", l.peerNS); e != nil {
 			return e
 		}
-		l.hasDev = true
 		for _, args := range [][]string{{"link", "set", "eth0", "address", l.mac}, {"addr", "add", l.addr + "/24", "dev", "eth0"}, {"link", "set", "eth0", "up"}, {"link", "set", "lo", "up"}} {
 			if e := ip(ctx, append([]string{"-n", l.peerNS}, args...)...); e != nil {
 				return e
 			}
 		}
 	} else {
+		l.hasDev = true
 		if e := t.in(ctx, "tuntap", "add", "dev", l.dev, "mode", "tap"); e != nil {
 			return e
 		}
-		l.hasDev = true
 	}
 	if e := t.in(ctx, "link", "set", l.dev, "master", "br-lab"); e != nil {
 		return e
@@ -244,23 +242,81 @@ func (l *link) close(ctx context.Context, taskID string) error {
 	if _, ok := l.task.links[l.dev]; !ok {
 		return nil
 	}
-	var e error
+	l.policy.Store("offline")
 	if l.gateway != nil {
-		e = l.gateway.close()
-	}
-	if l.hasDev {
-		e = errors.Join(e, l.task.in(ctx, "link", "del", l.dev))
+		if err := l.gateway.close(); err != nil {
+			return err
+		}
+		l.gateway = nil
 	}
 	if l.hasPeer {
-		e = errors.Join(e, ip(ctx, "netns", "del", l.peerNS))
+		if err := removeNetworkNamespace(ctx, l.peerNS); err != nil {
+			return err
+		}
+		l.hasPeer = false
+	}
+	if len(l.task.links) == 1 {
+		if err := removeNetworkNamespace(ctx, l.task.ns); err != nil {
+			return err
+		}
+		delete(m.networks, taskID)
+	} else {
+		if l.hasDev {
+			if err := l.task.removeLink(ctx, l.dev); err != nil {
+				return err
+			}
+			l.hasDev = false
+		}
+		if err := l.task.nft(ctx, l.task.rules()); err != nil {
+			return err
+		}
 	}
 	delete(l.task.links, l.dev)
-	if len(l.task.links) == 0 {
-		delete(m.networks, taskID)
-		return errors.Join(e, ip(ctx, "netns", "del", l.task.ns))
-	}
-	return errors.Join(e, l.task.nft(ctx, l.task.rules()))
+	return nil
 }
+
+func removeNetworkNamespace(ctx context.Context, name string) error {
+	path := filepath.Join("/run/netns", name)
+	if _, err := os.Lstat(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	err := ip(ctx, "netns", "del", name)
+	if err != nil {
+		if _, check := os.Lstat(path); errors.Is(check, os.ErrNotExist) {
+			return nil
+		}
+	}
+	return err
+}
+
+func (t *taskNetwork) removeLink(ctx context.Context, device string) error {
+	err := t.in(ctx, "link", "del", device)
+	if err == nil {
+		return nil
+	}
+	// Deleting the peer namespace may already have removed a veth. Query the
+	// current namespace before treating a failed deletion as incomplete.
+	data, probeErr := outputCommand(ctx, "ip", "-n", t.ns, "-j", "link", "show")
+	if probeErr != nil {
+		return errors.Join(err, probeErr)
+	}
+	var links []struct {
+		Name string `json:"ifname"`
+	}
+	if probeErr := json.Unmarshal(data, &links); probeErr != nil {
+		return errors.Join(err, probeErr)
+	}
+	for _, link := range links {
+		if link.Name == device {
+			return err
+		}
+	}
+	return nil
+}
+
 func (n *Node) SetNetwork(ctx context.Context, p string) error {
 	if !policyValid(p) {
 		return errors.New("invalid network policy")
@@ -274,6 +330,9 @@ func (n *Node) SetNetwork(ctx context.Context, p string) error {
 	}
 	l.manager.netMu.Lock()
 	defer l.manager.netMu.Unlock()
+	if l.task.links[l.dev] != l || l.gateway == nil {
+		return unavailable("node network link is being removed")
+	}
 	old := l.policy.Load().(string)
 	if old == p {
 		return nil
@@ -369,12 +428,7 @@ func recoverNamespaces(ctx context.Context, dir string) error {
 		if _, e = hex.DecodeString(hexID); e != nil {
 			return e
 		}
-		if _, e = os.Stat(filepath.Join("/run/netns", name)); errors.Is(e, os.ErrNotExist) {
-			continue
-		} else if e != nil {
-			return e
-		}
-		if e = ip(ctx, "netns", "del", name); e != nil {
+		if e = removeNetworkNamespace(ctx, name); e != nil {
 			return e
 		}
 	}

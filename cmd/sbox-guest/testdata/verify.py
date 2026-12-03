@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import array
 import concurrent.futures
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import shutil
@@ -56,7 +57,8 @@ def check_terminal(socket_path):
     print("PASS binary PTY input and output")
 
 
-def run(root):
+@contextmanager
+def guest_fixture(root, force_channel=False):
     for directory in ["dev/pts", "bin", "run", "workspace"]:
         (root / directory).mkdir(parents=True)
     (root / "dev/null").touch()
@@ -78,6 +80,8 @@ exec chroot "$root" /guest "$@"
 '''
     inside = None
     try:
+        if force_channel:
+            raise PermissionError("fixture requested inherited transport")
         probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         probe.close()
         socket_path = root / "run/guest.sock"
@@ -96,6 +100,21 @@ exec chroot "$root" /guest "$@"
         inside.close()
     try:
         ready(socket_path, process)
+        yield socket_path, framing
+    finally:
+        if isinstance(socket_path, socket.socket):
+            socket_path.close()
+        process.terminate()
+        try:
+            process.wait(2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(2)
+        process.stderr.close()
+
+
+def run(root):
+    with guest_fixture(root) as (socket_path, framing):
         deadline = request(socket_path, op="exec", id="unicode", argv=["fixture", "α\U0001F642\u2028"], timeout_ms=500)
         assert deadline["ok"] and deadline["head"] == "α\U0001F642\u2028\n", deadline
         print(f"PASS {framing} framing and Unicode arguments")
@@ -141,16 +160,6 @@ exec chroot "$root" /guest "$@"
         assert not request(socket_path, op="exec", id="blocked", argv=["fixture", "unused"])["ok"]
         assert not list(outside.iterdir())
         print("PASS symlink target stayed outside the log sink")
-    finally:
-        if isinstance(socket_path, socket.socket):
-            socket_path.close()
-        process.terminate()
-        try:
-            process.wait(2)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(2)
-        process.stderr.close()
 
 
 if __name__ == "__main__":

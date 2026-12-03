@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -21,5 +22,15 @@ func TestNetworkRulesRestrictEachPort(t *testing.T) {
 	}
 	if strings.Contains(rules, "port2") {
 		t.Fatal("offline port admitted")
+	}
+}
+
+func TestSetNetworkRejectsRemovedLink(t *testing.T) {
+	manager := New(Config{})
+	task := &taskNetwork{links: map[string]*link{}}
+	l := &link{manager: manager, task: task, dev: "port2"}
+	l.policy.Store("offline")
+	if err := (&Node{network: l}).SetNetwork(t.Context(), "pull-only"); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("unexpected error for retired link: %v", err)
 	}
 }

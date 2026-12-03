@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -29,16 +30,22 @@ type job struct {
 	node *rt.Node
 	done chan struct{}
 }
+type interruption struct {
+	done  chan struct{}
+	pause bool
+	err   error
+}
 type live struct {
 	op            sync.Mutex // admission to configuration, checkpoints and agent launch
 	mu            sync.Mutex
 	nodes         map[string]*rt.Node
+	cleanup       map[string]*rt.Node
 	jobs          map[string]*job
 	agent         *agent.Session
 	cancel        context.CancelFunc
-	bootCancel    context.CancelFunc
+	opCancel      context.CancelFunc
 	running       bool
-	retiring      bool
+	stopping      *interruption
 	checkpointing bool
 	servers       []*http.Server
 }
@@ -64,7 +71,7 @@ func (c *Core) box(id string) *live {
 	defer c.mu.Unlock()
 	v := c.lives[id]
 	if v == nil {
-		v = &live{nodes: map[string]*rt.Node{}, jobs: map[string]*job{}}
+		v = &live{nodes: map[string]*rt.Node{}, cleanup: map[string]*rt.Node{}, jobs: map[string]*job{}}
 		c.lives[id] = v
 	}
 	return v
@@ -164,13 +171,11 @@ func (c *Core) release(id string, b *live, stopNodes bool) error {
 	b.cancel = nil
 	b.servers = nil
 	b.running = false
-	var nodes []*rt.Node
 	if stopNodes {
-		for _, n := range b.nodes {
-			nodes = append(nodes, n)
-		}
-		b.nodes = map[string]*rt.Node{}
+		maps.Copy(b.cleanup, b.nodes)
+		clear(b.nodes)
 	}
+	nodes := maps.Clone(b.cleanup)
 	b.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -181,6 +186,14 @@ func (c *Core) release(id string, b *live, stopNodes bool) error {
 	}
 	ctx, end := context.WithTimeout(context.Background(), 10*time.Second)
 	defer end()
+	type stopResult struct {
+		name string
+		err  error
+	}
+	stops := make(chan stopResult, len(nodes))
+	for name, node := range nodes {
+		go func() { stops <- stopResult{name, c.stopNode(ctx, b, name, node)} }()
+	}
 	if s != nil {
 		select {
 		case <-s.Done():
@@ -189,19 +202,40 @@ func (c *Core) release(id string, b *live, stopNodes bool) error {
 		}
 	}
 	result = errors.Join(result, c.Runtime.CleanupAgent(ctx, id))
-	for _, n := range nodes {
-		result = errors.Join(result, n.Stop(ctx))
+	status := make(map[string]string, len(nodes))
+	for range nodes {
+		item := <-stops
+		status[item.name] = "STOPPED"
+		if item.err != nil {
+			status[item.name] = "FAILED"
+			result = errors.Join(result, item.err)
+		}
 	}
 	if len(nodes) > 0 {
 		result = errors.Join(result, c.Store.Update(id, "task.updated", func(t *state.Task) error {
 			for i := range t.Nodes {
-				t.Nodes[i].State = "STOPPED"
-				t.Nodes[i].PSS = nil
+				if st, ok := status[t.Nodes[i].Name]; ok {
+					t.Nodes[i].State = st
+					t.Nodes[i].PSS = nil
+				}
 			}
 			return nil
 		}))
 	}
 	return result
+}
+
+// Retain failed teardown handles outside the map used for command admission.
+func (c *Core) stopNode(ctx context.Context, b *live, name string, n *rt.Node) error {
+	if err := n.Stop(ctx); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.cleanup[name] == n {
+		delete(b.cleanup, name)
+	}
+	return nil
 }
 func (c *Core) unix(b *live, path string, h http.Handler) error {
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -235,7 +269,13 @@ func (c *Core) start(ctx context.Context, t state.Task, b *live) error {
 	for _, ns := range t.Nodes {
 		b.mu.Lock()
 		n := b.nodes[ns.Name]
+		stale := b.cleanup[ns.Name]
 		b.mu.Unlock()
+		if stale != nil {
+			if err := c.stopNode(ctx, b, ns.Name, stale); err != nil {
+				return err
+			}
+		}
 		if n != nil {
 			continue
 		}
@@ -331,9 +371,10 @@ func (c *Core) watchNode(id, name string, b *live, n *rt.Node) {
 		return
 	}
 	delete(b.nodes, name)
+	b.cleanup[name] = n
 	diagnostic := map[string]any{"text": n.Err().Error(), "node": name, "serial": n.Diagnostics()}
 	c.event(id, "runtime.error", diagnostic)
-	if b.agent != nil && b.running && !b.retiring {
+	if b.agent != nil && b.running && b.stopping == nil {
 		session := b.agent
 		encoded, e := json.Marshal(diagnostic)
 		if e != nil {
@@ -362,31 +403,43 @@ func (c *Core) watchNode(id, name string, b *live, n *rt.Node) {
 	c.workers.Go(func() {
 		ctx, end := context.WithTimeout(context.Background(), 5*time.Second)
 		defer end()
-		if e := n.Stop(ctx); e != nil {
+		if e := c.stopNode(ctx, b, name, n); e != nil {
 			c.event(id, "runtime.error", textData(e.Error()))
 		}
 	})
 }
 func (c *Core) consume(id string, b *live, s *agent.Session) {
-	for ev := range s.Events() {
-		c.event(id, ev.Kind, ev.Data)
-		if ev.Kind != "agent.raw" {
-			continue
+	stream := s.Events()
+	batch := make([]state.PendingEvent, 0, 64)
+	for ev := range stream {
+		batch = batch[:0]
+		total := 0
+		// Drain only what is already queued, stopping at the next transition.
+		// An isolated token incurs no intentional batching delay.
+	drain:
+		for {
+			batch = append(batch, state.PendingEvent{Kind: ev.Kind, Data: ev.Data})
+			total += len(ev.Data)
+			if ev.TurnEnded || ev.TurnFailed || len(batch) == cap(batch) || total >= 256<<10 {
+				break
+			}
+			select {
+			case next, ok := <-stream:
+				if !ok {
+					break drain
+				}
+				ev = next
+			default:
+				break drain
+			}
 		}
-		var v struct {
-			Type    string
-			Command string
-			IsError bool `json:"is_error"`
-			Success *bool
-			Error   string
+		if err := c.Store.AppendBatch(id, batch); err != nil {
+			panic(err)
 		}
-		if e := json.Unmarshal(ev.Data, &v); e != nil {
-			panic(e)
-		}
-		failed := v.Type == "result" && v.IsError || (v.Type == "response" && v.Command == "prompt" && v.Success != nil && !*v.Success)
-		if failed {
+		clear(batch)
+		if ev.TurnFailed {
 			b.mu.Lock()
-			if b.agent == s && !b.retiring {
+			if b.agent == s && b.stopping == nil {
 				b.running = false
 				c.event(id, "runtime.error", textData("agent rejected or failed the turn"))
 				if e := c.set(id, "FAILED"); e != nil {
@@ -396,13 +449,12 @@ func (c *Core) consume(id string, b *live, s *agent.Session) {
 			b.mu.Unlock()
 			continue
 		}
-		ended := v.Type == "agent_end" || v.Type == "result"
-		if !ended {
+		if !ev.TurnEnded {
 			continue
 		}
 		b.mu.Lock()
 		if b.agent == s {
-			if !b.retiring {
+			if b.stopping == nil {
 				pending, sendErr := s.NextFollowUp()
 				if sendErr != nil {
 					c.event(id, "runtime.error", textData(sendErr.Error()))
@@ -434,7 +486,7 @@ func (c *Core) consume(id string, b *live, s *agent.Session) {
 		return
 	}
 	b.running = false
-	if !b.retiring {
+	if b.stopping == nil {
 		msg := "agent process exited"
 		if e := s.Err(); e != nil {
 			msg = e.Error()
@@ -458,7 +510,7 @@ func (c *Core) message(ctx context.Context, id, kind, msg string) error {
 		b.mu.Unlock()
 		return e
 	}
-	if t.State == "PAUSED" || t.State == "INTERRUPTING" || b.retiring {
+	if t.State == "PAUSED" || t.State == "INTERRUPTING" || b.stopping != nil {
 		b.mu.Unlock()
 		return conflict("task is paused or interrupting")
 	}
@@ -478,11 +530,11 @@ func (c *Core) message(ctx context.Context, id, kind, msg string) error {
 	boot, stop := context.WithCancel(ctx)
 	endBoot := context.AfterFunc(c.ctx, stop)
 	defer endBoot()
-	b.bootCancel = stop
+	b.opCancel = stop
 	b.running = true
 	e = c.set(id, "RUNNING")
 	b.mu.Unlock()
-	defer func() { stop(); b.mu.Lock(); b.bootCancel = nil; b.mu.Unlock() }()
+	defer func() { stop(); b.mu.Lock(); b.opCancel = nil; b.mu.Unlock() }()
 	if e != nil {
 		return e
 	}
@@ -503,7 +555,7 @@ func (c *Core) message(ctx context.Context, id, kind, msg string) error {
 	}
 	if e == nil {
 		b.mu.Lock()
-		if b.retiring {
+		if b.stopping != nil {
 			b.mu.Unlock()
 			return conflict("interrupt in progress")
 		}
@@ -541,7 +593,7 @@ func (c *Core) message(ctx context.Context, id, kind, msg string) error {
 		e = errors.Join(e, c.release(id, b, true))
 		c.event(id, "runtime.error", textData(e.Error()))
 		b.mu.Lock()
-		if !b.retiring {
+		if b.stopping == nil {
 			if se := c.set(id, "FAILED"); se != nil {
 				e = errors.Join(e, se)
 			}
@@ -560,31 +612,56 @@ func (c *Core) pause(id string) {
 func (c *Core) interrupt(ctx context.Context, id string, pause bool) error {
 	b := c.box(id)
 	b.mu.Lock()
-	t, e := c.Store.Get(id)
-	if e != nil {
-		b.mu.Unlock()
-		return e
+	flight := b.stopping
+	if flight == nil {
+		t, err := c.Store.Get(id)
+		if err != nil || t.State == "PAUSED" {
+			b.mu.Unlock()
+			return err
+		}
+		if err := c.set(id, "INTERRUPTING"); err != nil {
+			b.mu.Unlock()
+			return err
+		}
+		flight = &interruption{done: make(chan struct{}), pause: pause}
+		b.stopping = flight
+		if b.opCancel != nil {
+			b.opCancel()
+		}
+		// Revocation belongs to the daemon, even when the HTTP caller disconnects.
+		c.workers.Go(func() {
+			cleanup, end := context.WithTimeout(context.Background(), 15*time.Second)
+			defer end()
+			b.op.Lock()
+			defer b.op.Unlock()
+			err := c.stopActive(cleanup, id, b)
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			next := "IDLE"
+			if flight.pause {
+				next = "PAUSED"
+			}
+			if err != nil {
+				next = "FAILED"
+			}
+			flight.err = errors.Join(err, c.set(id, next))
+			b.stopping = nil
+			close(flight.done)
+		})
+	} else if pause {
+		flight.pause = true
 	}
-	if b.retiring {
-		b.mu.Unlock()
-		return conflict("interrupt in progress")
-	}
-	if t.State == "PAUSED" {
-		b.mu.Unlock()
-		return nil
-	}
-	b.retiring = true
-	if b.bootCancel != nil {
-		b.bootCancel()
-	}
-	e = c.set(id, "INTERRUPTING")
 	b.mu.Unlock()
-	defer func() { b.mu.Lock(); b.retiring = false; b.mu.Unlock() }()
-	if e != nil {
-		return e
+	select {
+	case <-flight.done:
+		return flight.err
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	b.op.Lock()
-	defer b.op.Unlock()
+}
+
+func (c *Core) stopActive(ctx context.Context, id string, b *live) error {
+	var e error
 	b.mu.Lock()
 	s := b.agent
 	jobs := make(map[string]*job, len(b.jobs))
@@ -632,21 +709,14 @@ func (c *Core) interrupt(ctx context.Context, id string, pause bool) error {
 		b.running = false
 		b.mu.Unlock()
 	}
-	next := "IDLE"
-	if pause {
-		next = "PAUSED"
-	}
-	if e != nil {
-		next = "FAILED"
-	}
-	return errors.Join(e, c.set(id, next))
+	return e
 }
 func (c *Core) exec(ctx context.Context, id, name string, argv []string, timeout time.Duration) (rt.Result, error) {
 	b := c.box(id)
 	b.mu.Lock()
 	n := b.nodes[name]
 	t, e := c.Store.Get(id)
-	if e != nil || b.retiring || b.checkpointing || n == nil || t.State != "RUNNING" {
+	if e != nil || b.stopping != nil || b.checkpointing || n == nil || t.State != "RUNNING" {
 		b.mu.Unlock()
 		return rt.Result{}, errors.Join(conflict("node has no active execution lease"), e)
 	}
@@ -671,7 +741,7 @@ func (c *Core) finishJob(id string, b *live, jid string, j *job) {
 	defer b.mu.Unlock()
 	delete(b.jobs, jid)
 	close(j.done)
-	if len(b.jobs) == 0 && !b.running && !b.retiring {
+	if len(b.jobs) == 0 && !b.running && b.stopping == nil {
 		t, e := c.Store.Get(id)
 		if e != nil {
 			panic(e)

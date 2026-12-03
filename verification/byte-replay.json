@@ -1,0 +1,40 @@
+{
+  "browser": "158.0.8127.0",
+  "backlog": {
+    "start": 1,
+    "end": 156
+  },
+  "saturated": 1,
+  "pages": [
+    {
+      "cursor": 22,
+      "count": 2,
+      "bytes": 396285,
+      "hasMore": true
+    },
+    {
+      "cursor": 24,
+      "count": 2,
+      "bytes": 396285,
+      "hasMore": true
+    },
+    {
+      "cursor": 26,
+      "count": 1,
+      "bytes": 198143,
+      "hasMore": true
+    },
+    {
+      "cursor": 27,
+      "count": 1,
+      "bytes": 4500144,
+      "hasMore": true
+    },
+    {
+      "cursor": 28,
+      "count": 128,
+      "bytes": 16588,
+      "hasMore": false
+    }
+  ]
+}

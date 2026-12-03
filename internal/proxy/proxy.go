@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"sbox/internal/state"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -58,6 +59,11 @@ func reject(w http.ResponseWriter, code int, msg string) {
 }
 
 type request struct {
+	Tools       []struct{ Type string }
+	WebSearch   json.RawMessage `json:"web_search_options"`
+	ServiceTier string          `json:"service_tier"`
+	Modalities  []string
+
 	Model         string
 	Max           int64 `json:"max_tokens"`
 	Completion    int64 `json:"max_completion_tokens"`
@@ -67,60 +73,12 @@ type request struct {
 		Usage bool `json:"include_usage"`
 	} `json:"stream_options"`
 }
-type usage struct {
-	Input      int64 `json:"input_tokens"`
-	Read       int64 `json:"cache_read_input_tokens"`
-	Write      int64 `json:"cache_creation_input_tokens"`
-	Output     int64 `json:"output_tokens"`
-	Prompt     int64 `json:"prompt_tokens"`
-	Completion int64 `json:"completion_tokens"`
-	Details    struct {
-		Cached int64 `json:"cached_tokens"`
-	} `json:"prompt_tokens_details"`
-}
 
-func (u usage) cost(p Tariff) int64 {
-	return (u.Input+u.Prompt-u.Details.Cached)*p.Input + (u.Read+u.Details.Cached)*p.Cached + u.Write*p.CacheWrite + (u.Output+u.Completion)*p.Output
-}
-
-type meter struct {
-	u        usage
-	terminal bool
-	seen     bool
-}
-
-func (m *meter) parse(b []byte) error {
-	if bytes.Equal(b, []byte("[DONE]")) {
-		m.terminal = true
-		return nil
-	}
-	var ev struct {
-		Type    string
-		Usage   *usage
-		Message struct{ Usage *usage }
-	}
-	if e := json.Unmarshal(b, &ev); e != nil {
-		return e
-	}
-	if ev.Type == "message_stop" {
-		m.terminal = true
-	}
-	if ev.Message.Usage != nil {
-		m.u = *ev.Message.Usage
-		m.seen = true
-	}
-	if ev.Usage != nil {
-		if ev.Type == "message_delta" {
-			m.u.Output = ev.Usage.Output
-		} else {
-			m.u = *ev.Usage
-		}
-		m.seen = true
-	}
-	return nil
-}
 func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok {
+		token = ""
+	}
 	if r.Header.Get("x-api-key") != "" {
 		token = r.Header.Get("x-api-key")
 	}
@@ -143,7 +101,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(w, 400, "invalid request or unpriced model")
 		return
 	}
-	if !tokenPriced(raw) {
+	if !in.tokenPriced() {
 		reject(w, 400, "unpriced provider service or tool")
 		return
 	}
@@ -158,10 +116,13 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	p := c.Tariff
 	held := p.MaxInput*max(p.Cached, p.CacheWrite, p.Input) + maxOutput*p.Output
+	pause := sync.OnceFunc(h.Pause)
 	if e = h.Store.Reserve(h.Task, held); e != nil {
 		if errors.Is(e, state.ErrBudget) {
-			h.Pause()
+			pause()
 			reject(w, 429, e.Error())
+		} else if errors.Is(e, state.ErrTaskInactive) {
+			reject(w, 409, e.Error())
 		} else {
 			reject(w, 503, "accounting unavailable")
 		}
@@ -169,17 +130,21 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// On ambiguous upstream disconnect, the reserved charge remains conservative.
 	actual := held
+	basis := "no_complete_receipt"
+	var reported int64
 	var booked int64
 	defer func() {
-		if e := h.Store.Settle(h.Task, held-booked, actual-booked); e != nil {
-			panic(e)
+		if held != booked || actual != booked || basis != "" {
+			if e := h.Store.FinishCharge(h.Task, held-booked, actual-booked, basis, reported); e != nil {
+				panic(e)
+			}
 		}
 		t, e := h.Store.Get(h.Task)
 		if e != nil {
 			panic(e)
 		}
 		if t.Spent >= t.Budget {
-			h.Pause()
+			pause()
 		}
 	}()
 	ctx, cancel := context.WithCancel(r.Context())
@@ -203,10 +168,11 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		if res.StatusCode >= 400 && res.StatusCode < 500 {
+			basis = ""
 			actual = 0
 		}
 		if res.StatusCode == 429 {
-			h.Pause()
+			pause()
 		}
 		reject(w, res.StatusCode, "model upstream rejected the request")
 		return
@@ -214,7 +180,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ct := res.Header.Get("Content-Type")
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Cache-Control", "no-store")
-	m := meter{}
+	m := meter{messages: r.URL.Path == "/v1/messages"}
 	if in.Stream {
 		if !strings.HasPrefix(ct, "text/event-stream") {
 			reject(w, 502, "model did not return SSE")
@@ -222,108 +188,117 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		flush := http.NewResponseController(w)
 		buf := make([]byte, 16<<10)
-		var pending []byte
+		var decoder sseEvents
+		sent := false
+		observe := func(data []byte) error {
+			if err := m.observe(data, p, true); err != nil {
+				return err
+			}
+			if m.cost > held {
+				// The configured ceiling and the provider's accounting disagree.
+				// Preserve the report separately from the funded ledger.
+				reported = m.cost
+				basis = "receipt_above_reservation"
+				pause()
+				return state.ErrBudget
+			}
+			if delta := m.cost - booked; delta > 0 {
+				if err := h.Store.Settle(h.Task, delta, delta); err != nil {
+					panic(err)
+				}
+				booked = m.cost
+				if booked == held {
+					balance, err := h.Store.Get(h.Task)
+					if err != nil {
+						panic(err)
+					}
+					if balance.Spent >= balance.Budget {
+						pause()
+						if m.final {
+							basis = ""
+						}
+						return state.ErrBudget
+					}
+				}
+			}
+			if m.final && m.terminal {
+				basis = ""
+				actual = m.cost
+			}
+			return nil
+		}
 		for {
 			n, readErr := res.Body.Read(buf)
-			chunk := buf[:n]
-			rest := chunk
-			for len(rest) > 0 {
-				line, end, complete := bytes.Cut(rest, []byte{'\n'})
-				if len(pending)+len(line) > 2<<20 {
-					return
-				}
-				if !complete {
-					pending = append(pending, line...)
-					break
-				}
-				if len(pending) > 0 {
-					pending = append(pending, line...)
-					line = pending
-				}
-				if bytes.HasPrefix(line, []byte("data:")) {
-					if m.parse(bytes.TrimSpace(line[5:])) != nil {
-						return
-					}
-					cost := m.u.cost(p)
-					if cost < booked {
-						return
-					}
-					if cost > held {
-						actual = cost
-						fmt.Fprint(w, "event: error\ndata: {\"error\":\"SBOX_BUDGET_EXCEEDED\"}\n\n")
-						flush.Flush()
-						h.Pause()
-						return
-					}
-					if delta := cost - booked; delta > 0 {
-						if e := h.Store.Settle(h.Task, delta, delta); e != nil {
-							panic(e)
-						}
-						booked = cost
-					}
-				}
-				pending = pending[:0]
-				rest = end
-			}
 			if n > 0 {
-				if _, e = w.Write(chunk); e != nil {
+				if err := decoder.feed(buf[:n], observe); err != nil {
+					if !sent {
+						if errors.Is(err, state.ErrBudget) {
+							reject(w, 429, err.Error())
+						} else {
+							reject(w, 502, "invalid model stream")
+						}
+					} else {
+						reason := "SBOX_INVALID_MODEL_STREAM"
+						if errors.Is(err, state.ErrBudget) {
+							reason = state.ErrBudget.Error()
+						}
+						fmt.Fprintf(w, "\n\nevent: error\ndata: {\"error\":\"%s\"}\n\n", reason)
+						flush.Flush()
+					}
 					return
 				}
-				if e = flush.Flush(); e != nil {
+				if _, err := w.Write(buf[:n]); err != nil {
+					return
+				}
+				sent = true
+				if err := flush.Flush(); err != nil {
 					return
 				}
 			}
 			if readErr != nil {
-				if readErr != io.EOF {
-					return
-				}
-				break
+				return
 			}
 		}
 	} else {
 		b, e := io.ReadAll(io.LimitReader(res.Body, (8<<20)+1))
-		if e != nil || len(b) > 8<<20 || m.parse(b) != nil {
+		if e != nil || len(b) > 8<<20 || m.observe(b, p, false) != nil || !m.final {
 			reject(w, 502, "invalid model response")
 			return
 		}
-		m.terminal = true
-		if _, e = w.Write(b); e != nil {
+		if m.cost > held {
+			reported = m.cost
+			basis = "receipt_above_reservation"
+			pause()
+			reject(w, 429, state.ErrBudget.Error())
 			return
 		}
-	}
-	if m.seen && m.terminal {
-		cost := m.u.cost(p)
-		if cost >= 0 {
-			actual = cost
+		basis = ""
+		actual = m.cost
+		if _, e = w.Write(b); e != nil {
+			return
 		}
 	}
 }
 
 // Provider-run tools and non-token tariffs require separate pricing. User-defined
 // functions execute inside the task and do not introduce a provider-side fee.
-func tokenPriced(raw []byte) bool {
-	var request struct {
-		Tools       []struct{ Type string }
-		WebSearch   json.RawMessage `json:"web_search_options"`
-		ServiceTier string          `json:"service_tier"`
-		Modalities  []string
-	}
-	if json.Unmarshal(raw, &request) != nil || len(request.WebSearch) > 0 {
+func (r request) tokenPriced() bool {
+	if len(r.WebSearch) > 0 {
 		return false
 	}
-	switch request.ServiceTier {
+	switch r.ServiceTier {
 	case "", "auto", "default", "standard_only":
 	default:
 		return false
 	}
-	for _, tool := range request.Tools {
+	for _, tool := range r.Tools {
 		switch tool.Type {
 		case "", "custom", "function":
 		default:
 			return false
 		}
 	}
-	for _, mode := range request.Modalities {
+	for _, mode := range r.Modalities {
 		if mode != "text" {
 			return false
 		}

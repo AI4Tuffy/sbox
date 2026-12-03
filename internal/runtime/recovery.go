@@ -58,6 +58,7 @@ func (m *Manager) reapStale(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var stale []string
 	for _, entry := range entries {
 		id := entry.Name()
 		suffix, ok := strings.CutPrefix(id, "sbox-")
@@ -67,7 +68,7 @@ func (m *Manager) reapStale(ctx context.Context) error {
 		if _, err := hex.DecodeString(suffix); err != nil {
 			continue
 		}
-		dir := filepath.Join(m.cfg.StateDir, id)
+		stale = append(stale, filepath.Join(m.cfg.StateDir, id))
 		for _, parent := range []string{m.cfg.TargetsCgroup, m.cfg.AgentCgroup} {
 			if !strings.HasPrefix(parent, "/sys/fs/cgroup/") || filepath.Clean(parent) != parent {
 				return fmt.Errorf("invalid cgroup recovery path %q", parent)
@@ -77,6 +78,10 @@ func (m *Manager) reapStale(ctx context.Context) error {
 				return err
 			}
 		}
+	}
+	// Several bundles can refer to the same task namespace. Reap every
+	// recorded process group before removing shared namespace handles.
+	for _, dir := range stale {
 		if err := recoverNamespaces(ctx, dir); err != nil {
 			return err
 		}
