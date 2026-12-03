@@ -2,9 +2,9 @@
 
 Use a dedicated Linux x86-64 host with cgroups v2, user and network namespaces, and a writable XFS filesystem mounted with `prjquota` and reflink support. Put the daemon data directory and snapshot destination on the same XFS filesystem. The runtime verifies project quota enforcement and installs a 4 GiB limit plus a 250,000-inode limit per task. XFS can report `EDQUOT` when a project reaches its quota.
 
-L1 and the Agent Box require crun, read-only root filesystems and libseccomp support. L2 requires hardware KVM, Cloud Hypervisor, and Rust virtiofsd 1.15 or a compatible release with namespace and UID translation support. L3 requires KVM, QEMU and `/dev/vhost-vsock`. Use a guest kernel containing the built-in options in `kernel.config`. Cloud Hypervisor uses the kernel's `vmlinux`, while QEMU uses `arch/x86/boot/bzImage`. The base image boots `/sbin/sbox-guest` as PID 1 and mounts the writable workspace over virtio-fs. The optional EROFS runtime image mounts at `/opt/runtimes` over a separate pmem device.
+L1 and the Agent Box require crun, read-only root filesystems and libseccomp support. L2 requires hardware KVM, Cloud Hypervisor, and Rust virtiofsd 1.15 or a compatible release with namespace and UID translation support. L3 requires KVM, QEMU and `/dev/vhost-vsock`. Use a guest kernel containing the built-in options in `kernel.config`. Cloud Hypervisor uses a compressed L2 kernel at `/opt/sbox/l2-bzImage`, and QEMU uses the general-purpose kernel at `/opt/sbox/bzImage`. The compressed Linux boot path enables kernel address randomization. An explicit `SBOX_KERNEL` path still supports PVH ELF images for compatibility and timed comparison. The base image boots `/sbin/sbox-guest` as PID 1 and mounts the writable workspace over virtio-fs. The optional EROFS runtime image mounts at `/opt/runtimes` over a separate pmem device.
 
-The qualified x86-64 guest profile is `guest-x86_64.defconfig` for Ubuntu Linux source 6.8.12. Copy it to `.config` in that kernel tree, run `make olddefconfig`, then `make -j7 CFLAGS_security.o=-Wno-error=missing-prototypes CFLAGS_cpufreq.o=-Wno-error=address bzImage`. The resulting `vmlinux` and `arch/x86/boot/bzImage` are the L2 and L3 assets. The exception flags apply to two compiler warnings in the distribution sources.
+The qualified x86-64 guest profile is `guest-x86_64.defconfig` for Ubuntu Linux source 6.8.12. Copy it to `.config` in that kernel tree, run `make olddefconfig`, then `make -j7 CFLAGS_security.o=-Wno-error=missing-prototypes CFLAGS_cpufreq.o=-Wno-error=address bzImage`. Install the resulting `arch/x86/boot/bzImage` as `/opt/sbox/bzImage` for L3. For L2, run `deploy/build-l2-kernel.sh /path/to/linux-source /path/to/new-output` and install that output tree’s `arch/x86/boot/bzImage` as `/opt/sbox/l2-bzImage`. The exception flags apply to two compiler warnings in the distribution sources.
 
 ## Prepare the images and host
 
@@ -38,6 +38,8 @@ sudo env SBOX_HARDWARE_DIR=/var/lib/sbox SBOX_NETWORK_ENABLED=1 \
 ```
 
 The verifier calls the runtime start, exec, cancel, snapshot, restore, and quota paths. It uses transient task IDs, isolated workspaces, bounded commands and explicit cleanup. The optional DAX run requires an operator-prepared 1 GiB file inside the runtime EROFS image. Use a dedicated host when measuring `MemAvailable`. The verifier exits with code 2 when prerequisites block a gate. The workbench acceptance script covers the HTTP, agent and browser layers.
+
+The boot profile checks the live guest’s KASLR flag. To time a matching legacy PVH ELF alongside the production bzImage, pass its path with `SBOX_HARDWARE_L2_PVH_ELF`. When qualifying a legacy PVH ELF as the primary kernel, `SBOX_HARDWARE_EXPECT_KASLR=false` explicitly grades its disabled state.
 
 Upstream references
 

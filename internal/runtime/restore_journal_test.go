@@ -66,12 +66,17 @@ func TestRestoreJournalSurvivesKilledDaemon(t *testing.T) {
 			archive := filepath.Join(data, "snapshots", "task", "checkpoint")
 			assertRestoreContent(t, filepath.Join(archive, "immutable"), "original snapshot bytes")
 			assertRestoreContent(t, filepath.Join(sessions, "existing.jsonl"), "existing Pi session")
+			assertRestoreAbsent(t, filepath.Join(sessions, piStage))
 			for _, p := range []string{files.stage, journalPath(workspace), filepath.Join(filepath.Dir(archive), ".restore-vmm-"+interruptedRestoreID)} {
 				assertRestoreAbsent(t, p)
 			}
 			actual, err := db.Get("task")
 			if err != nil || actual.UsedTokens != 42 || actual.EstimatedTokens != 7 || actual.Spent != .02 {
 				t.Fatalf("billing changed during replay: %+v %v", actual, err)
+			}
+			active, operation, err := db.PiSession("task")
+			if err != nil {
+				t.Fatal(err)
 			}
 			if phase == "after-commit" {
 				assertRestoreContent(t, filepath.Join(workspace, "shared"), "target")
@@ -81,14 +86,19 @@ func TestRestoreJournalSurvivesKilledDaemon(t *testing.T) {
 				if actual.Branch != "checkpoint" {
 					t.Fatal(actual.Branch)
 				}
+				if active != piFinal || operation != interruptedRestoreID {
+					t.Fatalf("committed active session = %q, operation = %q", active, operation)
+				}
 			} else {
 				assertRestoreContent(t, filepath.Join(workspace, "shared"), "original")
 				assertRestoreContent(t, filepath.Join(workspace, "old-only"), "original")
 				assertRestoreAbsent(t, filepath.Join(workspace, "target-only"))
-				assertRestoreAbsent(t, filepath.Join(sessions, piStage))
 				assertRestoreAbsent(t, filepath.Join(sessions, piFinal))
 				if actual.Branch != "original" {
 					t.Fatal(actual.Branch)
+				}
+				if active != "existing.jsonl" || operation != "" {
+					t.Fatalf("rolled back active session = %q, operation = %q", active, operation)
 				}
 			}
 			t.Logf("SIGKILL at %s: restarted twice, workspace and Pi agree with SQLite; usage preserved", phase)
@@ -108,6 +118,9 @@ func TestRestoreCrashProcess(t *testing.T) {
 	}
 	defer db.Close()
 	if err := db.Create(state.Task{ID: "task", State: "IDLE", Branch: "original", UsedTokens: 42, EstimatedTokens: 7, Spent: .02}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetPiSession("task", "existing.jsonl"); err != nil {
 		t.Fatal(err)
 	}
 	taskDir := filepath.Join(data, "tasks", "task")
@@ -140,7 +153,8 @@ func TestRestoreCrashProcess(t *testing.T) {
 	if phase == "before-commit" || phase == "after-commit" {
 		require(journal.place(t.Context()))
 		if phase == "after-commit" {
-			require(db.CommitRestore("task", state.Snapshot{ID: "checkpoint"}, interruptedRestoreID))
+			_, file := RestoredSessionPaths(interruptedRestoreID)
+			require(db.CommitRestore("task", state.Snapshot{ID: "checkpoint"}, interruptedRestoreID, file))
 		}
 	} else {
 		makeFixtureDir(t, files.old)

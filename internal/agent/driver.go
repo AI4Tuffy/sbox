@@ -60,9 +60,14 @@ type reply struct {
 func New(cmd *exec.Cmd, engine string) *Session {
 	return &Session{cmd: cmd, engine: engine, pending: map[string]chan reply{}, events: make(chan Event, 64), done: make(chan struct{})}
 }
-func Argv(engine, model string) []string {
+func Argv(engine, model, session string) []string {
 	if engine == "pi" {
-		args := []string{"pi", "--mode", "rpc", "--continue", "--no-extensions", "--no-skills", "--session-dir", "/workspace/.sbox/sessions"}
+		args := []string{"pi", "--mode", "rpc", "--no-extensions", "--no-skills", "--session-dir", "/workspace/.sbox/sessions"}
+		if session == "" {
+			args = append(args, "--continue")
+		} else {
+			args = append(args, "--session", session)
+		}
 		if model != "" {
 			args = append(args, "--provider", "sbox", "--model", model)
 		}

@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -37,7 +38,11 @@ func requirePhysical(t *testing.T) (*Manager, string) {
 	keepWorkspace := false
 	t.Cleanup(func() {
 		if !keepWorkspace {
-			if err := errors.Join(clearPhysicalQuotas(stage), os.RemoveAll(stage)); err != nil {
+			if err := clearPhysicalQuotas(stage); err != nil {
+				t.Error(err)
+				return
+			}
+			if err := os.RemoveAll(stage); err != nil {
 				t.Error(err)
 			}
 		}
@@ -91,24 +96,45 @@ func physicalSpec(t *testing.T, stage, level, name string) NodeSpec {
 }
 
 func clearPhysicalQuotas(stage string) error {
-	var result error
-	for _, level := range []string{"L1", "L2", "L3"} {
-		file, err := openDirectory(filepath.Join(stage, level, "workspace"))
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			result = errors.Join(result, err)
-			continue
-		}
-		attrs, err := xfsAttrs(file)
-		if err == nil && attrs.Project != 0 {
-			q := diskQuota{Version: 1, Flags: 2, Fields: quotaBlockHard | quotaInodeHard, ID: attrs.Project}
-			err = quotaCall(file, quotaSet, uintptr(attrs.Project), unsafe.Pointer(&q))
-		}
-		result = errors.Join(result, err, file.Close())
+	registry := filepath.Join(stage, "projects")
+	records, err := os.ReadDir(registry)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
-	return result
+	if err != nil {
+		return err
+	}
+	mount, err := openDirectory(stage)
+	if err != nil {
+		return err
+	}
+	defer mount.Close()
+	for _, record := range records {
+		if record.Name() == "lock" || strings.HasPrefix(record.Name(), ".project-") {
+			continue
+		}
+		id, err := strconv.ParseUint(record.Name(), 10, 32)
+		if err != nil || id == 0 {
+			return errors.New("unrecognized qualification project id")
+		}
+		body, err := os.ReadFile(filepath.Join(registry, record.Name()))
+		if err != nil {
+			return err
+		}
+		var owned struct{ Path string }
+		if err := json.Unmarshal(body, &owned); err != nil {
+			return err
+		}
+		relative, err := filepath.Rel(stage, owned.Path)
+		if err != nil || !filepath.IsLocal(relative) || relative == "." {
+			return errors.New("qualification quota points outside fixture")
+		}
+		q := diskQuota{Version: 1, Flags: 2, Fields: quotaBlockHard | quotaInodeHard, ID: uint32(id)}
+		if err := quotaCall(mount, quotaSet, uintptr(id), unsafe.Pointer(&q)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func stopPhysical(t *testing.T, n *Node) {
@@ -230,25 +256,68 @@ func exercisePhysicalL1(t *testing.T, m *Manager, stage string) {
 	measured(t, "L1 guest interrupt", samples, 50*time.Millisecond)
 }
 
-func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
-	spec := physicalSpec(t, stage, "L2", "cold")
+func physicalColdStarts(t *testing.T, m *Manager, spec NodeSpec) []time.Duration {
+	t.Helper()
 	var samples []time.Duration
 	for i := 0; i < 20; i++ {
 		n, duration := startPhysical(t, m, spec)
 		samples = append(samples, duration)
 		stopPhysical(t, n)
 	}
-	measured(t, "L2 cold heartbeat", samples, 200*time.Millisecond)
-	t.Run("BootPhases", func(t *testing.T) {
-		profile := spec
-		profile.traceBoot = true
-		trace, _ := startPhysical(t, m, profile)
-		for _, line := range trace.Diagnostics() {
-			if strings.Contains(line, "SBOX profile") {
-				t.Log(line)
-			}
+	return samples
+}
+
+func physicalBootPhases(t *testing.T, m *Manager, spec NodeSpec, expectedKASLR string) {
+	t.Helper()
+	spec.traceBoot = true
+	node, _ := startPhysical(t, m, spec)
+	deadline := time.Now().Add(500 * time.Millisecond)
+	var lines []string
+	for {
+		lines = node.Diagnostics()
+		if slices.Contains(lines, "SBOX profile complete") || time.Now().After(deadline) {
+			break
 		}
+		time.Sleep(time.Millisecond)
+	}
+	var guest, initcall, complete bool
+	var kaslr string
+	for _, line := range lines {
+		if strings.Contains(line, "SBOX profile") {
+			t.Log(line)
+		}
+		guest = guest || strings.HasPrefix(line, "SBOX profile guest PID1=")
+		initcall = initcall || strings.HasPrefix(line, "SBOX profile initcall ")
+		complete = complete || line == "SBOX profile complete"
+		if value, ok := strings.CutPrefix(line, "SBOX profile kernel KASLR enabled="); ok {
+			kaslr = value
+		}
+	}
+	if !guest || !initcall || !complete || (kaslr != "true" && kaslr != "false") {
+		t.Fatalf("incomplete guest boot profile (PID 1=%t, initcalls=%t, complete=%t, KASLR=%q)", guest, initcall, complete, kaslr)
+	}
+	if expectedKASLR != "" && kaslr != expectedKASLR {
+		t.Fatalf("guest reported KASLR=%s, expected %s", kaslr, expectedKASLR)
+	}
+}
+
+func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
+	spec := physicalSpec(t, stage, "L2", "cold")
+	measured(t, "L2 cold heartbeat", physicalColdStarts(t, m, spec), 200*time.Millisecond)
+	t.Run("BootPhases", func(t *testing.T) {
+		physicalBootPhases(t, m, spec, setting("SBOX_HARDWARE_EXPECT_KASLR", "true"))
 	})
+	if legacy := os.Getenv("SBOX_HARDWARE_L2_PVH_ELF"); legacy != "" {
+		t.Run("PVHComparison", func(t *testing.T) {
+			t.Setenv("SBOX_KERNEL", legacy)
+			comparison, directory := requirePhysical(t)
+			pvh := physicalSpec(t, directory, "L2", "pvh-comparison")
+			samples := physicalColdStarts(t, comparison, pvh)
+			slices.Sort(samples)
+			t.Logf("L2 legacy PVH ELF cold heartbeat P95=%s, n=%d", samples[(95*len(samples)+99)/100-1], len(samples))
+			physicalBootPhases(t, comparison, pvh, "false")
+		})
+	}
 	n, _ := startPhysical(t, m, spec)
 	t.Run("IdlePSS", func(t *testing.T) {
 		pss := n.PSS()
@@ -299,7 +368,7 @@ func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
 			t.Fatalf("cannot checkpoint the surviving original RAM generation: %v", err)
 		}
 	})
-	samples = nil
+	var samples []time.Duration
 	for i := 0; i < 20; i++ {
 		if r := execPhysical(t, n, fmt.Sprintf("change-%d", i), "/bin/sh", "-c", "printf changed > checkpoint.txt && printf :ram-modified > /tmp/ram-marker"); r.ExitCode != 0 {
 			t.Fatal(r)
@@ -341,7 +410,7 @@ func TestPhysicalL2RAMFormats(t *testing.T) {
 		m.cfg.AnonymousRAM = anonymous
 		n, _ := startPhysical(t, m, spec)
 		value := fmt.Sprintf("ram-%t", anonymous)
-		if r := execPhysical(t, n, "save-format", "/bin/sh", "-c", "printf "+value+" > /tmp/format"); r.ExitCode != 0 {
+		if r := execPhysical(t, n, "save-"+value, "/bin/sh", "-c", "printf "+value+" > /tmp/format"); r.ExitCode != 0 {
 			t.Fatal(r)
 		}
 		path := filepath.Join(stage, value)

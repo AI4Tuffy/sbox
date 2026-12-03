@@ -126,7 +126,7 @@ func (d *candidateLog) check(activate bool) error {
 	defer d.mu.Unlock()
 	// pending is private to this writer under d.mu. Keep panic state even
 	// when the last 200 console lines have already rolled past the signal.
-	if d.pending.panicked || strings.Contains(string(d.pending.pending), "Kernel panic - not syncing") {
+	if d.pending.panicked {
 		return errors.New("candidate guest kernel panic")
 	}
 	if activate {

@@ -32,7 +32,7 @@ func checkpointSessionName(path string) (string, bool) {
 	return name, ok && filepath.IsLocal(name) && filepath.Base(name) == name && strings.HasSuffix(name, ".jsonl")
 }
 
-func (c *Core) saveCheckpoint(ctx context.Context, b *live, t state.Task, s *agent.Session, nodes []*rt.Node, tag string, assistant int64) error {
+func checkpointPiPath(ctx context.Context, s *agent.Session, assistant int64) (string, error) {
 	path, err := s.CheckpointPath(ctx)
 	if errors.Is(err, agent.ErrSessionBusy) && assistant != 0 {
 		// Pi's agent_end can precede the completion of automatic compaction.
@@ -42,33 +42,38 @@ func (c *Core) saveCheckpoint(ctx context.Context, b *live, t state.Task, s *age
 		for errors.Is(err, agent.ErrSessionBusy) {
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
+				return "", ctx.Err()
 			case <-wait.C:
 				path, err = s.CheckpointPath(ctx)
 			}
 		}
 	}
 	if errors.Is(err, agent.ErrSessionBusy) {
-		return conflict(err.Error())
+		return "", conflict(err.Error())
 	}
 	if err != nil {
-		return err
+		return "", err
 	}
 	if _, ok := checkpointSessionName(path); !ok {
-		return errors.New("unexpected Pi session location")
+		return "", errors.New("unexpected Pi session location")
 	}
+	return path, nil
+}
+
+func (c *Core) saveCheckpoint(ctx context.Context, b *live, t state.Task, nodes []*rt.Node, path, tag string, assistant int64) error {
 	root := filepath.Join(c.Data, "snapshots", t.ID)
 	if !b.snapshotQuota {
-		if err = c.Runtime.PrepareCheckpointQuota(ctx, t.ID, root); err != nil {
+		if err := c.Runtime.PrepareCheckpointQuota(ctx, t.ID, root); err != nil {
 			return err
 		}
 		b.snapshotQuota = true
 	}
 	sn := state.Snapshot{ID: state.ID(), Parent: t.Branch, Session: path, Tag: tag, At: state.Now()}
 	target := filepath.Join(root, sn.ID)
-	if err = c.Runtime.Snapshot(ctx, nodes, target); err != nil {
+	if err := c.Runtime.Snapshot(ctx, nodes, target); err != nil {
 		return err
 	}
+	var err error
 	sn.Leaf, err = sessionLeaf(target, sn.Session, assistant)
 	if err != nil {
 		return errors.Join(err, os.RemoveAll(target))
@@ -103,22 +108,39 @@ func (c *Core) saveCompletedTurn(id string, b *live, s *agent.Session, assistant
 	if err != nil {
 		panic(err)
 	}
-	if t.State != "RUNNING" || !l2CheckpointTask(t) {
+	if t.State != "RUNNING" || t.Engine != "pi" {
 		return
 	}
 	nodes := activeNodes(b)
-	if len(b.jobs) != 0 || len(nodes) != len(t.Nodes) {
-		c.event(id, "snapshot.error", textData("Pi turn checkpoint unavailable while a shell is open or a node is unavailable"))
-		return
-	}
+	l2 := l2CheckpointTask(t)
+	ready := len(b.jobs) == 0 && len(nodes) == len(t.Nodes)
 	ctx, end := context.WithTimeout(c.ctx, 2*time.Minute)
 	defer end()
 	b.opCancel = end
 	b.mu.Unlock()
-	err = c.saveCheckpoint(ctx, b, t, s, nodes, "Pi turn", assistant)
+	var path string
+	if l2 && ready {
+		path, err = checkpointPiPath(ctx, s, assistant)
+	} else {
+		path, err = s.SessionPath(ctx)
+	}
+	if file, ok := checkpointSessionName(path); err == nil && ok {
+		err = c.Store.SetPiSession(id, file)
+	} else if err == nil {
+		err = errors.New("unexpected Pi session location")
+	}
+	if err == nil && l2 && ready {
+		err = c.saveCheckpoint(ctx, b, t, nodes, path, "Pi turn", assistant)
+	}
 	b.mu.Lock()
 	if err != nil && !(errors.Is(err, context.Canceled) && (b.stopping != nil || c.ctx.Err() != nil)) {
-		c.event(id, "snapshot.error", textData("Pi turn checkpoint failed: "+err.Error()))
+		if l2 {
+			c.event(id, "snapshot.error", textData("Pi turn checkpoint failed: "+err.Error()))
+		} else {
+			c.event(id, "runtime.error", textData("could not persist selected Pi session: "+err.Error()))
+		}
+	} else if err == nil && l2 && !ready {
+		c.event(id, "snapshot.error", textData("Pi turn checkpoint unavailable while a shell is open or a node is unavailable"))
 	}
 }
 
@@ -156,7 +178,11 @@ func (c *Core) checkpoint(ctx context.Context, id, tag, snapID string) error {
 		if s == nil || len(nodes) != len(t.Nodes) || t.State != "IDLE" {
 			return conflict("checkpoint requires an idle Pi session and ready L2 nodes")
 		}
-		return c.saveCheckpoint(ctx, b, t, s, nodes, tag, 0)
+		path, err := checkpointPiPath(ctx, s, 0)
+		if err != nil {
+			return err
+		}
+		return c.saveCheckpoint(ctx, b, t, nodes, path, tag, 0)
 	}
 	cold := s == nil && len(nodes) == 0 && (t.State == "IDLE" || t.State == "FAILED")
 	if !cold && (s == nil || len(nodes) != len(t.Nodes) || t.State != "IDLE") {
@@ -186,7 +212,7 @@ func (c *Core) checkpoint(ctx context.Context, id, tag, snapID string) error {
 		if err = file.Close(); err != nil {
 			return err
 		}
-		if err = c.start(ctx, t, b); err != nil {
+		if err = c.start(ctx, t, b, true); err != nil {
 			return errors.Join(err, c.release(id, b, true), c.set(id, "FAILED"))
 		}
 		b.mu.Lock()
@@ -247,7 +273,7 @@ func (c *Core) restoreCheckpoint(ctx context.Context, id string, b *live, s *age
 		if b.agent != s || b.stopping != nil || len(b.nodes) != len(nodes) {
 			return conflict("task changed during restore")
 		}
-		if err := c.Store.CommitRestore(id, sn, operation); err != nil {
+		if err := c.Store.CommitRestore(id, sn, operation, final); err != nil {
 			committed, checkErr := c.Store.RestoreIsCommitted(id, operation)
 			if checkErr != nil {
 				return errors.Join(rt.ErrRestoreCommitUnknown, err, checkErr)
