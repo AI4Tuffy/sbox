@@ -267,50 +267,73 @@ func (n *Node) PSS() *int64 {
 	if err != nil || len(pids) == 0 {
 		return nil
 	}
-	var bytes int64
+	var total int64
+	var storage [512]byte
 	for _, text := range pids {
 		pid, err := strconv.Atoi(text)
 		if err != nil || pid <= 0 {
 			return nil
 		}
-		f, err := os.Open(fmt.Sprintf("/proc/%d/smaps_rollup", pid))
+		f, err := os.Open("/proc/" + strconv.Itoa(pid) + "/smaps_rollup")
 		if err != nil {
 			return nil
 		}
 		scanner := bufio.NewScanner(f)
+		scanner.Buffer(storage[:], 4096)
 		found := false
 		for scanner.Scan() {
-			fields := strings.Fields(scanner.Text())
-			if len(fields) == 3 && fields[0] == "Pss:" && fields[2] == "kB" {
-				num, err := strconv.ParseInt(fields[1], 10, 64)
-				if err == nil {
-					bytes += num * 1024
+			value, ok := bytes.CutPrefix(scanner.Bytes(), []byte("Pss:"))
+			if !ok {
+				continue
+			}
+			if value, ok = bytes.CutSuffix(value, []byte(" kB")); ok {
+				num, err := strconv.ParseInt(string(bytes.TrimSpace(value)), 10, 64)
+				if err == nil && num >= 0 {
+					total += num * 1024
 					found = true
 				}
-				break
 			}
+			break
 		}
-		f.Close()
-		if !found {
+		if err := f.Close(); err != nil || !found {
 			return nil
 		}
 	}
-	return &bytes
+	return &total
 }
 
 func groupPIDs(group string) ([]string, error) {
 	var pids []string
-	err := filepath.WalkDir(group, func(path string, entry os.DirEntry, err error) error {
-		if err != nil || !entry.IsDir() {
-			return err
-		}
+	var visit func(string) error
+	visit = func(path string) error {
 		data, err := os.ReadFile(filepath.Join(path, "cgroup.procs"))
 		if err != nil {
 			return err
 		}
 		pids = append(pids, strings.Fields(string(data))...)
+		// Controller pseudo-files dominate a leaf directory. The kernel's
+		// subtree count allows a leaf sample without enumerating any of them.
+		stat, err := os.ReadFile(filepath.Join(path, "cgroup.stat"))
+		if err == nil && bytes.HasPrefix(stat, []byte("nr_descendants 0\n")) {
+			return nil
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		entries, err := os.ReadDir(path)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				if err := visit(filepath.Join(path, entry.Name())); err != nil {
+					return err
+				}
+			}
+		}
 		return nil
-	})
+	}
+	err := visit(group)
 	return pids, err
 }
 
@@ -588,7 +611,7 @@ type lines struct {
 	count       uint64
 	pending     []byte
 	subscribers map[chan []byte]struct{}
-	panicOnce   sync.Once
+	panicked    bool
 	onPanic     func()
 }
 
@@ -618,8 +641,11 @@ func (l *lines) Write(p []byte) (int, error) {
 		}
 		line := strings.TrimSuffix(string(l.pending), "\r")
 		l.ring[l.count%uint64(len(l.ring))] = line
-		if l.onPanic != nil && strings.Contains(line, "Kernel panic - not syncing") {
-			l.panicOnce.Do(func() { go l.onPanic() })
+		if !l.panicked && strings.Contains(line, "Kernel panic - not syncing") {
+			l.panicked = true
+			if l.onPanic != nil {
+				go l.onPanic()
+			}
 		}
 		l.count++
 		l.pending = l.pending[:0]

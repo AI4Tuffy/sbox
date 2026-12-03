@@ -93,49 +93,78 @@ func (t *taskNetwork) nft(ctx context.Context, rules string) error {
 	_, e := t.command(ctx, rules, "netns", "exec", t.ns, "nft", "-f", "-")
 	return e
 }
+
+// The chains and per-port meters live for the lifetime of the bridge. A policy
+// change replaces the membership sets atomically without resetting the traffic
+// limits on other ports. Each packet validates its complete ingress identity
+// with a single concatenated-set lookup, independent of task size.
+const bridgePolicy = `table bridge sbox {
+ set members_v4 { type ifname . ether_addr . ipv4_addr; }
+ set members_arp { type ifname . ether_addr . ipv4_addr . ether_addr; }
+ set mesh_ports { type ifname; }
+ set proxy_ports { type ifname; }
+ set proxy_tcp { type ifname . inet_service; }
+ set audit_ports { type ifname; }
+ chain raw { type filter hook prerouting priority -310; policy drop;
+  iifname @audit_ports meter audited_packets size 512 { iifname limit rate over 2000/second burst 64 packets } drop
+  iifname @audit_ports meter audited_bytes size 512 { iifname limit rate over 2 mbytes/second } drop
+  ether type ip iifname . ether saddr . ip saddr @members_v4 notrack accept
+  ether type arp iifname . ether saddr . arp saddr ip . arp saddr ether @members_arp accept
+ }
+ chain forward { type filter hook forward priority -210; policy drop;
+  iifname @mesh_ports oifname @mesh_ports accept
+ }
+ chain input { type filter hook input priority -210; policy drop;
+  iifname @proxy_ports ether type arp arp daddr ip 10.82.0.1 accept
+  ip daddr 10.82.0.1 meta l4proto tcp iifname . tcp dport @proxy_tcp accept
+ }
+}
+table inet sboxraw {
+ chain raw { type filter hook prerouting priority raw; iifname "br-lab" notrack; }
+ chain out { type filter hook output priority raw; oifname "br-lab" notrack; }
+}
+`
+
 func (t *taskNetwork) rules() string {
-	var b strings.Builder
-	b.WriteString("flush table bridge sbox\ntable bridge sbox {\n chain raw { type filter hook prerouting priority -310; policy drop;\n")
-	var devs []string
-	for d := range t.links {
-		devs = append(devs, d)
+	var ipv4, arp, mesh, proxies, tcp, audited []string
+	devs := make([]string, 0, len(t.links))
+	for dev := range t.links {
+		devs = append(devs, dev)
 	}
 	sort.Strings(devs)
-	var mesh []string
-	var gatewayRules []string
-	for _, d := range devs {
-		l := t.links[d]
-		p := l.policy.Load().(string)
-		if p == "offline" {
+	for _, dev := range devs {
+		l := t.links[dev]
+		policy := l.policy.Load().(string)
+		if policy == "offline" {
 			continue
 		}
-		// Validate source identity across every protocol allowed on the link. Drop
-		// VLAN/IPv6 and unsolicited ARP claims before bridging or routing.
-		prefix := fmt.Sprintf("iifname \"%s\" ether saddr %s ", d, l.mac)
-		if p == "audited" {
-			fmt.Fprintf(&b, "%slimit rate over 2000/second burst 64 packets drop\n", prefix)
-			fmt.Fprintf(&b, "%slimit rate over 2 mbytes/second drop\n", prefix)
-		}
-		fmt.Fprintf(&b, "%sether type ip ip saddr %s notrack accept\n", prefix, l.addr)
-		fmt.Fprintf(&b, "%sether type arp arp saddr ip %s arp saddr ether %s accept\n", prefix, l.addr, l.mac)
-		if p == "lab-mesh" {
-			mesh = append(mesh, "\""+d+"\"")
+		name := strconv.Quote(dev)
+		identity := name + " . " + l.mac + " . " + l.addr
+		ipv4 = append(ipv4, identity)
+		arp = append(arp, identity+" . "+l.mac)
+		if policy == "lab-mesh" {
+			mesh = append(mesh, name)
 		} else {
-			gatewayRules = append(gatewayRules, fmt.Sprintf("iifname \"%s\" ether type arp arp daddr ip 10.82.0.1 accept\niifname \"%s\" ip daddr 10.82.0.1 tcp dport %s accept\n", d, d, l.port()))
+			proxies = append(proxies, name)
+			tcp = append(tcp, name+" . "+l.port())
+			if policy == "audited" {
+				audited = append(audited, name)
+			}
 		}
 	}
-	b.WriteString("}\n chain forward { type filter hook forward priority -210; policy drop;\n")
-	if len(mesh) > 0 {
-		set := "{ " + strings.Join(mesh, ", ") + " }"
-		fmt.Fprintf(&b, "iifname %s oifname %s accept\n", set, set)
+	var b strings.Builder
+	for _, set := range []struct {
+		name     string
+		elements []string
+	}{{"members_v4", ipv4}, {"members_arp", arp}, {"mesh_ports", mesh}, {"proxy_ports", proxies}, {"proxy_tcp", tcp}, {"audit_ports", audited}} {
+		fmt.Fprintf(&b, "flush set bridge sbox %s\n", set.name)
+		if len(set.elements) != 0 {
+			fmt.Fprintf(&b, "add element bridge sbox %s { %s }\n", set.name, strings.Join(set.elements, ", "))
+		}
 	}
-	b.WriteString("}\n chain input { type filter hook input priority -210; policy drop;\n")
-	for _, s := range gatewayRules {
-		b.WriteString(s)
-	}
-	b.WriteString("}\n}\n")
 	return b.String()
 }
+
 func (m *Manager) attachNetwork(ctx context.Context, n *Node) error {
 	if os.Getenv("SBOX_NETWORK_ENABLED") != "1" {
 		if n.spec.Network == "offline" || n.spec.Network == "" {
@@ -256,12 +285,7 @@ func (l *link) preparePort(ctx context.Context) error {
 	if !t.bridged {
 		err := t.batch(ctx, t.ns, "link add br-lab type bridge\naddr add 10.82.0.1/24 dev br-lab\nlink set br-lab up\nlink set lo up\n")
 		if err == nil {
-			err = t.nft(ctx, `add table bridge sbox
-table inet sboxraw {
- chain raw { type filter hook prerouting priority raw; iifname "br-lab" notrack; }
- chain out { type filter hook output priority raw; oifname "br-lab" notrack; }
-}
-`)
+			err = t.nft(ctx, bridgePolicy)
 		}
 		if err != nil {
 			cleanup, cancel := context.WithTimeout(context.Background(), 3*time.Second)

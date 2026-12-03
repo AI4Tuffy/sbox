@@ -1,7 +1,7 @@
 name: Hosted runtime qualification
 on:
   push:
-    branches: [qualification, qualification-full]
+    branches: [qualification, qualification-full, qualification-workloads]
 
 permissions:
   contents: read
@@ -32,17 +32,41 @@ jobs:
           mkdir -p "$SBOX_QUALIFY_EVIDENCE"
           deploy/ci-physical.sh --preflight |& tee "$SBOX_QUALIFY_EVIDENCE/preflight.log"
       - uses: actions/setup-go@v5
-        if: github.ref == 'refs/heads/qualification-full' && steps.preflight.outputs.base == 'true'
+        if: (github.ref == 'refs/heads/qualification-full' || github.ref == 'refs/heads/qualification-workloads') && steps.preflight.outputs.base == 'true'
         with:
           go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        if: (github.ref == 'refs/heads/qualification-full' || github.ref == 'refs/heads/qualification-workloads') && steps.preflight.outputs.base == 'true'
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Restore the pinned VM asset cache
+        id: vm-cache
+        if: github.ref == 'refs/heads/qualification-full' && steps.preflight.outputs.base == 'true' && steps.preflight.outputs.kvm == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/sbox-qualification-cache/
+          key: sbox-hosted-qualification-vm-v1-noble-x64-rust1.100.1-linux6.8.12-vfs1.15.0-vsock${{ steps.preflight.outputs.vsock }}-${{ hashFiles('deploy/guest-x86_64.defconfig', 'deploy/l2-chv.config', 'deploy/build-l2-kernel.sh') }}
       - name: Execute physical qualification
+        id: full
         if: github.ref == 'refs/heads/qualification-full' && steps.preflight.outputs.base == 'true'
         run: |
           deploy/ci-physical.sh --full '${{ steps.preflight.outputs.kvm }}' '${{ steps.preflight.outputs.vsock }}' |& tee "$SBOX_QUALIFY_EVIDENCE/qualification.log"
-      - name: Record unavailable full provisioning
-        if: github.ref == 'refs/heads/qualification-full' && steps.preflight.outputs.base == 'false'
+      - name: Cache newly verified VM build assets
+        if: always() && steps.full.outputs.cache_ready == 'true' && steps.vm-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/sbox-qualification-cache/
+          key: ${{ steps.vm-cache.outputs.cache-primary-key }}
+      - name: Execute hosted XFS and application workloads
+        if: github.ref == 'refs/heads/qualification-workloads' && steps.preflight.outputs.base == 'true'
+        run: deploy/ci-physical.sh --workloads |& tee "$SBOX_QUALIFY_EVIDENCE/qualification.log"
+      - name: Record unavailable provisioning
+        if: (github.ref == 'refs/heads/qualification-full' || github.ref == 'refs/heads/qualification-workloads') && steps.preflight.outputs.base == 'false'
         run: |
-          echo 'UNAVAILABLE prerequisites blocked the full runtime qualification' | tee "$SBOX_QUALIFY_EVIDENCE/physical-status.txt"
+          echo 'UNAVAILABLE prerequisites blocked the selected runtime qualification' | tee "$SBOX_QUALIFY_EVIDENCE/physical-status.txt"
           exit 2
       - name: Preserve original output and gate statuses
         if: always()
