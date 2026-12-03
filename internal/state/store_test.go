@@ -40,7 +40,7 @@ func TestReservationSurvivesCrashAndSerializesConcurrentRequests(t *testing.T) {
 		t.Fatal(successes.Load())
 	}
 	events, e := s.Events("one", 0)
-	if e != nil || len(events) != 6 {
+	if e != nil || len(events) != 7 {
 		t.Fatalf("events=%d err=%v", len(events), e)
 	}
 	for i := 1; i < len(events); i++ {
@@ -60,7 +60,7 @@ func TestReservationSurvivesCrashAndSerializesConcurrentRequests(t *testing.T) {
 		t.Fatal(e)
 	}
 	v, e := s.Get("one")
-	if e != nil || v.Held != 0 || v.Spent != .05 || v.HeldTokens != 0 || v.UsedTokens != 0 || v.EstimatedTokens != 500 || v.State != "FAILED" {
+	if e != nil || v.Blocked == nil || *v.Blocked != (Reservation{Tokens: 100, USD: .01}) || v.Held != 0 || v.Spent != .05 || v.HeldTokens != 0 || v.UsedTokens != 0 || v.EstimatedTokens != 500 || v.State != "PAUSED" {
 		t.Fatalf("%+v %v", v, e)
 	}
 }
@@ -247,5 +247,98 @@ INSERT INTO snapshots VALUES('saved','legacy','{"id":"saved","tag":"baseline"}')
 	}
 	if err = s.RevokeSession("fixture", time.Now().Add(time.Hour).Unix()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestTaskIndexReflectsCommittedLimitsAndSurvivesReplay(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err = db.Create(Task{ID: "first", State: "RUNNING"}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := db.TaskIndexJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Append("first", "agent.raw", "text"); err != nil {
+		t.Fatal(err)
+	}
+	same, err := db.TaskIndexJSON()
+	if err != nil || &same[0] != &before[0] {
+		t.Fatal("raw replay invalidated the index", err)
+	}
+	if err = db.Reserve("first", Usage{Tokens: 300}); err != nil {
+		t.Fatal(err)
+	}
+	held, err := db.TaskIndexJSON()
+	if err != nil || !strings.Contains(string(held), `"reserved_tokens":300`) {
+		t.Fatal(string(held), err)
+	}
+	if err = db.FinishCharge("first", Usage{Tokens: 300}, Usage{Tokens: 200}, "", Usage{}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := db.TaskIndexJSON()
+	if err != nil || !strings.Contains(string(after), `"used_tokens":200`) || strings.Contains(string(after), "reserved_tokens") {
+		t.Fatal(string(after), err)
+	}
+	if strings.Contains(string(before), "reserved_tokens") || strings.Contains(string(before), `"used_tokens":200`) {
+		t.Fatal("published index changed in place")
+	}
+}
+
+func TestNodeFailureCommitsDiagnosticsAndStateTogether(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	task := Task{ID: "failure", State: "RUNNING", Nodes: []Node{{Name: "worker", State: "READY"}, {Name: "peer", State: "READY"}}}
+	if err := s.Create(task); err != nil {
+		t.Fatal(err)
+	}
+	// A serialization error occurs after saving the failed node in the tx.
+	if err := s.RecordNodeFailure(task.ID, "worker", true, make(chan int)); err == nil {
+		t.Fatal("invalid diagnostic committed")
+	}
+	before, err := s.Get(task.ID)
+	if err != nil || before.Nodes[0].State != "READY" {
+		t.Fatal(before, err)
+	}
+	if err := s.RecordNodeFailure(task.ID, "worker", true, "oom"); err != nil {
+		t.Fatal(err)
+	}
+	after, err := s.Get(task.ID)
+	if err != nil || after.Nodes[0].State != "FAILED" || after.Nodes[1].State != "READY" || after.State != "RUNNING" {
+		t.Fatal(after, err)
+	}
+	events, err := s.Events(task.ID, 0)
+	if err != nil || len(events) != 3 || events[1].Kind != "runtime.error" || events[2].Kind != "task.state" {
+		t.Fatal(events, err)
+	}
+}
+
+func TestRejectedReservationClosesAdmissionBeforeAsynchronousPause(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "admission.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Create(Task{ID: "task", State: "RUNNING", TokenLimit: 50}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tokens := range []int64{100, 1, 200} {
+		if err := s.Reserve("task", Usage{Tokens: tokens}); !errors.Is(err, ErrBudget) {
+			t.Fatalf("reserve %d after denial: %v", tokens, err)
+		}
+	}
+	if err := s.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Get("task")
+	if err != nil || got.Blocked == nil || got.Blocked.Tokens != 100 || got.HeldTokens != 0 || got.State != "PAUSED" {
+		t.Fatalf("lost the original reservation after restart: %+v %v", got, err)
 	}
 }

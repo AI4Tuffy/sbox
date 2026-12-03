@@ -1,10 +1,13 @@
 export const networks = ['offline', 'lab-mesh', 'pull-only', 'audited'] as const
 export const engines = ['pi', 'claude'] as const
 export const levels = ['L1', 'L2', 'L3'] as const
+export const defaultTokenLimit = 1_000_000
+export const maxTokenLimit = 1_000_000_000_000
+export const maxUsdLimit = 1_000_000
 export type Network = (typeof networks)[number]
 export type Engine = (typeof engines)[number]
 export type Level = (typeof levels)[number]
-export type Node = { name: string; level: Level; state: string; pss_bytes?: number | null }
+export type Node = { name: string; level: Level; source_read_only?: boolean; state: string; pss_bytes?: number | null }
 export type TaskConfig = { name: string; engine: Engine; network: Network; budget_usd?: number; token_limit?: number }
 export type Task = TaskConfig & {
   id: string
@@ -12,6 +15,8 @@ export type Task = TaskConfig & {
   spent_usd?: number
   used_tokens?: number
   estimated_tokens?: number
+  reserved_usd?: number
+  blocked_reservation?: { tokens: number; usd?: number }
   reserved_tokens?: number
   nodes: Node[]
 }

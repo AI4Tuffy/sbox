@@ -11,11 +11,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -117,14 +117,24 @@ func (c *Core) HTTP(assets fs.FS) http.Handler {
 		http.SetCookie(w, &http.Cookie{Name: "sbox_session", Path: "/api/v1", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 		w.WriteHeader(204)
 	})
-	mux.HandleFunc("GET /api/v1/capabilities", func(w http.ResponseWriter, r *http.Request) { jsonOut(w, 200, c.Runtime.Capabilities()) })
+	usdBudgets := "configured"
+	if c.Proxy.Tariff.Unpriced() {
+		usdBudgets = "unpriced"
+	}
+	mux.HandleFunc("GET /api/v1/capabilities", func(w http.ResponseWriter, r *http.Request) {
+		capabilities := c.Runtime.Capabilities()
+		capabilities["usd_budget"] = usdBudgets
+		jsonOut(w, 200, capabilities)
+	})
 	mux.HandleFunc("GET /api/v1/tasks", func(w http.ResponseWriter, r *http.Request) {
-		ts, e := c.Store.List()
+		payload, e := c.Store.TaskIndexJSON()
 		if e != nil {
 			fail(w, e)
 			return
 		}
-		jsonOut(w, 200, ts)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Sbox-USD-Budget", usdBudgets)
+		w.Write(payload)
 	})
 	mux.HandleFunc("POST /api/v1/tasks", func(w http.ResponseWriter, r *http.Request) {
 		var in createInput
@@ -140,6 +150,7 @@ func (c *Core) HTTP(assets fs.FS) http.Handler {
 		jsonOut(w, 201, t)
 	})
 	mux.HandleFunc("/api/v1/tasks/{id}", c.task)
+	mux.HandleFunc("GET /api/v1/tasks/{id}/logs/{exec}/stream", c.liveLog)
 	mux.HandleFunc("/api/v1/tasks/{id}/{rest...}", c.task)
 	mux.Handle("/", http.FileServerFS(assets))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -255,7 +266,14 @@ func (c *Core) task(w http.ResponseWriter, r *http.Request) {
 			fail(w, err)
 			return
 		}
-		page, err := paginateTimeline(filepath.Join(filepath.Dir(c.workspace(id)), "agent-sessions"), r.URL.Query().Get("file"), offset)
+		workspace := c.workspace(id)
+		unlock, err := c.readWorkspace(id, workspace)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		page, err := paginateTimeline(filepath.Join(filepath.Dir(workspace), "agent-sessions"), r.URL.Query().Get("file"), offset)
+		unlock()
 		if err != nil {
 			fail(w, err)
 			return
@@ -298,7 +316,7 @@ func (c *Core) task(w http.ResponseWriter, r *http.Request) {
 		return
 	default:
 		if name, ok := strings.CutPrefix(rest, "logs/"); ok && r.Method == "GET" && safeName.MatchString(name) {
-			e = c.read(w, r, id, ".sbox/logs/"+name+".log")
+			e = c.readCommandLog(w, r, id, name)
 			if e == nil {
 				return
 			}
@@ -308,7 +326,15 @@ func (c *Core) task(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		} else if path, ok := strings.CutPrefix(rest, "snapshots/"); ok && r.Method == "POST" && strings.HasSuffix(path, "/restore") {
-			e = c.checkpoint(r.Context(), id, "", strings.TrimSuffix(path, "/restore"))
+			ctx := r.Context()
+			if r.Header.Get("X-Sbox-Restore-Profile") == "1" && os.Getenv("SBOX_QUALIFY_RESTORE_PROFILE") == "1" {
+				start := time.Now()
+				ctx = rt.WithRestoreObserver(ctx, func(phase string) {
+					log.Printf("SBOX REST restore phase +%s %s", time.Since(start), phase)
+				})
+				defer rt.ObserveRestorePhase(ctx, "HTTP response written")
+			}
+			e = c.checkpoint(ctx, id, "", strings.TrimSuffix(path, "/restore"))
 		} else {
 			jsonOut(w, 404, map[string]string{"error": "unknown task operation"})
 			return
@@ -331,10 +357,33 @@ func integer(r *http.Request, key string, def, minVal, maxVal int64) (int64, err
 	}
 	return n, nil
 }
+func (c *Core) readWorkspace(id, path string) (func(), error) {
+	b := c.box(id)
+	if !b.workspace.TryRLock() {
+		return nil, conflict("workspace restore in progress")
+	}
+	if err := rt.CheckRestoreResolved(path); err != nil {
+		b.workspace.RUnlock()
+		return nil, conflict(err.Error())
+	}
+	return b.workspace.RUnlock, nil
+}
+
 func (c *Core) read(w http.ResponseWriter, r *http.Request, id, name string) error {
 	if !fs.ValidPath(name) || name == "." {
 		return invalid("invalid artifact path")
 	}
+	return c.readRange(w, r, id, func(workspace string) (*os.File, error) {
+		root, err := os.OpenRoot(workspace)
+		if err != nil {
+			return nil, err
+		}
+		defer root.Close()
+		return root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	})
+}
+
+func (c *Core) readRange(w http.ResponseWriter, r *http.Request, id string, open func(string) (*os.File, error)) error {
 	offset, e := integer(r, "offset", 0, 0, 1<<60)
 	if e != nil {
 		return e
@@ -343,13 +392,17 @@ func (c *Core) read(w http.ResponseWriter, r *http.Request, id, name string) err
 	if e != nil {
 		return e
 	}
-	root, e := os.OpenRoot(c.workspace(id))
+	workspace := c.workspace(id)
+	unlock, e := c.readWorkspace(id, workspace)
 	if e != nil {
 		return e
 	}
-	defer root.Close()
-	f, e := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	f, e := open(workspace)
+	unlock()
 	if e != nil {
+		if errors.Is(e, errInvalid) {
+			return e
+		}
 		return fmt.Errorf("%w: unavailable file", fs.ErrNotExist)
 	}
 	defer f.Close()
@@ -379,6 +432,7 @@ func (c *Core) read(w http.ResponseWriter, r *http.Request, id, name string) err
 }
 func (c *Core) patch(w http.ResponseWriter, r *http.Request, t state.Task) (result error) {
 	var in struct {
+		Resume          bool `json:"resume"`
 		Engine, Network *string
 		Budget          *float64 `json:"budget_usd"`
 		TokenLimit      *int64   `json:"token_limit"`
@@ -466,118 +520,16 @@ func (c *Core) patch(w http.ResponseWriter, r *http.Request, t state.Task) (resu
 			replenished = replenished || *in.Budget > v.Budget || (*in.Budget == 0 && v.Budget > 0)
 			v.Budget = *in.Budget
 		}
-		if replenished && v.State == "PAUSED" && !v.Exhausted() {
-			v.State = "IDLE"
+		if in.Resume && (v.State != "PAUSED" || !v.CanResumeBudget()) {
+			return conflict("the paused request still exceeds available budget or the task is not paused")
+		}
+		if (replenished || in.Resume) && v.State == "PAUSED" && v.CanResumeBudget() {
+			v.State, v.Blocked = "IDLE", nil
 		}
 		v.Engine = engine
 		v.Network = network
 		return nil
 	})
-}
-func (c *Core) checkpoint(ctx context.Context, id, tag, snapID string) error {
-	if snapID == "" && (strings.TrimSpace(tag) == "" || len(tag) > 100) {
-		return invalid("snapshot tag is required")
-	}
-	b := c.box(id)
-	b.op.Lock()
-	defer b.op.Unlock()
-	b.mu.Lock()
-	s := b.agent
-	nodes := make([]*rt.Node, 0, len(b.nodes))
-	for _, n := range b.nodes {
-		nodes = append(nodes, n)
-	}
-	busy := b.stopping != nil || len(b.jobs) > 0 || b.running
-	ctx, end := context.WithTimeout(ctx, 2*time.Minute)
-	defer end()
-	onShutdown := context.AfterFunc(c.ctx, end)
-	defer onShutdown()
-	b.opCancel = end
-	b.checkpointing = true
-	defer func() { b.mu.Lock(); b.opCancel = nil; b.checkpointing = false; b.mu.Unlock() }()
-	b.mu.Unlock()
-	t, e := c.Store.Get(id)
-	if e != nil {
-		return e
-	}
-	if busy || s == nil || len(nodes) != len(t.Nodes) || t.State != "IDLE" || t.Engine != "pi" {
-		return conflict("checkpoint requires an idle Pi session and ready L2 nodes")
-	}
-	root := filepath.Join(c.Data, "snapshots", id)
-	if e = os.MkdirAll(root, 0700); e != nil {
-		return e
-	}
-	if snapID == "" {
-		path, e := s.SessionPath(ctx)
-		if e != nil {
-			return e
-		}
-		if !strings.HasPrefix(path, "/workspace/.sbox/sessions/") || filepath.Clean(path) != path {
-			return errors.New("unexpected Pi session location")
-		}
-		sn := state.Snapshot{ID: state.ID(), Parent: t.Branch, Session: path, Tag: tag, At: state.Now()}
-		target := filepath.Join(root, sn.ID)
-		if e = c.Runtime.Snapshot(ctx, nodes, target); e != nil {
-			return e
-		}
-		sn.Leaf, e = sessionLeaf(target, sn.Session)
-		if e != nil {
-			return errors.Join(e, os.RemoveAll(target))
-		}
-		if e = c.Store.RecordSnapshot(id, sn, false); e != nil {
-			return errors.Join(e, os.RemoveAll(target))
-		}
-		return nil
-	}
-	ss, e := c.Store.Snapshots(id)
-	if e != nil {
-		return e
-	}
-	i := slices.IndexFunc(ss, func(sn state.Snapshot) bool { return sn.ID == snapID })
-	if i < 0 {
-		return sql.ErrNoRows
-	}
-	sn := ss[i]
-	previous, e := s.SessionPath(ctx)
-	if e != nil {
-		return e
-	}
-	checkpoint := filepath.Join(root, sn.ID)
-	restored, e := copySession(checkpoint, filepath.Dir(c.workspace(id)), sn.Session)
-	if e != nil {
-		return e
-	}
-	newPath := "/workspace/.sbox/sessions/" + restored
-	switchAttempted := false
-
-	e = c.Runtime.RestoreWithSession(ctx, nodes, checkpoint, func() error {
-		switchAttempted = true
-		if e := s.Switch(ctx, newPath); e != nil {
-			return e
-		}
-		if e := s.Clone(ctx); e != nil {
-			return e
-		}
-		if e := c.Store.RecordSnapshot(id, sn, true); e != nil {
-			return e
-		}
-		return nil
-	})
-	if e != nil {
-		if rt.RestoreCommitted(e) {
-			c.event(id, "runtime.error", textData("restore committed with a cleanup error: "+e.Error()))
-			return e
-		}
-		if switchAttempted {
-			recoverCtx, end := context.WithTimeout(context.Background(), 3*time.Second)
-			defer end()
-			if err := s.Switch(recoverCtx, previous); err != nil {
-				return errors.Join(e, err, c.release(id, b, true), c.set(id, "FAILED"))
-			}
-		}
-		return errors.Join(e, os.Remove(filepath.Join(filepath.Dir(c.workspace(id)), "agent-sessions", restored)))
-	}
-	return nil
 }
 
 var upgrade = websocket.Upgrader{CheckOrigin: sameOrigin, HandshakeTimeout: 4 * time.Second}
@@ -615,21 +567,35 @@ func (c *Core) stream(w http.ResponseWriter, r *http.Request, id string, after i
 	ctx := watchPeer(r.Context(), ws, nil)
 	keep := time.NewTicker(20 * time.Second)
 	defer keep.Stop()
+	batchFrames := r.URL.Query().Get("format") == "batch-v1"
 	for {
 		wake := c.Store.Wait(id)
 		events, more, e := c.Store.EventPage(id, after)
 		if e != nil {
 			return
 		}
-		for _, ev := range events {
-			buf, e := json.Marshal(ev)
-			if e != nil {
-				panic(e)
+		// Preserve the one-event wire format by default. The browser can
+		// accept a whole already-committed page without a callback per token.
+		if batchFrames && len(events) > 1 {
+			buf, err := json.Marshal(events)
+			if err != nil {
+				panic(err)
 			}
 			if cwrite(ws, websocket.TextMessage, buf) != nil {
 				return
 			}
-			after = ev.Seq
+			after = events[len(events)-1].Seq
+		} else {
+			for _, ev := range events {
+				buf, e := json.Marshal(ev)
+				if e != nil {
+					panic(e)
+				}
+				if cwrite(ws, websocket.TextMessage, buf) != nil {
+					return
+				}
+				after = ev.Seq
+			}
 		}
 		if more {
 			continue
@@ -648,42 +614,38 @@ func (c *Core) stream(w http.ResponseWriter, r *http.Request, id string, after i
 	}
 }
 func (c *Core) terminal(w http.ResponseWriter, r *http.Request, id string) {
-	b := c.box(id)
 	name, mode := r.URL.Query().Get("node"), r.URL.Query().Get("mode")
 	if mode != "shell" && mode != "serial" {
 		fail(w, invalid("invalid terminal mode"))
 		return
 	}
-	b.mu.Lock()
-	n := b.nodes[name]
-	if n == nil || b.stopping != nil || b.checkpointing {
+	b := c.box(id)
+	if !websocket.IsWebSocketUpgrade(r) {
+		// Browsers only expose a generic connection failure for a rejected upgrade.
+		// Their subsequent diagnostic GET must never launch another node.
+		b.mu.Lock()
+		err := b.nodeStartErrors[name]
 		b.mu.Unlock()
-		fail(w, conflict("node is unavailable"))
+		if err == nil {
+			err = invalid("terminal requires a WebSocket connection")
+		}
+		fail(w, err)
 		return
 	}
 	ctx, end := context.WithCancel(r.Context())
 	endOnShutdown := context.AfterFunc(c.ctx, end)
 	defer endOnShutdown()
 	defer end()
-	jid := state.ID()
+	n, jid, shell, err := c.admitTerminal(ctx, id, name, b, mode == "shell")
+	if err != nil {
+		fail(w, err)
+		return
+	}
 	var ch <-chan []byte
 	var conn io.ReadWriteCloser
 	var e error
 	if mode == "shell" {
-		t, err := c.Store.Get(id)
-		if err != nil || (t.State != "RUNNING" && t.State != "IDLE") {
-			b.mu.Unlock()
-			if err == nil {
-				err = conflict("interactive shell requires a running or idle task")
-			}
-			fail(w, err)
-			return
-		}
-		// Register before the guest handshake so Interrupt can revoke a pending PTY.
-		j := &job{n, make(chan struct{})}
-		b.jobs[jid] = j
-		b.mu.Unlock()
-		defer c.finishJob(id, b, jid, j)
+		defer c.finishJob(id, b, jid, shell)
 		conn, e = n.Terminal(ctx, jid)
 		if e != nil {
 			fail(w, e)
@@ -691,7 +653,6 @@ func (c *Core) terminal(w http.ResponseWriter, r *http.Request, id string) {
 		}
 		defer conn.Close()
 	} else {
-		b.mu.Unlock()
 		ch = n.Serial(ctx)
 	}
 	ws, e := upgrade.Upgrade(w, r, nil)
@@ -699,6 +660,8 @@ func (c *Core) terminal(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	defer ws.Close()
+	closeOnRevocation := context.AfterFunc(ctx, func() { ws.Close() })
+	defer closeOnRevocation()
 	peer := watchPeer(ctx, ws, conn)
 	if conn != nil {
 		closed := context.AfterFunc(peer, func() { conn.Close() })

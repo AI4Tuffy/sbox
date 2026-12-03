@@ -1,0 +1,401 @@
+# Output excerpts in UTC. Full jobs and artifact downloads appear in STAGE-3.md.
+
+# v9-physical | run 47185524094 | job 144536291854
+2026-12-03T19:33:35.9724366Z     physical_test.go:307: L2 cold heartbeat P95=266.712432ms, n=20, limit=200ms
+2026-12-03T19:33:40.4202436Z     physical_test.go:318: L2 legacy PVH ELF cold heartbeat P95=196.132768ms, n=20
+2026-12-03T19:33:44.0967157Z     physical_test.go:389: L2 reflink, VM-memory restore and virtiofs reattachment P95=110.730619ms, n=20, limit=80ms
+2026-12-03T19:33:44.0986978Z     physical_test.go:393: L2 post-restore PSS including empty standby and filesystem=46893056 bytes
+2026-12-03T19:33:44.0990570Z     physical_test.go:403: SBOX restore profile +163.568µs agent frozen
+2026-12-03T19:33:44.1007156Z     physical_test.go:403: SBOX restore profile +2.184487ms durable journal created
+2026-12-03T19:33:44.1073578Z     physical_test.go:403: SBOX restore profile +8.86064ms XFS reflink ready
+2026-12-03T19:33:44.1115310Z     physical_test.go:403: SBOX restore profile +13.035526ms empty VMM reused
+2026-12-03T19:33:44.1154204Z     physical_test.go:403: SBOX restore profile +16.624113ms previous VM parked
+2026-12-03T19:33:44.1445145Z     physical_test.go:403: SBOX restore profile +45.980002ms replacement RAM restored
+2026-12-03T19:33:44.1466463Z     physical_test.go:403: SBOX restore profile +48.184878ms virtiofs PCI device added
+2026-12-03T19:33:44.1502302Z     physical_test.go:403: SBOX restore profile +51.736161ms durable workspace placed
+2026-12-03T19:33:44.1526015Z     physical_test.go:403: SBOX restore profile +54.093635ms replacement vCPUs resumed
+2026-12-03T19:33:44.1747558Z     physical_test.go:403: SBOX restore profile +76.260514ms workspace remounted
+2026-12-03T19:33:44.1793075Z     physical_test.go:403: SBOX restore profile +80.818251ms durable commit accepted
+2026-12-03T19:33:44.2054454Z     physical_test.go:403: SBOX restore profile +106.771791ms previous VM retired
+2026-12-03T19:33:44.2073741Z     physical_test.go:403: SBOX restore profile +108.912904ms journal removed
+2026-12-03T19:34:18.5342106Z     physical_test.go:756: L2 compute {"files_read": 6456, "unreadable_or_exited": 35, "credential_matches": 0}
+2026-12-03T19:34:20.8473792Z     physical_test.go:756: L3 compute {"files_read": 6461, "unreadable_or_exited": 40, "credential_matches": 0}
+2026-12-03T19:34:21.6045455Z     physical_test.go:192: L1 cold guest-ready P95=25.376861ms, n=20, limit=60ms
+2026-12-03T19:34:21.7886650Z     physical_test.go:257: L1 guest interrupt P95=2.733031ms, n=24, limit=50ms
+2026-12-03T19:34:43.7589422Z     physical_test.go:756: L1 compute {"files_read": 6432, "unreadable_or_exited": 11, "credential_matches": 0}
+2026-12-03T19:34:45.9544946Z     physical_test.go:780: Agent Box {"files_read": 26070, "unreadable_or_exited": 10, "credential_matches": 0}
+2026-12-03T19:35:16.6456980Z MEASURE real Pi + L2 full REST warm restore samples (ms): 216.799, 217.060, 196.354, 209.268, 229.508, 207.478, 300.055, 218.687, 205.719, 217.084, 201.877, 221.185, 227.534, 213.145, 201.775, 213.477, 222.385, 210.310, 212.938, 207.396
+2026-12-03T19:35:16.6464897Z MEASURE real Pi + L2 full REST warm restore n=20 P95=229.508 ms (gate <=80 ms)
+2026-12-03T19:35:20.0750708Z MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=18.946 ms
+2026-12-03T19:36:04.3984944Z MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [0.0, 1.9384264538198404]; CPU changes (percentage points) [0.0, 0.011869536918551152]
+2026-12-03T19:36:04.4002257Z MEASURE control baseline=7184384 bytes, memory.current signed peak delta=-139264 bytes, memory.stat peak deltas={'anon': 24576, 'file': 0, 'kernel': 0, 'sock': 0, 'slab_reclaimable': 0, 'slab_unreclaimable': 368, 'pagetables': 0, 'percpu': 0}, final deltas={'anon': 36864, 'file': 0, 'kernel': 0, 'sock': 0, 'slab_reclaimable': 0, 'slab_unreclaimable': -544, 'pagetables': 0, 'percpu': 0}
+2026-12-03T19:36:16.4588397Z MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 1); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0, 0.005857900984139269]
+2026-12-03T19:36:16.4600341Z MEASURE control baseline=7307264 bytes, memory.current signed peak delta=0 bytes, memory.stat peak deltas={'anon': 0, 'file': 0, 'kernel': 0, 'sock': 0, 'slab_reclaimable': 0, 'slab_unreclaimable': 0, 'pagetables': 0, 'percpu': 0}, final deltas={'anon': 94208, 'file': 0, 'kernel': -4096, 'sock': 0, 'slab_reclaimable': 0, 'slab_unreclaimable': -1088, 'pagetables': 0, 'percpu': 0}
+2026-12-03T19:37:00.5163823Z MEASURE OOM-kill/PID-limit counters (0, 1) -> (0, 1); peak RAM changes (%) [0.0, 2.530933633295838]; CPU changes (percentage points) [0.0, 0.009919543302028044]
+2026-12-03T19:37:00.5181077Z MEASURE control baseline=7282688 bytes, memory.current signed peak delta=-184320 bytes, memory.stat peak deltas={'anon': 24576, 'file': 0, 'kernel': 0, 'sock': 0, 'slab_reclaimable': 0, 'slab_unreclaimable': -368, 'pagetables': 0, 'percpu': 0}, final deltas={'anon': 81920, 'file': 8192, 'kernel': 0, 'sock': 0, 'slab_reclaimable': 0, 'slab_unreclaimable': 272, 'pagetables': 0, 'percpu': 0}
+2026-12-03T19:37:12.5793091Z MEASURE OOM-kill/PID-limit counters (0, 1) -> (4, 1); peak RAM changes (%) [0.04812319538017324, 2.949360044518642]; CPU changes (percentage points) [0.011640599676139403, 0.094765214380522]
+2026-12-03T19:37:12.5809728Z MEASURE control baseline=7360512 bytes, memory.current signed peak delta=-217088 bytes, memory.stat peak deltas={'anon': 57344, 'file': -12288, 'kernel': -65536, 'sock': 0, 'slab_reclaimable': -13344, 'slab_unreclaimable': -35560, 'pagetables': 0, 'percpu': 0}, final deltas={'anon': 81920, 'file': -12288, 'kernel': -65536, 'sock': 0, 'slab_reclaimable': -13344, 'slab_unreclaimable': -34648, 'pagetables': 0, 'percpu': 0}
+2026-12-03T19:37:12.5925126Z MEASURE after OOM: worker=FAILED, peer exec=0, task=RUNNING
+2026-12-03T19:37:54.8181249Z MEASURE 9.998689s, 935 API calls, P99=1.284 ms, RX=118077.9 PPS, CPU/quota=0.9996, RX counters=32, sample spans=14.210/11.431 ms
+2026-12-03T19:37:54.8263060Z MEASURE production br-lab forward hook=118038.7 PPS
+2026-12-03T19:38:00.1301387Z MEASURE loaded br-lab conntrack entries 0 -> 0
+2026-12-03T19:38:00.1403468Z MEASURE default host uplink eth0 outgoing mesh packets: 0 packets captured
+
+# v10-physical | run 47186777996 | job 144540818699
+2026-12-03T19:55:24.8831856Z     physical_test.go:307: L2 cold heartbeat P95=199.192581ms, n=20, limit=200ms
+2026-12-03T19:55:28.2281713Z     physical_test.go:318: L2 legacy PVH ELF cold heartbeat P95=141.373031ms, n=20
+2026-12-03T19:55:31.8632480Z     physical_test.go:389: L2 reflink, VM-memory restore and virtiofs reattachment P95=89.49663ms, n=20, limit=80ms
+2026-12-03T19:55:31.8642803Z     physical_test.go:393: L2 post-restore PSS including empty standby and filesystem=46945280 bytes
+2026-12-03T19:55:31.8644730Z     physical_test.go:403: SBOX restore profile +139.962µs agent frozen
+2026-12-03T19:55:31.8654526Z     physical_test.go:403: SBOX restore profile +1.509819ms durable journal created
+2026-12-03T19:55:31.8693667Z     physical_test.go:403: SBOX restore profile +5.425558ms XFS reflink ready
+2026-12-03T19:55:31.8711690Z     physical_test.go:403: SBOX restore profile +7.026234ms empty VMM reused
+2026-12-03T19:55:31.8776295Z     physical_test.go:403: SBOX restore profile +13.397559ms previous VM parked
+2026-12-03T19:55:31.8977760Z     physical_test.go:403: SBOX restore profile +33.76116ms replacement RAM restored
+2026-12-03T19:55:31.8988102Z     physical_test.go:403: SBOX restore profile +34.611182ms virtiofs PCI device added
+2026-12-03T19:55:31.9026565Z     physical_test.go:403: SBOX restore profile +38.659892ms durable workspace placed
+2026-12-03T19:55:31.9051501Z     physical_test.go:403: SBOX restore profile +39.319608ms replacement vCPUs resumed
+2026-12-03T19:55:31.9267440Z     physical_test.go:403: SBOX restore profile +62.796116ms workspace remounted
+2026-12-03T19:55:31.9280582Z     physical_test.go:403: SBOX restore profile +64.102648ms durable commit accepted
+2026-12-03T19:55:31.9484833Z     physical_test.go:403: SBOX restore profile +84.478117ms previous VM retired
+2026-12-03T19:55:31.9498707Z     physical_test.go:403: SBOX restore profile +85.921645ms journal removed
+2026-12-03T19:55:46.1591105Z     physical_test.go:499: 5 L2 readers of 1 GiB, peak host MemAvailable decrease=20623360 bytes
+2026-12-03T19:55:57.8070883Z     physical_test.go:756: L2 compute {"files_read": 6456, "unreadable_or_exited": 35, "credential_matches": 0}
+2026-12-03T19:55:59.3612286Z     physical_test.go:756: L3 compute {"files_read": 6461, "unreadable_or_exited": 40, "credential_matches": 0}
+2026-12-03T19:56:00.0189059Z     physical_test.go:192: L1 cold guest-ready P95=19.926362ms, n=20, limit=60ms
+2026-12-03T19:56:00.1975401Z     physical_test.go:257: L1 guest interrupt P95=2.577566ms, n=24, limit=50ms
+2026-12-03T19:56:18.4876404Z     physical_test.go:756: L1 compute {"files_read": 6432, "unreadable_or_exited": 11, "credential_matches": 0}
+2026-12-03T19:56:19.6648861Z     physical_test.go:780: Agent Box {"files_read": 26070, "unreadable_or_exited": 10, "credential_matches": 0}
+2026-12-03T19:56:53.6357681Z MEASURE real Pi + L2 full REST warm restore samples (ms): 317.216, 321.298, 352.656, 990.637, 388.787, 356.982, 365.567, 432.426, 395.862, 810.879, 434.752, 447.695, 456.997, 415.395, 453.390, 466.334, 473.710, 452.691, 457.152, 456.481
+2026-12-03T19:56:53.6358754Z MEASURE real Pi + L2 full REST warm restore n=20 P95=810.879 ms (gate <=80 ms)
+2026-12-03T19:56:56.3977819Z MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=8.347 ms
+2026-12-03T19:57:39.9766836Z MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [0.31248286826380134, 1.9506597819850833]; CPU changes (percentage points) [0.0, 0.009710684284632107]
+2026-12-03T19:57:52.0192051Z MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 1); peak RAM changes (%) [0.0, 1.9740552735476593]; CPU changes (percentage points) [0.0, 0.004458205938913107]
+2026-12-03T19:58:35.5346532Z MEASURE OOM-kill/PID-limit counters (0, 1) -> (0, 1); peak RAM changes (%) [0.0, 4.073660714285714]; CPU changes (percentage points) [0.0016571784311618838, 0.0016429395213007625]
+2026-12-03T19:58:47.5782111Z MEASURE OOM-kill/PID-limit counters (0, 1) -> (4, 1); peak RAM changes (%) [0.01685260709831811, 0.7291082445316882]; CPU changes (percentage points) [0.008704375915936955, 0.00027609659836359823]
+2026-12-03T19:59:13.8151531Z MEASURE 9.998280s, 952 API calls, P99=0.949 ms, RX=149467.2 PPS, CPU/quota=0.9993, RX counters=32, sample spans=11.515/7.932 ms
+2026-12-03T19:59:13.8170659Z MEASURE production br-lab forward hook=149423.9 PPS
+2026-12-03T19:59:19.2587115Z MEASURE loaded br-lab conntrack entries 0 -> 0
+
+# v11-physical | run 47188383241 | job 144546683248
+2026-12-03T20:04:23.9554463Z     physical_test.go:353: L2 cold heartbeat P95=308.060408ms, n=20, limit=200ms
+2026-12-03T20:04:28.7202717Z     physical_test.go:364: L2 legacy PVH ELF cold heartbeat P95=211.189467ms, n=20
+2026-12-03T20:04:40.8877300Z     physical_test.go:340: L2 gzip paired cold heartbeat P95=360.762671ms, n=20, limit=200ms
+2026-12-03T20:04:41.2340965Z     physical_test.go:340: L2 LZ4 paired cold heartbeat P95=326.452432ms, n=20, limit=200ms
+2026-12-03T20:04:42.0259711Z     physical_test.go:414: failed callback must leave restore uncommitted: Cloud Hypervisor vm.add-fs returned 500 : ["Error from API","The fs could not be added to the VM","Error from device manager","Cannot create virtio-fs device","Postcopy advise failed","vhost-user: invalid message"]
+2026-12-03T20:04:42.1503459Z     physical_test.go:434: Cloud Hypervisor vm.add-fs returned 500 : ["Error from API","The fs could not be added to the VM","Error from device manager","Cannot create virtio-fs device","Postcopy advise failed","vhost-user: invalid message"]
+2026-12-03T20:05:14.6474963Z     physical_test.go:729: Cloud Hypervisor vm.add-fs returned 500 : ["Error from API","The fs could not be added to the VM","Error from device manager","Cannot create virtio-fs device","Postcopy advise failed","vhost-user: invalid message"]
+2026-12-03T20:05:19.7727907Z     physical_test.go:192: L1 cold guest-ready P95=22.335954ms, n=20, limit=60ms
+2026-12-03T20:05:19.9560422Z     physical_test.go:257: L1 guest interrupt P95=2.652208ms, n=24, limit=50ms
+2026-12-03T20:06:02.0998870Z RuntimeError: POST /de4d8c9f86b8bf0483a61608/snapshots/61c9773613566687450fe652/restore: HTTP 500 {"error":"Cloud Hypervisor vm.add-fs returned 500 : [\"Error from API\",\"The fs could not be added to the VM\",\"Error from device manager\",\"Cannot create virtio-fs device\",\"Postcopy advise failed\",\"vhost-user: invalid message\"]"}
+2026-12-03T20:06:04.2457423Z MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=17.421 ms
+2026-12-03T20:07:56.6875563Z MEASURE after OOM: worker=FAILED, peer exec=0, task=RUNNING
+2026-12-03T20:08:31.3706223Z MEASURE 9.999279s, 929 API calls, P99=2.137 ms, RX=114120.4 PPS, CPU/quota=0.9996, RX counters=32, sample spans=12.551/10.950 ms
+
+# v12-physical | run 47190802572 | job 144555449895
+2026-12-03T20:15:01.5535574Z     physical_test.go:563: format=ram-true generation=1 verified 8388608 random RAM bytes via restored virtio-fs
+2026-12-03T20:15:02.8399437Z     physical_test.go:563: format=ram-true generation=2 verified 8388608 random RAM bytes via restored virtio-fs
+2026-12-03T20:15:03.2749784Z     physical_test.go:563: format=ram-false generation=1 verified 8388608 random RAM bytes via restored virtio-fs
+2026-12-03T20:15:03.7043093Z     physical_test.go:563: format=ram-false generation=2 verified 8388608 random RAM bytes via restored virtio-fs
+2026-12-03T20:15:08.4405476Z     physical_test.go:376: L2 cold heartbeat P95=236.356043ms, n=20, limit=200ms
+2026-12-03T20:15:12.3219273Z     physical_test.go:387: L2 legacy PVH ELF cold heartbeat P95=170.600633ms, n=20
+2026-12-03T20:15:12.5026021Z     physical_test.go:389: ordinary KVM Guest KASLR enabled=false, SRSO Vulnerable: Safe RET, no microcode
+2026-12-03T20:15:12.9674960Z     physical_test.go:350: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
+2026-12-03T20:15:13.2183785Z     physical_test.go:350: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
+2026-12-03T20:15:22.1214968Z     physical_test.go:363: L2 gzip paired cold heartbeat P95=299.076059ms, n=20, limit=200ms
+2026-12-03T20:15:22.3979763Z     physical_test.go:363: L2 LZ4 paired cold heartbeat P95=273.968232ms, n=20, limit=200ms
+2026-12-03T20:15:28.0060117Z     physical_test.go:469: L2 reflink, VM-memory restore and virtiofs reattachment P95=453.188993ms, n=20, limit=80ms
+2026-12-03T20:15:28.0066527Z     physical_test.go:473: L2 post-restore PSS including empty standby and filesystem=46829568 bytes
+2026-12-03T20:15:28.0070033Z     physical_test.go:483: SBOX restore profile +117.807µs agent frozen
+2026-12-03T20:15:28.0094369Z     physical_test.go:483: SBOX restore profile +3.119068ms durable journal created
+2026-12-03T20:15:28.0157869Z     physical_test.go:483: SBOX restore profile +8.75958ms XFS reflink ready
+2026-12-03T20:15:28.0213926Z     physical_test.go:483: SBOX restore profile +15.023185ms previous VM parked
+2026-12-03T20:15:28.0252422Z     physical_test.go:483: SBOX restore profile +18.851594ms replacement VMM listening
+2026-12-03T20:15:28.0254750Z     physical_test.go:483: SBOX restore profile +19.198474ms durable workspace placed
+2026-12-03T20:15:28.0576916Z     physical_test.go:483: SBOX restore profile +50.762114ms replacement RAM restored
+2026-12-03T20:15:28.0581919Z     physical_test.go:483: SBOX restore profile +51.736081ms virtiofs PCI device added
+2026-12-03T20:15:28.0650950Z     physical_test.go:483: SBOX restore profile +53.587873ms replacement vCPUs resumed
+2026-12-03T20:15:28.1083615Z     physical_test.go:483: SBOX restore profile +101.35294ms workspace remounted
+2026-12-03T20:15:28.1121222Z     physical_test.go:483: SBOX restore profile +105.157414ms durable commit accepted
+2026-12-03T20:15:28.1155230Z     physical_test.go:483: SBOX restore profile +109.191671ms journal removed
+2026-12-03T20:15:28.1493871Z     physical_test.go:483: SBOX restore profile +142.95901ms previous VM retired
+2026-12-03T20:15:59.8868185Z     physical_test.go:192: L1 cold guest-ready P95=19.284916ms, n=20, limit=60ms
+2026-12-03T20:16:00.0645464Z     physical_test.go:257: L1 guest interrupt P95=2.539049ms, n=24, limit=50ms
+2026-12-03T20:17:16.9772897Z MEASURE real Pi + L2 full REST warm restore samples (ms): 335.146, 912.892, 466.742, 361.346, 607.748, 481.370, 832.624, 537.699, 570.871, 475.686, 775.874, 754.972, 2441.056, 717.401, 784.873, 540.971, 1405.879, 629.258, 827.004, 1012.454
+2026-12-03T20:17:16.9774144Z MEASURE real Pi + L2 full REST warm restore n=20 P95=1405.879 ms (gate <=80 ms)
+2026-12-03T20:17:27.9372298Z MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=27.996 ms
+2026-12-03T20:18:12.3730447Z MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [0.17988846914912754, 2.2358859698155396]; CPU changes (percentage points) [0.0, 0.005563519603868292]
+2026-12-03T20:18:12.3742006Z MEASURE control baseline=7327744 bytes, memory.current signed peak delta=163840 bytes, memory.stat peak deltas={'anon': 90112, 'file': 0, 'kernel': 36864, 'sock': 0, 'slab_reclaimable': 0, 'slab_unreclaimable': 11856, 'pagetables': 8192, 'percpu': 0}, final deltas={'anon': 90112, 'file': 0, 'kernel': 36864, 'sock': 0, 'slab_reclaimable': 0, 'slab_unreclaimable': 11856, 'pagetables': 8192, 'percpu': 0}
+2026-12-03T20:18:24.4243762Z MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 1); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0, 0.003156485089496161]
+2026-12-03T20:18:24.4252860Z MEASURE control baseline=7491584 bytes, memory.current signed peak delta=0 bytes, memory.stat peak deltas={'anon': 0, 'file': 0, 'kernel': 0, 'sock': 0, 'slab_reclaimable': 0, 'slab_unreclaimable': 0, 'pagetables': 0, 'percpu': 0}, final deltas={'anon': 90112, 'file': 0, 'kernel': 0, 'sock': 0, 'slab_reclaimable': 0, 'slab_unreclaimable': -544, 'pagetables': 0, 'percpu': 0}
+2026-12-03T20:19:08.4792815Z MEASURE OOM-kill/PID-limit counters (0, 1) -> (0, 1); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0, 0.025149744339970928]
+2026-12-03T20:19:08.4803824Z MEASURE control baseline=7192576 bytes, memory.current signed peak delta=0 bytes, memory.stat peak deltas={'anon': 0, 'file': 0, 'kernel': 0, 'sock': 0, 'slab_reclaimable': 0, 'slab_unreclaimable': 0, 'pagetables': 0, 'percpu': 0}, final deltas={'anon': 106496, 'file': 0, 'kernel': 0, 'sock': 0, 'slab_reclaimable': 0, 'slab_unreclaimable': -272, 'pagetables': 0, 'percpu': 0}
+2026-12-03T20:19:20.5329578Z MEASURE OOM-kill/PID-limit counters (0, 1) -> (4, 1); peak RAM changes (%) [0.03789724432894808, 2.334851936218679]; CPU changes (percentage points) [0.010578342681874823, 0.028569309793919445]
+2026-12-03T20:19:20.5340488Z MEASURE control baseline=7192576 bytes, memory.current signed peak delta=167936 bytes, memory.stat peak deltas={'anon': 65536, 'file': -8192, 'kernel': -53248, 'sock': 0, 'slab_reclaimable': -12448, 'slab_unreclaimable': -23448, 'pagetables': 0, 'percpu': 0}, final deltas={'anon': 86016, 'file': -8192, 'kernel': -65536, 'sock': 0, 'slab_reclaimable': -13344, 'slab_unreclaimable': -36384, 'pagetables': 0, 'percpu': 0}
+2026-12-03T20:19:20.5450079Z MEASURE after OOM: worker=FAILED, peer exec=0, task=RUNNING
+2026-12-03T20:19:49.6993403Z MEASURE 10.000039s, 932 API calls, P99=1.822 ms, RX=151503.4 PPS, CPU/quota=0.9996, RX counters=32, sample spans=8.982/8.913 ms
+2026-12-03T20:19:49.7021808Z MEASURE production br-lab forward hook=153003.8 PPS
+2026-12-03T20:19:54.2863106Z MEASURE loaded br-lab conntrack entries 0 -> 0
+
+# gsro-first | run 47189702414 | job 144551675826
+2026-12-03T19:55:40.7581287Z     physical_test.go:192: L1 cold guest-ready P95=18.631392ms, n=20, limit=60ms
+2026-12-03T19:55:40.9272259Z     physical_test.go:257: L1 guest interrupt P95=2.519315ms, n=24, limit=50ms
+2026-12-03T19:56:12.8715796Z MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=16.182 ms
+2026-12-03T19:56:56.7927166Z MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0, 0.004853572407699569]
+2026-12-03T19:57:08.8470228Z MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 1); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0, 0.006993840380832686]
+2026-12-03T19:57:52.7128801Z MEASURE OOM-kill/PID-limit counters (0, 1) -> (0, 1); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0, 0.010508174921977823]
+2026-12-03T19:58:04.7684559Z MEASURE OOM-kill/PID-limit counters (0, 1) -> (4, 1); peak RAM changes (%) [0.043898156277436345, 2.965864577504197]; CPU changes (percentage points) [0.012396091509552428, 0.008580639408396928]
+2026-12-03T19:58:44.1859210Z MEASURE 10.000387s, 930 API calls, P99=1.227 ms, RX=190547.2 PPS, CPU/quota=0.9997, RX counters=32, sample spans=8.116/8.692 ms
+2026-12-03T19:58:44.1896141Z MEASURE production br-lab forward hook=195249.4 PPS
+2026-12-03T19:58:49.6163375Z MEASURE loaded br-lab conntrack entries 0 -> 0
+2026-12-03T19:58:49.6253956Z MEASURE default host uplink eth0 outgoing mesh packets: 0 packets captured
+# Third-stage device-state and application runs
+# v13 | https://github.com/AI4Tuffy/sbox/actions/runs/47191825585/job/144559111094
+    native_fs_probe_test.go:82: quiesced device native restore: RAM=42.342494ms through guest remount=54.060111ms
+    native_fs_probe_test.go:82: quiesced device native restore: RAM=47.362687ms through guest remount=59.188836ms
+    native_fs_probe_test.go:82: quiesced device native restore: RAM=45.342562ms through guest remount=57.215569ms
+--- PASS: TestPhysicalL2RAMFormats (3.13s)
+    physical_test.go:377: L2 cold heartbeat P95=292.935315ms, n=20, limit=200ms
+    physical_test.go:383: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:398: L2 legacy PVH ELF cold heartbeat P95=205.448048ms, n=20
+    physical_test.go:400: ordinary KVM Guest KASLR enabled=false, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:351: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:364: L2 gzip paired cold heartbeat P95=363.099782ms, n=20, limit=200ms
+    physical_test.go:364: L2 LZ4 paired cold heartbeat P95=336.511216ms, n=20, limit=200ms
+    physical_test.go:480: L2 reflink, VM-memory restore and virtiofs reattachment P95=181.607561ms, n=20, limit=80ms
+    physical_test.go:484: L2 post-restore PSS including empty standby and filesystem=46748672 bytes
+    physical_test.go:486: L2 post-restore idle PSS threshold exceeded
+    physical_test.go:632: 5 L2 readers of 1 GiB, peak host MemAvailable decrease=8339456 bytes
+    physical_test.go:192: L1 cold guest-ready P95=21.445335ms, n=20, limit=60ms
+    physical_test.go:257: L1 guest interrupt P95=2.617073ms, n=24, limit=50ms
+MEASURE real Pi + L2 full REST warm restore n=20 P95=240.456 ms (gate <=80 ms)
+MEASURE separate profiled REST restore: 229.786 ms
+PASS rejected real Pi restore preserved live workspace, RAM, instructions, conversation and confirmed usage
+2026/12/03 20:25:44 SBOX REST restore phase +212.600603ms workspace remounted
+2026/12/03 20:25:44 SBOX REST restore phase +222.529739ms SQLite restore committed
+2026/12/03 20:25:44 SBOX REST restore phase +228.300358ms HTTP response written
+PASS after SIGKILL and real daemon restart: original workspace, original guest tmpfs, original Pi provider context and unchanged usage; cold REST restore=1751.192 ms
+MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=18.766 ms
+MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [0.0, 3.223981900452489]; CPU changes (percentage points) [0.0, 0.014027198160846036]
+MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 1); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0, 0.0022812908319503333]
+MEASURE OOM-kill/PID-limit counters (0, 1) -> (0, 1); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0, 0.033246877610207615]
+MEASURE OOM-kill/PID-limit counters (0, 1) -> (4, 1); peak RAM changes (%) [0.15734756954200618, 2.648244099021301]; CPU changes (percentage points) [0.010955204022984463, 0.059853737379756425]
+MEASURE after OOM: worker=FAILED, peer exec=0, task=RUNNING
+MEASURE 9.999729s, 933 API calls, P99=2.325 ms, RX=121529.8 PPS, CPU/quota=0.9965, RX counters=32, sample spans=11.299/10.605 ms
+MEASURE production br-lab forward hook=121731.0 PPS
+MEASURE loaded br-lab conntrack entries 0 -> 0
+MEASURE default host uplink eth0 outgoing mesh packets: 0 packets captured
+
+# v15 | https://github.com/AI4Tuffy/sbox/actions/runs/47195924929/job/144573877939
+--- PASS: TestPhysicalL2RAMFormats (3.27s)
+    physical_test.go:404: L2 cold heartbeat P95=296.474074ms, n=20, limit=200ms
+    physical_test.go:410: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:425: L2 legacy PVH ELF cold heartbeat P95=215.551294ms, n=20
+    physical_test.go:427: ordinary KVM Guest KASLR enabled=false, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:377: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:390: L2 gzip paired cold heartbeat P95=367.082423ms, n=20, limit=200ms
+    physical_test.go:396: L2 idle VMM and filesystem PSS (bytes): immediate=44439552, steady at 2.503788696s=44455936
+    physical_test.go:390: L2 LZ4 paired cold heartbeat P95=333.090292ms, n=20, limit=200ms
+    physical_test.go:396: L2 idle VMM and filesystem PSS (bytes): immediate=46430208, steady at 2.503103078s=46442496
+    physical_test.go:437: L2 idle VMM and filesystem PSS (bytes): immediate=44455936, steady at 2.503944771s=44464128
+    physical_test.go:660: 5 L2 readers of 1 GiB, peak host MemAvailable decrease=36442112 bytes
+    physical_test.go:192: L1 cold guest-ready P95=23.279979ms, n=20, limit=60ms
+    physical_test.go:257: L1 guest interrupt P95=2.581451ms, n=24, limit=50ms
+MEASURE real Pi + L2 full REST warm restore n=20 P95=195.263 ms (gate <=80 ms)
+MEASURE separate profiled REST restore: 159.363 ms
+PASS rejected real Pi restore preserved live workspace, RAM, instructions, conversation and confirmed usage
+2026/12/03 20:32:36 SBOX REST restore phase +18.085312ms previous VM parked
+2026/12/03 20:32:36 SBOX REST restore phase +62.918975ms replacement RAM restored
+2026/12/03 20:32:37 SBOX REST restore phase +122.262467ms workspace remounted
+2026/12/03 20:32:37 SBOX REST restore phase +131.305414ms SQLite restore committed
+2026/12/03 20:32:37 SBOX REST restore phase +157.143966ms previous VM retired
+2026/12/03 20:32:37 SBOX REST restore phase +158.194046ms HTTP response written
+PASS after SIGKILL and real daemon restart: original workspace, original guest tmpfs, original Pi provider context and unchanged usage; cold REST restore=1740.356 ms
+MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=21.815 ms
+MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [0.1811992093125412, 3.4615384615384617]; CPU changes (percentage points) [0.0, 0.029990123091221968]
+MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 1); peak RAM changes (%) [0.0, 3.927148548662493]; CPU changes (percentage points) [0.0, 0.004062339094527426]
+MEASURE OOM-kill/PID-limit counters (0, 1) -> (0, 1); peak RAM changes (%) [0.17033961460662195, 3.2721010332950633]; CPU changes (percentage points) [0.0, 0.014020873783305826]
+MEASURE OOM-kill/PID-limit counters (0, 1) -> (4, 1); peak RAM changes (%) [0.0479897621840674, 2.946081156197888]; CPU changes (percentage points) [0.010505498707172078, 0.08680554018061341]
+MEASURE after OOM: worker=FAILED, peer exec=0, task=RUNNING
+MEASURE 10.000342s, 906 API calls, P99=15.056 ms, RX=129503.8 PPS, CPU/quota=0.9976, RX counters=32, sample spans=11.413/11.935 ms
+MEASURE production br-lab forward hook=129953.2 PPS
+MEASURE loaded br-lab conntrack entries 0 -> 0
+MEASURE default host uplink eth0 outgoing mesh packets: 0 packets captured
+
+# v16 | https://github.com/AI4Tuffy/sbox/actions/runs/47197932831/job/144581158210
+--- PASS: TestPhysicalL2RAMFormats (4.72s)
+    physical_test.go:416: L2 cold heartbeat P95=237.85018ms, n=20, limit=200ms
+    physical_test.go:422: ordinary KVM Guest KASLR enabled=true, SRSO Not affected
+    physical_test.go:437: L2 legacy PVH ELF cold heartbeat P95=156.912521ms, n=20
+    physical_test.go:439: ordinary KVM Guest KASLR enabled=false, SRSO Not affected
+    physical_test.go:389: ordinary KVM Guest KASLR enabled=true, SRSO Not affected
+    physical_test.go:402: L2 gzip paired cold heartbeat P95=237.554105ms, n=20, limit=200ms
+    physical_test.go:408: L2 idle VMM and filesystem PSS (bytes): immediate=44425216, steady at 2.503003404s=44437504
+    physical_test.go:402: L2 LZ4 paired cold heartbeat P95=176.570751ms, n=20, limit=200ms
+    physical_test.go:408: L2 idle VMM and filesystem PSS (bytes): immediate=46592000, steady at 2.503120557s=46604288
+    physical_test.go:449: L2 idle VMM and filesystem PSS (bytes): immediate=44490752, steady at 2.50186649s=44503040
+    physical_test.go:520: L2 reflink, VM-memory restore and virtiofs reattachment P95=1.13917015s, n=20, limit=80ms
+    physical_test.go:524: L2 post-restore PSS including empty standby and filesystem=46788608 bytes
+    physical_test.go:526: L2 post-restore idle PSS threshold exceeded
+    physical_test.go:672: 5 L2 readers of 1 GiB, peak host MemAvailable decrease=35225600 bytes
+    physical_test.go:192: L1 cold guest-ready P95=13.510761ms, n=20, limit=60ms
+    physical_test.go:257: L1 guest interrupt P95=2.434408ms, n=24, limit=50ms
+MEASURE real Pi + L2 full REST warm restore n=20 P95=85.025 ms (gate <=80 ms)
+MEASURE separate profiled REST restore: 73.219 ms
+PASS rejected real Pi restore preserved live workspace, RAM, instructions, conversation and confirmed usage
+2026/12/03 20:44:04 SBOX REST restore phase +12.127238ms previous VM parked
+2026/12/03 20:44:04 SBOX REST restore phase +46.32076ms replacement RAM restored
+2026/12/03 20:44:04 SBOX REST restore phase +55.591329ms workspace remounted
+2026/12/03 20:44:04 SBOX REST restore phase +57.996388ms SQLite restore committed
+2026/12/03 20:44:04 SBOX REST restore phase +72.248173ms previous VM retired
+2026/12/03 20:44:04 SBOX REST restore phase +72.669647ms HTTP response written
+PASS after SIGKILL and real daemon restart: original workspace, original guest tmpfs, original Pi provider context and unchanged usage; cold REST restore=1091.046 ms
+MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=11.834 ms
+MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0015272685693561972, 0.005614708748145403]
+MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 1); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0008386957573114573, 0.01447399461460784]
+MEASURE OOM-kill/PID-limit counters (0, 1) -> (0, 1); peak RAM changes (%) [0.0, 2.819332566168009]; CPU changes (percentage points) [0.0012785935296007083, 0.02276441121916442]
+MEASURE OOM-kill/PID-limit counters (0, 1) -> (4, 1); peak RAM changes (%) [0.017511908097506305, 3.02182428651371]; CPU changes (percentage points) [0.009390220013551187, 0.013944637746951205]
+MEASURE after OOM: worker=FAILED, peer exec=0, task=RUNNING
+MEASURE 10.000418s, 934 API calls, P99=14.297 ms, RX=172083.1 PPS, CPU/quota=0.9992, RX counters=32, sample spans=7.532/8.222 ms
+MEASURE production br-lab forward hook=174837.1 PPS
+MEASURE loaded br-lab conntrack entries 0 -> 0
+MEASURE default host uplink eth0 outgoing mesh packets: 0 packets captured
+
+# v17 | https://github.com/AI4Tuffy/sbox/actions/runs/47198316596/job/144582569490
+--- FAIL: TestPhysicalL2RAMFormats (2.26s)
+    --- FAIL: TestPhysicalL2RAMFormats/L2 (2.26s)
+        --- FAIL: TestPhysicalL2RAMFormats/L2/MixedDiskRestore (2.26s)
+    physical_test.go:416: L2 cold heartbeat P95=273.386058ms, n=20, limit=200ms
+    physical_test.go:422: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:437: L2 legacy PVH ELF cold heartbeat P95=204.36645ms, n=20
+    physical_test.go:439: ordinary KVM Guest KASLR enabled=false, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:389: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:402: L2 gzip paired cold heartbeat P95=348.966861ms, n=20, limit=200ms
+    physical_test.go:408: L2 idle VMM and filesystem PSS (bytes): immediate=44419072, steady at 2.503942334s=44431360
+    physical_test.go:402: L2 LZ4 paired cold heartbeat P95=319.831399ms, n=20, limit=200ms
+    physical_test.go:408: L2 idle VMM and filesystem PSS (bytes): immediate=46618624, steady at 2.503386499s=46630912
+    physical_test.go:449: L2 idle VMM and filesystem PSS (bytes): immediate=44447744, steady at 2.503842696s=44460032
+    physical_test.go:520: L2 reflink, VM-memory restore and virtiofs reattachment P95=148.361143ms, n=20, limit=80ms
+    physical_test.go:524: L2 post-restore PSS including empty standby and filesystem=46688256 bytes
+    physical_test.go:526: L2 post-restore idle PSS threshold exceeded
+    physical_test.go:760: 5 L2 readers of 1 GiB, peak host MemAvailable decrease=11481088 bytes
+    physical_test.go:192: L1 cold guest-ready P95=21.012857ms, n=20, limit=60ms
+    physical_test.go:257: L1 guest interrupt P95=2.62857ms, n=24, limit=50ms
+MEASURE real Pi + L2 full REST warm restore n=20 P95=172.503 ms (gate <=80 ms)
+MEASURE separate profiled REST restore: 179.626 ms
+PASS rejected real Pi restore preserved live workspace, RAM, instructions, conversation and confirmed usage
+2026/12/03 20:45:07 SBOX REST restore phase +16.186586ms previous VM parked
+2026/12/03 20:45:07 SBOX REST restore phase +100.302286ms replacement RAM restored
+2026/12/03 20:45:07 SBOX REST restore phase +135.541824ms workspace remounted
+2026/12/03 20:45:07 SBOX REST restore phase +141.518012ms SQLite restore committed
+2026/12/03 20:45:07 SBOX REST restore phase +177.592891ms previous VM retired
+2026/12/03 20:45:07 SBOX REST restore phase +178.282249ms HTTP response written
+PASS after SIGKILL and real daemon restart: original workspace, original guest tmpfs, original Pi provider context and unchanged usage; cold REST restore=1820.988 ms
+MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=17.055 ms
+MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0, 0.017526586558538185]
+MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 1); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0, 0.0037047155171711643]
+MEASURE OOM-kill/PID-limit counters (0, 1) -> (0, 1); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0, 0.02317525399340674]
+MEASURE OOM-kill/PID-limit counters (0, 1) -> (4, 1); peak RAM changes (%) [0.04646030547650851, 3.977272727272727]; CPU changes (percentage points) [0.011962361280068747, 0.06587350768584478]
+MEASURE after OOM: worker=FAILED, peer exec=0, task=RUNNING
+MEASURE 9.998466s, 917 API calls, P99=7.661 ms, RX=135866.2 PPS, CPU/quota=0.9994, RX counters=32, sample spans=13.930/10.712 ms
+MEASURE production br-lab forward hook=136487.1 PPS
+MEASURE loaded br-lab conntrack entries 0 -> 0
+MEASURE default host uplink eth0 outgoing mesh packets: 0 packets captured
+
+# v18 | https://github.com/AI4Tuffy/sbox/actions/runs/47199098519/job/144585410127
+--- FAIL: TestPhysicalL2RAMFormats (3.12s)
+    --- FAIL: TestPhysicalL2RAMFormats/L2 (3.12s)
+        --- FAIL: TestPhysicalL2RAMFormats/L2/MixedDiskRestore (2.41s)
+        --- FAIL: TestPhysicalL2RAMFormats/L2/NativeParkedGroup (0.71s)
+    physical_test.go:416: L2 cold heartbeat P95=289.780684ms, n=20, limit=200ms
+    physical_test.go:422: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:437: L2 legacy PVH ELF cold heartbeat P95=213.236985ms, n=20
+    physical_test.go:439: ordinary KVM Guest KASLR enabled=false, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:389: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:389: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:402: L2 gzip paired cold heartbeat P95=379.60159ms, n=20, limit=200ms
+    physical_test.go:408: L2 idle VMM and filesystem PSS (bytes): immediate=44390400, steady at 2.503469786s=37394432
+    physical_test.go:402: L2 LZ4 paired cold heartbeat P95=338.789887ms, n=20, limit=200ms
+    physical_test.go:408: L2 idle VMM and filesystem PSS (bytes): immediate=46450688, steady at 2.502970222s=37324800
+    physical_test.go:449: L2 idle VMM and filesystem PSS (bytes): immediate=44337152, steady at 2.503560196s=37341184
+    physical_test.go:462: ordinary KVM Guest KASLR enabled=true, SRSO Vulnerable: Safe RET, no microcode
+    physical_test.go:520: L2 reflink, VM-memory restore and virtiofs reattachment P95=159.879253ms, n=20, limit=80ms
+    physical_test.go:524: L2 post-restore PSS including empty standby and filesystem=39901184 bytes
+    physical_test.go:864: 5 L2 readers of 1 GiB, peak host MemAvailable decrease=11677696 bytes
+    physical_test.go:192: L1 cold guest-ready P95=32.999145ms, n=20, limit=60ms
+    physical_test.go:257: L1 guest interrupt P95=2.865866ms, n=24, limit=50ms
+MEASURE real Pi + L2 full REST warm restore n=20 P95=176.195 ms (gate <=80 ms)
+MEASURE separate profiled REST restore: 158.709 ms
+PASS rejected real Pi restore preserved live workspace, RAM, instructions, conversation and confirmed usage
+2026/12/03 20:49:48 SBOX REST restore phase +14.801354ms previous VM parked
+2026/12/03 20:49:48 SBOX REST restore phase +105.935839ms replacement RAM restored
+2026/12/03 20:49:48 SBOX REST restore phase +131.037052ms workspace remounted
+2026/12/03 20:49:48 SBOX REST restore phase +137.309054ms SQLite restore committed
+2026/12/03 20:49:48 SBOX REST restore phase +156.379297ms previous VM retired
+2026/12/03 20:49:48 SBOX REST restore phase +157.990704ms HTTP response written
+PASS after SIGKILL and real daemon restart: original workspace, original guest tmpfs, original Pi provider context and unchanged usage; cold REST restore=1865.559 ms
+MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=18.014 ms
+MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [0.1945417153020955, 0.0]; CPU changes (percentage points) [0.0, 0.009821012809108229]
+MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 1); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0, 0.009925740485277612]
+MEASURE OOM-kill/PID-limit counters (0, 1) -> (0, 1); peak RAM changes (%) [0.0, 0.0]; CPU changes (percentage points) [0.0, 0.02680207512299146]
+MEASURE OOM-kill/PID-limit counters (0, 1) -> (4, 1); peak RAM changes (%) [0.05360014293371449, 1.7593643586833143]; CPU changes (percentage points) [0.01170990252584077, 0.059247743451638316]
+MEASURE after OOM: worker=FAILED, peer exec=0, task=RUNNING
+MEASURE 9.999990s, 875 API calls, P99=19.412 ms, RX=126711.0 PPS, CPU/quota=0.9965, RX counters=32, sample spans=11.610/11.423 ms
+MEASURE production br-lab forward hook=126926.0 PPS
+MEASURE loaded br-lab conntrack entries 0 -> 0
+MEASURE default host uplink eth0 outgoing mesh packets: 0 packets captured
+
+# v19 | https://github.com/AI4Tuffy/sbox/actions/runs/47199432491/job/144586603081
+--- FAIL: TestPhysicalL2RAMFormats (4.71s)
+    --- FAIL: TestPhysicalL2RAMFormats/L2 (4.71s)
+        --- FAIL: TestPhysicalL2RAMFormats/L2/MixedDiskRestore (4.12s)
+        --- FAIL: TestPhysicalL2RAMFormats/L2/NativeParkedGroup (0.60s)
+    physical_test.go:416: L2 cold heartbeat P95=235.380883ms, n=20, limit=200ms
+    physical_test.go:422: ordinary KVM Guest KASLR enabled=true, SRSO Not affected
+    physical_test.go:437: L2 legacy PVH ELF cold heartbeat P95=162.103184ms, n=20
+    physical_test.go:439: ordinary KVM Guest KASLR enabled=false, SRSO Not affected
+    physical_test.go:389: ordinary KVM Guest KASLR enabled=true, SRSO Not affected
+    physical_test.go:389: ordinary KVM Guest KASLR enabled=true, SRSO Not affected
+    physical_test.go:402: L2 gzip paired cold heartbeat P95=223.630144ms, n=20, limit=200ms
+    physical_test.go:408: L2 idle VMM and filesystem PSS (bytes): immediate=44515328, steady at 2.503133238s=37511168
+    physical_test.go:402: L2 LZ4 paired cold heartbeat P95=196.518147ms, n=20, limit=200ms
+    physical_test.go:408: L2 idle VMM and filesystem PSS (bytes): immediate=46662656, steady at 2.501779754s=37528576
+    physical_test.go:449: L2 idle VMM and filesystem PSS (bytes): immediate=44454912, steady at 2.502477352s=37458944
+    physical_test.go:462: ordinary KVM Guest KASLR enabled=true, SRSO Not affected
+    physical_test.go:520: L2 reflink, VM-memory restore and virtiofs reattachment P95=79.763544ms, n=20, limit=80ms
+    physical_test.go:524: L2 post-restore PSS including empty standby and filesystem=40033280 bytes
+    physical_test.go:864: 5 L2 readers of 1 GiB, peak host MemAvailable decrease=17256448 bytes
+    physical_test.go:192: L1 cold guest-ready P95=23.284313ms, n=20, limit=60ms
+    physical_test.go:257: L1 guest interrupt P95=2.709476ms, n=24, limit=50ms
+Measuring full Pi restore with anonymous guest RAM
+MEASURE real Pi + L2 full REST warm restore n=20 P95=97.149 ms (gate <=80 ms)
+MEASURE separate profiled REST restore: 93.181 ms
+PASS rejected real Pi restore preserved live workspace, RAM, instructions, conversation and confirmed usage
+2026/12/03 20:51:55 SBOX REST restore phase +16.787453ms previous VM parked
+2026/12/03 20:51:55 SBOX REST restore phase +52.345131ms replacement RAM restored
+2026/12/03 20:51:55 SBOX REST restore phase +68.830054ms workspace remounted
+2026/12/03 20:51:55 SBOX REST restore phase +72.655066ms SQLite restore committed
+2026/12/03 20:51:55 SBOX REST restore phase +91.170271ms previous VM retired
+2026/12/03 20:51:55 SBOX REST restore phase +91.995058ms HTTP response written
+PASS after SIGKILL and real daemon restart: original workspace, original guest tmpfs, original Pi provider context and unchanged usage; cold REST restore=1169.836 ms
+Measuring full Pi restore with xfs guest RAM
+MEASURE real Pi + L2 full REST warm restore n=20 P95=93.490 ms (gate <=80 ms)
+MEASURE separate profiled REST restore: 87.523 ms
+PASS rejected real Pi restore preserved live workspace, RAM, instructions, conversation and confirmed usage
+2026/12/03 20:52:14 SBOX REST restore phase +28.951351ms previous VM parked
+2026/12/03 20:52:14 SBOX REST restore phase +41.126443ms replacement RAM restored
+2026/12/03 20:52:14 SBOX REST restore phase +65.890712ms workspace remounted
+2026/12/03 20:52:14 SBOX REST restore phase +69.558381ms SQLite restore committed
+2026/12/03 20:52:14 SBOX REST restore phase +86.138799ms previous VM retired
+2026/12/03 20:52:14 SBOX REST restore phase +86.863678ms HTTP response written
+PASS after SIGKILL and real daemon restart: original workspace, original guest tmpfs, original Pi provider context and unchanged usage; cold REST restore=1353.880 ms
+MEASURE production REST/Pi/crun/Guest interrupt n=24 P95=27.688 ms
+MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 0); peak RAM changes (%) [37.97644044272038, 0.0]; CPU changes (percentage points) [0.9932085761961401, 0.013207521854923812]
+MEASURE OOM-kill/PID-limit counters (0, 0) -> (0, 1); peak RAM changes (%) [0.21230204268992425, 2.077484559236384]; CPU changes (percentage points) [0.0, 0.008620544395232368]
+MEASURE OOM-kill/PID-limit counters (0, 1) -> (0, 1); peak RAM changes (%) [0.0, 3.764705882352941]; CPU changes (percentage points) [0.001746848533444528, 0.022370568324555182]
+MEASURE OOM-kill/PID-limit counters (0, 1) -> (4, 1); peak RAM changes (%) [0.02045896273058956, 3.5995500562429696]; CPU changes (percentage points) [0.010340056264917123, 0.01621440748666171]
+MEASURE after OOM: worker=FAILED, peer exec=0, task=RUNNING
+MEASURE 9.999852s, 890 API calls, P99=16.512 ms, RX=146311.6 PPS, CPU/quota=0.9990, RX counters=32, sample spans=9.439/8.990 ms
+MEASURE production br-lab forward hook=147483.0 PPS
+MEASURE loaded br-lab conntrack entries 0 -> 0
+MEASURE default host uplink eth0 outgoing mesh packets: 0 packets captured

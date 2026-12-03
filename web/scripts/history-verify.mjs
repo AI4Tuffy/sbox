@@ -18,7 +18,7 @@ try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
   const errors = []
   page.on('pageerror', (error) => errors.push(error.message))
-  const taskRecord = (id, name) => ({ id, name, state: 'IDLE', engine: 'pi', network: 'offline', spent_usd: 0, budget_usd: 1, nodes: [] })
+  const taskRecord = (id, name) => ({ id, name, state: 'IDLE', engine: 'pi', network: 'offline', spent_usd: 0, budget_usd: 1, nodes: [{ name: 'worker-a', level: 'L2', state: 'READY' }] })
   const tasks = [taskRecord('task-a', 'History A'), taskRecord('task-b', 'History B')]
   const entries = Array.from({ length: count }, (_, index) => ({ id: `event-${index}`, parent: index ? `event-${index - 1}` : undefined, label: `Native entry ${index}`, at: new Date(Date.UTC(2026, 0, 1) + index * 1000).toISOString() }))
   const snapshots = entries.flatMap((entry, index) => (index + 1) % 16 === 0 ? [{ id: `snapshot-${index}`, session_node_id: entry.id, at: entry.at, tag: `Checkpoint ${index}` }] : [])
@@ -114,6 +114,7 @@ try {
     await expect(endRestore).toBeFocused()
     await page.keyboard.press('ArrowUp')
     await expect(page.getByText(`Native entry ${count - 2}`, { exact: true }).locator('..').locator('..')).toBeFocused()
+    await expect(page.getByText(`Native entry ${count - 2}`, { exact: true }).locator('..')).toHaveAttribute('title', 'No checkpoint was captured for this entry')
     const beforeTabs = await list.evaluate((element) => element.scrollTop)
     const fetched = cursors.length
     await tab('Session').click()

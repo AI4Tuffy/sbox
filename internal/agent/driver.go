@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"sbox/internal/launch"
 	"sync"
 	"time"
 )
@@ -17,6 +18,7 @@ type Event struct {
 	Kind                  string
 	Data                  json.RawMessage
 	TurnEnded, TurnFailed bool
+	CheckpointTimestamp   int64
 }
 type Driver interface {
 	Start() error
@@ -28,6 +30,7 @@ type Driver interface {
 }
 type Session struct {
 	cmd         *exec.Cmd
+	start       func() error
 	engine      string
 	input       io.WriteCloser
 	writer      sync.Mutex
@@ -56,11 +59,20 @@ type reply struct {
 }
 
 func New(cmd *exec.Cmd, engine string) *Session {
-	return &Session{cmd: cmd, engine: engine, pending: map[string]chan reply{}, events: make(chan Event, 64), done: make(chan struct{})}
+	return NewCommand(launch.Command{Cmd: cmd}, engine)
 }
-func Argv(engine, model string) []string {
+
+func NewCommand(command launch.Command, engine string) *Session {
+	return &Session{cmd: command.Cmd, start: command.Start, engine: engine, pending: map[string]chan reply{}, events: make(chan Event, 64), done: make(chan struct{})}
+}
+func Argv(engine, model, session string) []string {
 	if engine == "pi" {
-		args := []string{"pi", "--mode", "rpc", "--continue", "--no-extensions", "--no-skills", "--session-dir", "/workspace/.sbox/sessions"}
+		args := []string{"pi", "--mode", "rpc", "--no-extensions", "--no-skills", "--session-dir", "/workspace/.sbox/sessions"}
+		if session == "" {
+			args = append(args, "--continue")
+		} else {
+			args = append(args, "--session", session)
+		}
 		if model != "" {
 			args = append(args, "--provider", "sbox", "--model", model)
 		}
@@ -87,7 +99,7 @@ func (s *Session) Start() error {
 	errR, errW := io.Pipe()
 	s.cmd.Stdout = outW
 	s.cmd.Stderr = errW
-	if e = s.cmd.Start(); e != nil {
+	if e = s.start(); e != nil {
 		in.Close()
 		outR.Close()
 		outW.Close()
@@ -109,6 +121,7 @@ func (s *Session) Start() error {
 			}
 			var data json.RawMessage
 			var ended, failed bool
+			var checkpointTimestamp int64
 			if kind == "agent.raw" {
 				var res reply
 				if e := json.Unmarshal(line, &res); e != nil {
@@ -119,6 +132,9 @@ func (s *Session) Start() error {
 				data = append(json.RawMessage(nil), line...)
 				ended = res.Type == "agent_end" || res.Type == "result"
 				failed = (res.Type == "result" && res.IsError) || (res.Type == "response" && res.Command == "prompt" && !res.Success)
+				if s.engine == "pi" && res.Type == "agent_end" {
+					checkpointTimestamp = completedPiTurn(line)
+				}
 				if res.Type == "control_response" {
 					res.Type = "response"
 					res.ID = res.Response.ID
@@ -142,7 +158,7 @@ func (s *Session) Start() error {
 			} else {
 				data, _ = json.Marshal(map[string]string{"text": string(line)})
 			}
-			s.events <- Event{Kind: kind, Data: data, TurnEnded: ended, TurnFailed: failed}
+			s.events <- Event{Kind: kind, Data: data, TurnEnded: ended, TurnFailed: failed, CheckpointTimestamp: checkpointTimestamp}
 		}
 		if e := scanner.Err(); e != nil {
 			bad <- e
@@ -167,6 +183,28 @@ func (s *Session) Start() error {
 		close(s.events)
 	}()
 	return nil
+}
+
+func completedPiTurn(data []byte) int64 {
+	var v struct {
+		Messages []struct {
+			Role, StopReason string
+			Timestamp        int64
+		}
+	}
+	if err := json.Unmarshal(data, &v); err != nil {
+		return 0
+	}
+	for i := len(v.Messages) - 1; i >= 0; i-- {
+		msg := v.Messages[i]
+		if msg.Role == "assistant" {
+			if msg.StopReason == "stop" || msg.StopReason == "length" {
+				return msg.Timestamp
+			}
+			break
+		}
+	}
+	return 0
 }
 func (s *Session) write(v any) error {
 	b, e := json.Marshal(v)
@@ -260,21 +298,54 @@ func (s *Session) Abort(ctx context.Context) error {
 	return errors.Join(e, <-bash)
 }
 func (s *Session) SessionPath(ctx context.Context) (string, error) {
-	if s.engine != "pi" {
-		return "", errors.New("memory checkpoint requires Pi")
-	}
-	data, e := s.rpc(ctx, "get_state", nil)
+	st, e := s.piState(ctx)
 	if e != nil {
 		return "", e
 	}
-	var v struct{ SessionFile string }
-	if e = json.Unmarshal(data, &v); e != nil {
-		return "", e
-	}
-	if v.SessionFile == "" {
+	if st.SessionFile == "" {
 		return "", errors.New("Pi has no persisted session file")
 	}
-	return v.SessionFile, nil
+	return st.SessionFile, nil
+}
+
+type piState struct {
+	SessionFile         string
+	IsStreaming         *bool
+	IsCompacting        bool
+	PendingMessageCount *int
+}
+
+func (st piState) quiescent() bool {
+	return st.IsStreaming != nil && !*st.IsStreaming && !st.IsCompacting && st.PendingMessageCount != nil && *st.PendingMessageCount == 0
+}
+
+func (s *Session) piState(ctx context.Context) (piState, error) {
+	var st piState
+	if s.engine != "pi" {
+		return st, errors.New("memory checkpoint requires Pi")
+	}
+	data, e := s.rpc(ctx, "get_state", nil)
+	if e != nil {
+		return st, e
+	}
+	e = json.Unmarshal(data, &st)
+	return st, e
+}
+
+var ErrSessionBusy = errors.New("Pi is still streaming, compacting, or processing queued messages")
+
+func (s *Session) CheckpointPath(ctx context.Context) (string, error) {
+	st, e := s.piState(ctx)
+	if e != nil {
+		return "", e
+	}
+	if !st.quiescent() {
+		return "", ErrSessionBusy
+	}
+	if st.SessionFile == "" {
+		return "", errors.New("Pi has no persisted session file")
+	}
+	return st.SessionFile, nil
 }
 func (s *Session) Switch(ctx context.Context, path string) error {
 	return s.moveSession(ctx, "switch_session", map[string]string{"sessionPath": path})
@@ -301,13 +372,6 @@ func (s *Session) Quiescent(ctx context.Context) bool {
 	if s.engine != "pi" {
 		return false
 	}
-	data, e := s.rpc(ctx, "get_state", nil)
-	if e != nil {
-		return false
-	}
-	var st struct {
-		IsStreaming         *bool
-		PendingMessageCount *int
-	}
-	return json.Unmarshal(data, &st) == nil && st.IsStreaming != nil && !*st.IsStreaming && st.PendingMessageCount != nil && *st.PendingMessageCount == 0
+	st, e := s.piState(ctx)
+	return e == nil && st.quiescent()
 }

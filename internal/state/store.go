@@ -8,9 +8,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net/url"
+	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -23,21 +27,26 @@ type Node struct {
 	State          string `json:"state"`
 	PSS            *int64 `json:"pss_bytes,omitempty"`
 }
+type Reservation struct {
+	Tokens int64   `json:"tokens"`
+	USD    float64 `json:"usd,omitempty"`
+}
 type Task struct {
-	ID              string  `json:"id"`
-	Name            string  `json:"name"`
-	State           string  `json:"state"`
-	Engine          string  `json:"engine"`
-	Network         string  `json:"network"`
-	Budget          float64 `json:"budget_usd,omitempty"`
-	Spent           float64 `json:"spent_usd,omitempty"`
-	Held            float64 `json:"reserved_usd,omitempty"`
-	TokenLimit      int64   `json:"token_limit"`
-	UsedTokens      int64   `json:"used_tokens"`
-	HeldTokens      int64   `json:"reserved_tokens,omitempty"`
-	EstimatedTokens int64   `json:"estimated_tokens,omitempty"`
-	Nodes           []Node  `json:"nodes"`
-	Branch          string  `json:"snapshot_id,omitempty"`
+	Blocked         *Reservation `json:"blocked_reservation,omitempty"`
+	ID              string       `json:"id"`
+	Name            string       `json:"name"`
+	State           string       `json:"state"`
+	Engine          string       `json:"engine"`
+	Network         string       `json:"network"`
+	Budget          float64      `json:"budget_usd,omitempty"`
+	Spent           float64      `json:"spent_usd,omitempty"`
+	Held            float64      `json:"reserved_usd,omitempty"`
+	TokenLimit      int64        `json:"token_limit"`
+	UsedTokens      int64        `json:"used_tokens"`
+	HeldTokens      int64        `json:"reserved_tokens,omitempty"`
+	EstimatedTokens int64        `json:"estimated_tokens,omitempty"`
+	Nodes           []Node       `json:"nodes"`
+	Branch          string       `json:"snapshot_id,omitempty"`
 }
 type PendingEvent struct {
 	Kind string
@@ -84,11 +93,21 @@ func (t Task) Exhausted() bool {
 //go:embed migrations/001-task-token-limit.sql
 var migrateTokenLimit string
 
+type taskIndex struct {
+	generation uint64
+	body       []byte
+}
+
 type Store struct {
-	sessions browserSessions
-	db       *sql.DB
-	mu       sync.Mutex
-	wake     map[string]chan struct{}
+	sessions     browserSessions
+	indexMu      sync.Mutex
+	generation   atomic.Uint64
+	index        atomic.Pointer[taskIndex]
+	inserts      [3]*sql.Stmt
+	streamInsert *sql.Stmt
+	db           *sql.DB
+	mu           sync.Mutex
+	wake         map[string]chan struct{}
 }
 
 func Open(path string) (*Store, error) {
@@ -98,17 +117,54 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, body BLOB NOT NULL);
+	// This single connection owns both telemetry and authoritative events.
+	// Reuse the WAL sooner so an idle task's one-Hz durable telemetry does
+	// not grow its file cache by multiple megabytes before checkpointing.
+	_, err = db.Exec(`PRAGMA wal_autocheckpoint=64;
+ CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, body BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL REFERENCES tasks(id), kind TEXT NOT NULL, at TEXT NOT NULL, data BLOB NOT NULL);
  CREATE INDEX IF NOT EXISTS task_seq ON events(task,seq);
  CREATE TABLE IF NOT EXISTS revoked_sessions(digest BLOB PRIMARY KEY, expires INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id), body BLOB NOT NULL);
+ CREATE TABLE IF NOT EXISTS restore_commits(task TEXT PRIMARY KEY REFERENCES tasks(id), operation TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS pi_active_sessions(task TEXT PRIMARY KEY REFERENCES tasks(id), file TEXT NOT NULL);
  `)
 	if err != nil {
 		db.Close()
 		return nil, err
 	}
 	store := &Store{db: db, wake: map[string]chan struct{}{}}
+	for i, size := range []int{1, 8, 64} {
+		// Share the task and commit timestamp parameters across all rows.
+		var query strings.Builder
+		query.WriteString("INSERT INTO events(task,kind,at,data) VALUES")
+		for row := range size {
+			if row != 0 {
+				query.WriteByte(',')
+			}
+			fmt.Fprintf(&query, "(?1,?%d,?2,?%d)", 3+row*2, 4+row*2)
+		}
+		store.inserts[i], err = db.Prepare(query.String())
+		if err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
+	// The agent reader drains at most 64 frames. Token bursts normally
+	// share one event type; bind it once across the whole sqlite3_step.
+	var streamSQL strings.Builder
+	streamSQL.WriteString("INSERT INTO events(task,kind,at,data) VALUES")
+	for row := range 64 {
+		if row != 0 {
+			streamSQL.WriteByte(',')
+		}
+		fmt.Fprintf(&streamSQL, "(?1,?3,?2,?%d)", row+4)
+	}
+	store.streamInsert, err = db.Prepare(streamSQL.String())
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
 	if _, err = db.Exec(migrateTokenLimit, DefaultTokenLimit); err != nil {
 		db.Close()
 		return nil, err
@@ -136,7 +192,7 @@ func (s *Store) signal(id string) {
 		delete(s.wake, id)
 	}
 }
-func (s *Store) transaction(id string, op func(*sql.Tx) error) error {
+func (s *Store) transaction(id string, taskChanged bool, op func(*sql.Tx) error) error {
 	tx, e := s.db.Begin()
 	if e != nil {
 		return e
@@ -146,6 +202,9 @@ func (s *Store) transaction(id string, op func(*sql.Tx) error) error {
 		return e
 	}
 	if e = tx.Commit(); e == nil {
+		if taskChanged {
+			s.generation.Add(1)
+		}
 		s.signal(id)
 	}
 	return e
@@ -170,7 +229,7 @@ func (s *Store) Create(t Task) error {
 	if t.TokenLimit == 0 {
 		t.TokenLimit = DefaultTokenLimit
 	}
-	return s.transaction(t.ID, func(tx *sql.Tx) error {
+	return s.transaction(t.ID, true, func(tx *sql.Tx) error {
 		b, e := json.Marshal(t)
 		if e != nil {
 			return e
@@ -214,8 +273,37 @@ func (s *Store) List() ([]Task, error) {
 	}
 	return items, rows.Err()
 }
+
+// TaskIndexJSON returns an immutable response for the most recently committed task
+// list. Raw events and telemetry do not change it. Limit retained heap on large installations.
+func (s *Store) TaskIndexJSON() ([]byte, error) {
+	gen := s.generation.Load()
+	if index := s.index.Load(); index != nil && index.generation == gen {
+		return index.body, nil
+	}
+	s.indexMu.Lock()
+	defer s.indexMu.Unlock()
+	gen = s.generation.Load()
+	if index := s.index.Load(); index != nil && index.generation == gen {
+		return index.body, nil
+	}
+	tasks, err := s.List()
+	if err != nil {
+		return nil, err
+	}
+	body, err := json.Marshal(tasks)
+	if err != nil {
+		return nil, err
+	}
+	body = append(body, '\n')
+	if len(body) <= 1<<20 {
+		s.index.Store(&taskIndex{generation: gen, body: body})
+	}
+	return body, nil
+}
+
 func (s *Store) Update(id, kind string, f func(*Task) error) error {
-	return s.transaction(id, func(tx *sql.Tx) error {
+	return s.transaction(id, true, func(tx *sql.Tx) error {
 		t, e := get(tx, id)
 		if e != nil {
 			return e
@@ -229,8 +317,56 @@ func (s *Store) Update(id, kind string, f func(*Task) error) error {
 		return emit(tx, id, kind, t)
 	})
 }
+
+// RecordNodeFailure publishes the serial diagnostic and failed topology
+// together; a restart between them must not resurrect a READY node.
+func (s *Store) RecordNodeFailure(id, node string, taskAlive bool, diagnostic any) error {
+	return s.transaction(id, true, func(tx *sql.Tx) error {
+		task, err := get(tx, id)
+		if err != nil {
+			return err
+		}
+		index := slices.IndexFunc(task.Nodes, func(n Node) bool { return n.Name == node })
+		if index < 0 {
+			return fmt.Errorf("failed node %q absent from persisted task", node)
+		}
+		task.Nodes[index].State, task.Nodes[index].PSS = "FAILED", nil
+		if !taskAlive && task.State != "INTERRUPTING" && task.State != "PAUSED" {
+			task.State = "FAILED"
+		}
+		if err := save(tx, task); err != nil {
+			return err
+		}
+		if err := emit(tx, id, "runtime.error", diagnostic); err != nil {
+			return err
+		}
+		return emit(tx, id, "task.state", task)
+	})
+}
+
 func (s *Store) Append(id, kind string, data any) error {
-	return s.transaction(id, func(tx *sql.Tx) error { return emit(tx, id, kind, data) })
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return err
+	}
+	// A standalone INSERT is already one durable SQLite transaction.
+	_, err = s.inserts[0].Exec(id, Now(), kind, raw)
+	if err == nil {
+		s.signal(id)
+	}
+	return err
+}
+
+func bindEvents(args []any, batch []PendingEvent) {
+	// Stream bursts often contain runs of one kind. Reuse its boxed SQL
+	// parameter while keeping each raw BLOB independent and byte-exact.
+	var kind any
+	for j, ev := range batch {
+		if j == 0 || ev.Kind != batch[j-1].Kind {
+			kind = ev.Kind
+		}
+		args[2+2*j], args[3+2*j] = kind, []byte(ev.Data)
+	}
 }
 
 // AppendBatch makes an already-buffered burst visible in one WAL commit.
@@ -238,21 +374,56 @@ func (s *Store) AppendBatch(id string, batch []PendingEvent) error {
 	if len(batch) == 0 {
 		return nil
 	}
-	return s.transaction(id, func(tx *sql.Tx) error {
-		const insert = "INSERT INTO events(task,kind,at,data) VALUES(?,?,?,?)"
-		if len(batch) == 1 {
-			ev := batch[0]
-			_, err := tx.Exec(insert, id, ev.Kind, Now(), []byte(ev.Data))
+	at := Now()
+	if len(batch) == 64 {
+		same := true
+		for _, ev := range batch[1:] {
+			if ev.Kind != batch[0].Kind {
+				same = false
+				break
+			}
+		}
+		if same {
+			args := make([]any, 3+len(batch))
+			args[0], args[1], args[2] = id, at, batch[0].Kind
+			for i := range batch {
+				args[i+3] = []byte(batch[i].Data)
+			}
+			_, err := s.streamInsert.Exec(args...)
+			if err == nil {
+				s.signal(id)
+			}
 			return err
 		}
-		stmt, err := tx.Prepare(insert)
-		if err != nil {
+	}
+	sizes := [...]int{64, 8, 1}
+	for i, size := range sizes {
+		if len(batch) == size {
+			args := make([]any, 2+2*size)
+			args[0], args[1] = id, at
+			bindEvents(args, batch)
+			_, err := s.inserts[2-i].Exec(args...)
+			if err == nil {
+				s.signal(id)
+			}
 			return err
 		}
-		defer stmt.Close()
-		for _, ev := range batch {
-			if _, err = stmt.Exec(id, ev.Kind, Now(), []byte(ev.Data)); err != nil {
-				return err
+	}
+	// Irregular bursts span multiple statements and commit atomically.
+	return s.transaction(id, false, func(tx *sql.Tx) error {
+		for i, size := range sizes {
+			if len(batch) < size {
+				continue
+			}
+			stmt := tx.Stmt(s.inserts[2-i])
+			args := make([]any, 2+2*size)
+			args[0], args[1] = id, at
+			for len(batch) >= size {
+				bindEvents(args, batch[:size])
+				if _, err := stmt.Exec(args...); err != nil {
+					return err
+				}
+				batch = batch[size:]
 			}
 		}
 		return nil
@@ -299,28 +470,54 @@ type Usage struct{ Tokens, NUSD int64 }
 
 func (a Usage) Sub(b Usage) Usage { return Usage{Tokens: a.Tokens - b.Tokens, NUSD: a.NUSD - b.NUSD} }
 
+func (t Task) canReserve(worst Usage) bool {
+	return (t.TokenLimit == 0 || t.TokenLimit-t.AccountedTokens()-t.HeldTokens >= worst.Tokens) &&
+		(t.Budget == 0 || units(t.Budget)-units(t.Spent)-units(t.Held) >= worst.NUSD)
+}
+
+// A concurrent in-flight request may release its reservation after a budget
+// stop. In that case the task can resume safely without increasing its limit.
+func (t Task) CanResumeBudget() bool {
+	return !t.Exhausted() && (t.Blocked == nil || t.canReserve(Usage{Tokens: t.Blocked.Tokens, NUSD: units(t.Blocked.USD)}))
+}
+
 func (s *Store) Reserve(id string, worst Usage) error {
-	return s.Update(id, "task.updated", func(t *Task) error {
+	denied := false
+	err := s.Update(id, "task.updated", func(t *Task) error {
 		if worst.NUSD < 0 || worst.Tokens < 0 {
 			return errors.New("invalid reservation")
+		}
+		if t.State == "PAUSED" {
+			return ErrBudget
 		}
 		if t.State != "RUNNING" {
 			return ErrTaskInactive
 		}
-		if t.TokenLimit > 0 && t.TokenLimit-t.AccountedTokens()-t.HeldTokens < worst.Tokens ||
-			t.Budget > 0 && units(t.Budget)-units(t.Spent)-units(t.Held) < worst.NUSD {
+		// The supervisor may still be cancelling the turn. Once admission
+		// fails, keep its original shortfall and reject even smaller requests
+		// until the user resumes the task.
+		if t.Blocked != nil {
 			return ErrBudget
+		}
+		if !t.canReserve(worst) {
+			need := Reservation{Tokens: worst.Tokens, USD: dollars(worst.NUSD)}
+			t.Blocked, denied = &need, true
+			return nil
 		}
 		t.Held = dollars(units(t.Held) + worst.NUSD)
 		t.HeldTokens += worst.Tokens
 		return nil
 	})
+	if err == nil && denied {
+		return ErrBudget
+	}
+	return err
 }
 
 // A missing or contradictory receipt is recorded beside the conservative
 // charge. Operators can reconcile it against the provider's invoice.
 func (s *Store) FinishCharge(id string, held, actual Usage, basis string, reported Usage) error {
-	return s.transaction(id, func(tx *sql.Tx) error {
+	return s.transaction(id, true, func(tx *sql.Tx) error {
 		t, err := get(tx, id)
 		if err != nil {
 			return err
@@ -349,6 +546,17 @@ func (s *Store) FinishCharge(id string, held, actual Usage, basis string, report
 		return nil
 	})
 }
+
+// Snapshot resolves an immutable checkpoint by its primary key while enforcing task ownership.
+func (s *Store) Snapshot(task, id string) (sn Snapshot, err error) {
+	var body []byte
+	if err := s.db.QueryRow("SELECT body FROM snapshots WHERE id=? AND task=?", id, task).Scan(&body); err != nil {
+		return sn, err
+	}
+	err = json.Unmarshal(body, &sn)
+	return sn, err
+}
+
 func (s *Store) Snapshots(id string) ([]Snapshot, error) {
 	rows, e := s.db.Query("SELECT body FROM snapshots WHERE task=? ORDER BY rowid", id)
 	if e != nil {
@@ -370,12 +578,52 @@ func (s *Store) Snapshots(id string) ([]Snapshot, error) {
 	return items, rows.Err()
 }
 func (s *Store) RecordSnapshot(id string, sn Snapshot, restore bool) error {
-	return s.transaction(id, func(tx *sql.Tx) error {
+	return s.recordSnapshot(id, sn, restore, "", "")
+}
+
+func (s *Store) CommitRestore(id string, sn Snapshot, operation, file string) error {
+	if operation == "" || file == "" {
+		return errors.New("restore commit requires an operation identifier and a Pi session file")
+	}
+	return s.recordSnapshot(id, sn, true, operation, file)
+}
+
+func (s *Store) RestoreIsCommitted(id, operation string) (bool, error) {
+	var current string
+	err := s.db.QueryRow("SELECT operation FROM restore_commits WHERE task=?", id).Scan(&current)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return current == operation, err
+}
+
+// PiSession returns the explicitly selected conversation, with the restore
+// operation available for databases created before explicit tracking.
+func (s *Store) PiSession(id string) (file, restore string, err error) {
+	err = s.db.QueryRow(`SELECT COALESCE(a.file,''),COALESCE(r.operation,'')
+		FROM tasks t LEFT JOIN pi_active_sessions a ON a.task=t.id LEFT JOIN restore_commits r ON r.task=t.id
+		WHERE t.id=?`, id).Scan(&file, &restore)
+	return
+}
+
+func savePiSession(q interface {
+	Exec(string, ...any) (sql.Result, error)
+}, id, file string) error {
+	_, err := q.Exec(`INSERT INTO pi_active_sessions(task,file) VALUES(?,?)
+		ON CONFLICT(task) DO UPDATE SET file=excluded.file WHERE pi_active_sessions.file<>excluded.file`, id, file)
+	return err
+}
+
+func (s *Store) SetPiSession(id, file string) error { return savePiSession(s.db, id, file) }
+
+func (s *Store) recordSnapshot(id string, sn Snapshot, restore bool, operation, file string) error {
+	return s.transaction(id, true, func(tx *sql.Tx) error {
 		t, e := get(tx, id)
 		if e != nil {
 			return e
 		}
 		kind := "snapshot.restored"
+		previousState := t.State
 		if !restore {
 			kind = "snapshot.created"
 			b, e := json.Marshal(sn)
@@ -385,10 +633,28 @@ func (s *Store) RecordSnapshot(id string, sn Snapshot, restore bool) error {
 			if _, e = tx.Exec("INSERT INTO snapshots(id,task,body) VALUES(?,?,?)", sn.ID, id, b); e != nil {
 				return e
 			}
+		} else if t.State == "FAILED" {
+			t.State = "IDLE"
+			if t.Exhausted() {
+				t.State = "PAUSED"
+			}
 		}
 		t.Branch = sn.ID
 		if e = save(tx, t); e != nil {
 			return e
+		}
+		if operation != "" {
+			if _, e = tx.Exec("INSERT INTO restore_commits(task,operation) VALUES(?,?) ON CONFLICT(task) DO UPDATE SET operation=excluded.operation", id, operation); e != nil {
+				return e
+			}
+			if e = savePiSession(tx, id, file); e != nil {
+				return e
+			}
+		}
+		if t.State != previousState {
+			if e = emit(tx, id, "task.state", t); e != nil {
+				return e
+			}
 		}
 		return emit(tx, id, kind, sn)
 	})
@@ -399,7 +665,7 @@ func (s *Store) Recover() error {
 		return e
 	}
 	for _, t := range ts {
-		dirty := t.State == "RUNNING" || t.State == "INTERRUPTING" || t.Held > 0 || t.HeldTokens > 0
+		dirty := t.State == "RUNNING" || t.State == "INTERRUPTING" || t.Held > 0 || t.HeldTokens > 0 || (t.State == "FAILED" && t.Blocked != nil)
 		for _, n := range t.Nodes {
 			dirty = dirty || n.State == "READY"
 		}
@@ -411,7 +677,11 @@ func (s *Store) Recover() error {
 			v.Held = 0
 			v.EstimatedTokens += v.HeldTokens
 			v.HeldTokens = 0
-			v.State = "FAILED"
+			if v.Blocked != nil || v.State == "PAUSED" {
+				v.State = "PAUSED"
+			} else {
+				v.State = "FAILED"
+			}
 			for i := range v.Nodes {
 				v.Nodes[i].State = "STOPPED"
 				v.Nodes[i].PSS = nil

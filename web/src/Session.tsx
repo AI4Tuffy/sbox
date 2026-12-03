@@ -11,6 +11,7 @@ import { Marked, Renderer } from 'marked'
 import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useStore } from 'zustand'
 import { clock, errorMessage, request, taskPath } from './api'
+import { LiveLog } from './LiveLog'
 import type { Block, Feed } from './stream'
 
 for (const [name, grammar] of Object.entries({ bash, go, json: jsonLanguage, python, typescript })) highlight.registerLanguage(name, grammar)
@@ -152,8 +153,10 @@ function ByteLog({ task, exec, truncated }: { task: string; exec: string; trunca
   </>
 }
 
-const BlockRow = memo(function BlockRow({ feed, id, task }: { feed: Feed; id: string; task: string }) {
-  const block = useStore(feed, (state) => state.blocks.get(id))
+const BlockRow = memo(function BlockRow({ feed, id, task, visible }: { feed: Feed; id: string; task: string; visible: boolean }) {
+  const displayed = useRef<Block | undefined>(undefined)
+  const block = useStore(feed, (state) => visible ? state.blocks.get(id) : displayed.current)
+  useLayoutEffect(() => { if (visible) displayed.current = block }, [visible, block])
   const [expanded, setExpanded] = useState(false)
   const [bodyMounted, mountBody] = useState(false)
   if (!block) return null
@@ -175,7 +178,10 @@ const BlockRow = memo(function BlockRow({ feed, id, task }: { feed: Feed; id: st
       if (event.target === event.currentTarget && event.propertyName === 'grid-template-rows' && !expanded) mountBody(false)
     }}><div className="disclosure-inner">
       {bodyMounted && (exec ? <div className="exec-content">
-        {block.text && <LogText text={block.text} label="Command output" />}
+        {block.live && block.liveLog && block.execId
+          ? <LiveLog key={block.execId} task={task} execution={block.execId} enabled={expanded && visible}
+            render={(text) => <LogText text={text} label="Live command output" />} />
+          : block.text && <LogText text={block.text} label="Command output" />}
         {block.serial && <><div className="serial-label">Serial diagnostics</div><LogText text={block.serial} label="Serial diagnostics" /></>}
         {block.execId && <ByteLog exec={block.execId} task={task} truncated={block.truncated} />}
       </div> : <div className="thinking-content"><Markdown text={block.text} live={block.live} /></div>)}
@@ -207,8 +213,10 @@ export function Session({ feed, task, visible }: { feed: Feed; task: string; vis
   const scrollBottom = useCallback(() => {
     const element = parent.current
     if (!element) return
-    element.scrollTop = element.scrollHeight
-    position.current = { top: element.scrollTop, height: element.scrollHeight }
+    const height = element.scrollHeight
+    const top = Math.max(0, height - element.clientHeight)
+    if (Math.abs(top - element.scrollTop) > 0.5) element.scrollTop = top
+    position.current = { top, height }
   }, [])
   // Feed IDs only append, so the virtualizer can retain measured history as the tail grows.
   const getKey = useCallback((index: number) => feed.getState().ids[index] ?? index, [feed])
@@ -219,7 +227,6 @@ export function Session({ feed, task, visible }: { feed: Feed; task: string; vis
     estimateSize: () => 48,
     overscan: 10,
     useAnimationFrameWithResizeObserver: true,
-    onChange: (_instance, sync) => { if (visible && !sync && pinned.current) scrollBottom() },
   })
   virtual.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => !pinned.current && item.start < (instance.scrollOffset ?? 0)
   const total = virtual.getTotalSize()
@@ -247,7 +254,7 @@ export function Session({ feed, task, visible }: { feed: Feed; task: string; vis
       {ids.length ? <div className="event-track" style={{ height: total }}>
         {virtual.getVirtualItems().map((item) => {
           const id = ids[item.index]
-          return id && <div className="event-slot" data-index={item.index} ref={virtual.measureElement} key={item.key} style={{ transform: `translateY(${item.start}px)` }}><BlockRow feed={feed} id={id} task={task} /></div>
+          return id && <div className="event-slot" data-index={item.index} ref={virtual.measureElement} key={item.key} style={{ transform: `translateY(${item.start}px)` }}><BlockRow feed={feed} id={id} task={task} visible={visible} /></div>
         })}
       </div> : <div className="empty-state"><TerminalIcon size={25} /><h2>Session ready</h2><p>Send a prompt to start.</p></div>}
     </div>

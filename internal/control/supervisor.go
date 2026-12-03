@@ -29,6 +29,7 @@ var errInvalid = errors.New("invalid request")
 type job struct {
 	node *rt.Node
 	done chan struct{}
+	log  bool
 }
 type interruption struct {
 	done  chan struct{}
@@ -36,19 +37,22 @@ type interruption struct {
 	err   error
 }
 type live struct {
-	op            sync.Mutex // admission to configuration, checkpoints and agent launch
-	mu            sync.Mutex
-	nodes         map[string]*rt.Node
-	cleanup       map[string]*rt.Node
-	jobs          map[string]*job
-	agent         *agent.Session
-	cancel        context.CancelFunc
-	opCancel      context.CancelFunc
-	running       bool
-	turnDone      chan struct{}
-	stopping      *interruption
-	checkpointing bool
-	servers       []*http.Server
+	op              sync.Mutex // admission to configuration, checkpoints and compute/agent launch
+	workspace       sync.RWMutex
+	mu              sync.Mutex
+	nodes           map[string]*rt.Node
+	cleanup         map[string]*rt.Node
+	nodeStartErrors map[string]error
+	jobs            map[string]*job
+	agent           *agent.Session
+	cancel          context.CancelFunc
+	opCancel        context.CancelFunc
+	running         bool
+	turnDone        chan struct{}
+	stopping        *interruption
+	checkpointing   bool
+	snapshotQuota   bool // guarded by op
+	servers         []*http.Server
 }
 type Core struct {
 	workers sync.WaitGroup
@@ -280,37 +284,21 @@ func (c *Core) unix(b *live, path string, h http.Handler) error {
 	}()
 	return nil
 }
-func (c *Core) start(ctx context.Context, t state.Task, b *live) error {
+func (c *Core) start(ctx context.Context, t state.Task, b *live, restoring bool) error {
 	workspace := c.workspace(t.ID)
-	for _, ns := range t.Nodes {
-		b.mu.Lock()
-		n := b.nodes[ns.Name]
-		stale := b.cleanup[ns.Name]
-		b.mu.Unlock()
-		if stale != nil {
-			if err := c.stopNode(ctx, b, ns.Name, stale); err != nil {
-				return err
-			}
-		}
-		if n != nil {
-			continue
-		}
-		n, e := c.Runtime.Start(ctx, rt.NodeSpec{TaskID: t.ID, Name: ns.Name, Level: ns.Level, SourceReadOnly: ns.SourceReadOnly, Network: t.Network, Workspace: workspace})
-		if e != nil {
-			return e
-		}
-		b.mu.Lock()
-		b.nodes[ns.Name] = n
-		b.mu.Unlock()
-		c.workers.Go(func() { c.watchNode(t.ID, ns.Name, b, n) })
+	if err := rt.CheckRestoreResolved(workspace); err != nil {
+		return conflict(err.Error())
 	}
-	if e := c.Store.Update(t.ID, "task.updated", func(v *state.Task) error {
-		for i := range v.Nodes {
-			v.Nodes[i].State = "READY"
+	var piSession string
+	if t.Engine == "pi" && !restoring {
+		var err error
+		piSession, err = c.selectedPiSession(t.ID, workspace)
+		if err != nil {
+			return err
 		}
-		return nil
-	}); e != nil {
-		return e
+	}
+	if err := c.startNodes(ctx, t, b, workspace); err != nil {
+		return err
 	}
 	dir := filepath.Dir(workspace)
 	ctl, model := filepath.Join(dir, "control.sock"), filepath.Join(dir, "model.sock")
@@ -345,12 +333,12 @@ func (c *Core) start(ctx context.Context, t state.Task, b *live) error {
 		}
 	}
 	life, cancel := context.WithCancel(c.ctx)
-	cmd, e := c.Runtime.AgentCommand(life, rt.AgentSpec{TaskID: t.ID, Workspace: workspace, ControlSocket: ctl, ModelSocket: model, Argv: agent.Argv(t.Engine, c.Proxy.Tariff.Model), Env: []string{"PI_CODING_AGENT_DIR=/tmp/sbox-pi", "SBOX_TASK_TOKEN=" + fake, "ANTHROPIC_BASE_URL=http://127.0.0.1:8174", "OPENAI_BASE_URL=http://127.0.0.1:8174/v1", "ANTHROPIC_API_KEY=" + fake, "OPENAI_API_KEY=" + fake}})
+	cmd, e := c.Runtime.AgentCommand(life, rt.AgentSpec{TaskID: t.ID, Workspace: workspace, ControlSocket: ctl, ModelSocket: model, Argv: agent.Argv(t.Engine, c.Proxy.Tariff.Model, piSession), Env: []string{"PI_CODING_AGENT_DIR=/tmp/sbox-pi", "SBOX_TASK_TOKEN=" + fake, "ANTHROPIC_BASE_URL=http://127.0.0.1:8174", "OPENAI_BASE_URL=http://127.0.0.1:8174/v1", "ANTHROPIC_API_KEY=" + fake, "OPENAI_API_KEY=" + fake}})
 	if e != nil {
 		cancel()
 		return e
 	}
-	s := agent.New(cmd, t.Engine)
+	s := agent.NewCommand(*cmd, t.Engine)
 	if e = s.Start(); e != nil {
 		cancel()
 		return e
@@ -363,11 +351,92 @@ func (c *Core) start(ctx context.Context, t state.Task, b *live) error {
 	c.workers.Go(func() { c.monitor(t.ID, b, s.Done()) })
 	return nil
 }
+
+// The node ordinal fixes its IPv4/TAP identity even if independent boots
+// complete in a different order. Join every worker before failure cleanup so
+// a late ready node cannot escape the supervisor's teardown.
+func (c *Core) startNodes(ctx context.Context, t state.Task, b *live, workspace string) error {
+	pending := make(chan rt.NodeSpec, len(t.Nodes))
+	for i, ns := range t.Nodes {
+		b.mu.Lock()
+		active, stale := b.nodes[ns.Name], b.cleanup[ns.Name]
+		b.mu.Unlock()
+		if stale != nil {
+			if err := c.stopNode(ctx, b, ns.Name, stale); err != nil {
+				return err
+			}
+		}
+		if active == nil {
+			pending <- taskNodeSpec(t, i, workspace)
+		}
+	}
+	width := min(8, len(pending))
+	close(pending)
+	boot, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	run := func() {
+		for spec := range pending {
+			if boot.Err() != nil {
+				return
+			}
+			n, err := c.Runtime.Start(boot, spec)
+			if err != nil {
+				cancel(fmt.Errorf("start %s: %w", spec.Name, err))
+				return
+			}
+			b.mu.Lock()
+			c.trackNodeLocked(t.ID, spec.Name, b, n)
+			b.mu.Unlock()
+		}
+	}
+	if width == 1 {
+		run()
+	} else {
+		var wg sync.WaitGroup
+		for range width {
+			wg.Go(run)
+		}
+		wg.Wait()
+	}
+	if err := context.Cause(boot); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, ns := range t.Nodes {
+		if n := b.nodes[ns.Name]; n == nil || n.Err() != nil {
+			return fmt.Errorf("node %s exited during startup", ns.Name)
+		}
+	}
+	return c.Store.Update(t.ID, "task.updated", func(v *state.Task) error {
+		for i := range v.Nodes {
+			v.Nodes[i].State = "READY"
+		}
+		return nil
+	})
+}
+
+func taskNodeSpec(t state.Task, index int, workspace string) rt.NodeSpec {
+	node := t.Nodes[index]
+	return rt.NodeSpec{TaskID: t.ID, Name: node.Name, Level: node.Level, SourceReadOnly: node.SourceReadOnly,
+		Network: t.Network, NetworkSlot: index + 2, Workspace: workspace}
+}
+
+func (c *Core) trackNodeLocked(id, name string, b *live, node *rt.Node) {
+	b.nodes[name] = node
+	delete(b.nodeStartErrors, name)
+	c.workers.Go(func() { c.watchNode(id, name, b, node) })
+}
+
 func (c *Core) instructions(t state.Task) error {
 	dir := filepath.Dir(c.workspace(t.ID))
 	nodes := make([]string, 0, len(t.Nodes))
 	for _, n := range t.Nodes {
-		nodes = append(nodes, n.Name+" ("+n.Level+")")
+		properties := n.Level
+		if n.SourceReadOnly {
+			properties += ", /workspace/src is read-only; write build outputs outside src"
+		}
+		nodes = append(nodes, n.Name+" ("+properties+")")
 	}
 	body := fmt.Sprintf("# SBOX task\n\nNodes: %s\nNetwork: %s\nRuntime layers: /opt/runtimes\nToken quota: %d of %d accounted at launch. For current values run sbx status.\nRun target commands with sbx exec NODE -- PROGRAM [ARGS...].\n", strings.Join(nodes, ", "), t.Network, t.AccountedTokens(), t.TokenLimit)
 	return writeAgentInput(filepath.Join(dir, "instructions.md"), []byte(body))
@@ -397,7 +466,9 @@ func (c *Core) watchNode(id, name string, b *live, n *rt.Node) {
 	delete(b.nodes, name)
 	b.cleanup[name] = n
 	diagnostic := map[string]any{"text": n.Err().Error(), "node": name, "serial": n.Diagnostics()}
-	c.event(id, "runtime.error", diagnostic)
+	if e := c.Store.RecordNodeFailure(id, name, b.agent != nil || len(b.nodes) != 0, diagnostic); e != nil {
+		panic(e)
+	}
 	if b.agent != nil && b.running && b.stopping == nil {
 		session := b.agent
 		encoded, e := json.Marshal(diagnostic)
@@ -409,20 +480,6 @@ func (c *Core) watchNode(id, name string, b *live, n *rt.Node) {
 				c.event(id, "runtime.error", textData(e.Error()))
 			}
 		})
-	}
-	if e := c.Store.Update(id, "task.state", func(t *state.Task) error {
-		if b.agent == nil {
-			t.State = "FAILED"
-		}
-		for i := range t.Nodes {
-			if t.Nodes[i].Name == name {
-				t.Nodes[i].State = "FAILED"
-				t.Nodes[i].PSS = nil
-			}
-		}
-		return nil
-	}); e != nil {
-		panic(e)
 	}
 	c.workers.Go(func() {
 		ctx, end := context.WithTimeout(context.Background(), 5*time.Second)
@@ -496,13 +553,18 @@ func (c *Core) consume(id string, b *live, s *agent.Session) {
 			}
 			b.running = false
 			b.finishTurn()
-			t, e := c.Store.Get(id)
-			if e != nil {
-				panic(e)
-			}
-			if t.State == "RUNNING" && len(b.jobs) == 0 {
-				if e = c.set(id, "IDLE"); e != nil {
+			if b.stopping == nil && !b.checkpointing {
+				t, e := c.Store.Get(id)
+				if e != nil {
 					panic(e)
+				}
+				if t.State == "RUNNING" && ev.CheckpointTimestamp != 0 && t.Engine == "pi" {
+					b.checkpointing = true
+					c.workers.Go(func() { c.saveCompletedTurn(id, b, s, ev.CheckpointTimestamp) })
+				} else if t.State == "RUNNING" && len(b.jobs) == 0 {
+					if e = c.set(id, "IDLE"); e != nil {
+						panic(e)
+					}
 				}
 			}
 		}
@@ -539,11 +601,11 @@ func (c *Core) message(ctx context.Context, id, kind, msg string) error {
 		b.mu.Unlock()
 		return e
 	}
-	if t.State == "PAUSED" || t.State == "INTERRUPTING" || b.stopping != nil {
+	if t.State == "INTERRUPTING" || b.stopping != nil || b.checkpointing {
 		b.mu.Unlock()
-		return conflict("task is paused or interrupting")
+		return conflict("task is interrupting or saving a checkpoint")
 	}
-	if t.Exhausted() {
+	if t.State == "PAUSED" || t.Exhausted() {
 		b.mu.Unlock()
 		return state.ErrBudget
 	}
@@ -574,7 +636,7 @@ func (c *Core) message(ctx context.Context, id, kind, msg string) error {
 		s = nil
 	}
 	if s == nil {
-		e = c.start(boot, t, b)
+		e = c.start(boot, t, b, false)
 		b.mu.Lock()
 		s = b.agent
 		b.mu.Unlock()
@@ -762,10 +824,10 @@ func (c *Core) exec(ctx context.Context, id, name string, argv []string, timeout
 		return rt.Result{}, errors.Join(conflict("node has no active execution lease"), e)
 	}
 	jid := state.ID()
-	j := &job{n, make(chan struct{})}
+	j := &job{node: n, done: make(chan struct{}), log: true}
 	b.jobs[jid] = j
 	b.mu.Unlock()
-	c.event(id, "exec.started", map[string]any{"exec_id": jid, "node": name, "argv": argv})
+	c.event(id, "exec.started", map[string]any{"exec_id": jid, "node": name, "argv": argv, "live_log": true})
 	defer c.finishJob(id, b, jid, j)
 	res, e := n.Exec(ctx, jid, argv, timeout)
 	if e != nil {
@@ -782,15 +844,19 @@ func (c *Core) finishJob(id string, b *live, jid string, j *job) {
 	defer b.mu.Unlock()
 	delete(b.jobs, jid)
 	close(j.done)
-	if len(b.jobs) == 0 && !b.running && b.stopping == nil {
-		t, e := c.Store.Get(id)
-		if e != nil {
-			panic(e)
-		}
-		if t.State == "RUNNING" {
-			if e = c.set(id, "IDLE"); e != nil {
-				panic(e)
-			}
+	if len(b.jobs) == 0 && !b.running && b.stopping == nil && !b.checkpointing {
+		c.idleAfterTurn(id)
+	}
+}
+
+func (c *Core) idleAfterTurn(id string) {
+	t, err := c.Store.Get(id)
+	if err != nil {
+		panic(err)
+	}
+	if t.State == "RUNNING" {
+		if err = c.set(id, "IDLE"); err != nil {
+			panic(err)
 		}
 	}
 }

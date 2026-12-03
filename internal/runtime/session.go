@@ -42,3 +42,19 @@ func (m *Manager) sessionDir(ctx context.Context, workspace string) (string, err
 	}
 	return path, dir.Chmod(0700)
 }
+
+func snapshotPiSession(ctx context.Context, sessions, archive, name string) error {
+	if err := requireSnapshotEntry(sessions, os.ModeDir); err != nil {
+		return err
+	}
+	source := filepath.Join(sessions, name)
+	if err := requireSnapshotEntry(source, 0); err != nil {
+		return err
+	}
+	if err := os.Mkdir(archive, 0700); err != nil {
+		return err
+	}
+	// The Agent Box is frozen here, so the verified active file cannot be
+	// replaced during the reflink and its owner is retained in the archive.
+	return cloneWorkspace(ctx, source, filepath.Join(archive, name))
+}

@@ -16,22 +16,58 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"sbox/internal/egress"
 )
 
+// Registry access is brief. Kernel operations in unrelated network namespaces
+// may proceed independently, while each task serializes its policy changes.
+type networkSlot struct {
+	mu      sync.Mutex
+	users   int
+	network *taskNetwork
+}
+
+func (m *Manager) lockNetwork(id string) *networkSlot {
+	m.netMu.Lock()
+	if m.networks == nil {
+		m.networks = make(map[string]*networkSlot)
+	}
+	slot := m.networks[id]
+	if slot == nil {
+		slot = &networkSlot{}
+		m.networks[id] = slot
+	}
+	slot.users++
+	m.netMu.Unlock()
+	slot.mu.Lock()
+	return slot
+}
+
+func (m *Manager) unlockNetwork(id string, slot *networkSlot) {
+	m.netMu.Lock()
+	slot.users--
+	if slot.users == 0 && slot.network == nil {
+		delete(m.networks, id)
+	}
+	m.netMu.Unlock()
+	slot.mu.Unlock()
+}
+
 // A task has its own network namespace, bridge, ARP domain and no uplink.
 // A trusted Unix socket is the only interface between its proxy and the host.
 type taskNetwork struct {
-	ns      string
-	links   map[string]*link
-	bridged bool
+	ns, group string
+	links     map[string]*link
+	bridged   bool
 }
 type link struct {
 	manager                *Manager
 	task                   *taskNetwork
 	dev, peerNS, addr, mac string
+	spareTap               string // Unbridged peer kept for the next restore under the node transition lock.
 	slot                   int
 	policy                 atomic.Value
 	gateway                *gateway
@@ -48,78 +84,154 @@ func networkReady() error {
 	if os.Geteuid() != 0 {
 		return unavailable("network namespaces require host root")
 	}
-	return checkTools("ip", "nft", "socat", "tc", "ss")
+	return checkTools("ip", "bridge", "nft", "socat", "tc", "ss")
 }
 func policyValid(p string) bool {
 	return p == "offline" || p == "lab-mesh" || p == "pull-only" || p == "audited"
 }
-func ip(ctx context.Context, args ...string) error {
-	_, e := outputCommand(ctx, "ip", args...)
+
+// Run network administration in the task's compute-side infrastructure cgroup.
+// Kernel allocation charges follow the helper at creation, including netns,
+// veth, bridge and qdisc objects. The group survives individual node failures.
+func (t *taskNetwork) command(ctx context.Context, input string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, "ip", args...)
+	cmd.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C", "HOME=/"}
+	if t.group != "" {
+		fd, err := os.Open(t.group)
+		if err != nil {
+			return nil, err
+		}
+		defer fd.Close()
+		cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(fd.Fd())}
+	}
+	if input != "" {
+		cmd.Stdin = strings.NewReader(input)
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("ip %s: %w: %s", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return out, nil
+}
+func (t *taskNetwork) ip(ctx context.Context, args ...string) error {
+	_, e := t.command(ctx, "", args...)
 	return e
 }
 func (t *taskNetwork) in(ctx context.Context, args ...string) error {
-	return ip(ctx, append([]string{"-n", t.ns}, args...)...)
+	return t.ip(ctx, append([]string{"-n", t.ns}, args...)...)
 }
-func ipBatch(ctx context.Context, ns, commands string) error {
-	cmd := exec.CommandContext(ctx, "ip", "-n", ns, "-batch", "-")
-	cmd.Stdin = strings.NewReader(commands)
-	if output, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("configure network namespace %s: %w: %s", ns, err, output)
-	}
-	return nil
+func (t *taskNetwork) batch(ctx context.Context, ns, commands string) error {
+	_, e := t.command(ctx, commands, "-n", ns, "-batch", "-")
+	return e
 }
 func (t *taskNetwork) nft(ctx context.Context, rules string) error {
-	cmd := exec.CommandContext(ctx, "ip", "netns", "exec", t.ns, "nft", "-f", "-")
-	cmd.Stdin = strings.NewReader(rules)
-	b, e := cmd.CombinedOutput()
-	if e != nil {
-		return fmt.Errorf("install network rules: %w: %s", e, b)
-	}
-	return nil
+	_, e := t.command(ctx, rules, "netns", "exec", t.ns, "nft", "-f", "-")
+	return e
 }
+
+// The chains and per-port meters live for the lifetime of the bridge. A policy
+// change replaces the membership sets atomically without resetting the traffic
+// limits on other ports. Each packet validates its complete ingress identity
+// with a single concatenated-set lookup, independent of task size.
+const bridgePolicy = `table bridge sbox {
+ counter mesh_forward { }
+ map members_v4 { type iface_index . ether_addr . ipv4_addr : verdict; }
+ map members_arp { type iface_index . ether_addr . ipv4_addr . ether_addr : verdict; }
+ set mesh_ports { type iface_index; }
+ set proxy_ports { type iface_index; }
+ set proxy_tcp { type iface_index . inet_service; }
+ chain audit_rate {
+  meter audited_packets size 512 { iifname limit rate over 2000/second burst 64 packets } drop
+  meter audited_bytes size 512 { iifname limit rate over 2 mbytes/second } drop
+ }
+ chain allow_ipv4 { notrack accept; }
+ chain audit_ipv4 { jump audit_rate; notrack accept; }
+ chain audit_arp { jump audit_rate; accept; }
+ chain raw { type filter hook prerouting priority -310; policy drop;
+  ether type ip meta iif . ether saddr . ip saddr vmap @members_v4
+  ether type arp meta iif . ether saddr . arp saddr ip . arp saddr ether vmap @members_arp
+ }
+ chain forward { type filter hook forward priority -210; policy drop;
+  meta iif @mesh_ports meta oif @mesh_ports counter name mesh_forward accept
+ }
+ chain input { type filter hook input priority -210; policy drop;
+  meta iif @proxy_ports ether type arp arp daddr ip 10.82.0.1 accept
+  ip daddr 10.82.0.1 meta l4proto tcp meta iif . tcp dport @proxy_tcp accept
+ }
+}
+table inet sboxraw {
+ chain raw { type filter hook prerouting priority raw; iifname "br-lab" notrack; }
+ chain out { type filter hook output priority raw; oifname "br-lab" notrack; }
+}
+`
+
 func (t *taskNetwork) rules() string {
-	var b strings.Builder
-	b.WriteString("flush table bridge sbox\ntable bridge sbox {\n chain raw { type filter hook prerouting priority -310; policy drop;\n")
-	var devs []string
-	for d := range t.links {
-		devs = append(devs, d)
+	links := make([]*link, 0, len(t.links))
+	for _, port := range t.links {
+		links = append(links, port)
 	}
-	sort.Strings(devs)
-	var mesh []string
-	var gatewayRules []string
-	for _, d := range devs {
-		l := t.links[d]
-		p := l.policy.Load().(string)
-		if p == "offline" {
+	sort.Slice(links, func(i, j int) bool { return links[i].dev < links[j].dev })
+	return membershipRules(links, true)
+}
+
+func membershipRules(links []*link, replace bool) string {
+	var ipv4, arp, mesh, proxies, tcp []string
+	for _, l := range links {
+		policy := l.policy.Load().(string)
+		if policy == "offline" {
 			continue
 		}
-		// Validate source identity across every protocol allowed on the link. Drop
-		// VLAN/IPv6 and unsolicited ARP claims before bridging or routing.
-		prefix := fmt.Sprintf("iifname \"%s\" ether saddr %s ", d, l.mac)
-		if p == "audited" {
-			fmt.Fprintf(&b, "%slimit rate over 2000/second burst 64 packets drop\n", prefix)
-			fmt.Fprintf(&b, "%slimit rate over 2 mbytes/second drop\n", prefix)
+		// nft resolves this managed name to its kernel ifindex inside
+		// the task namespace while applying this transaction.
+		name := strconv.Quote(l.dev)
+		identity := name + " . " + l.mac + " . " + l.addr
+		ipVerdict, arpVerdict := "goto allow_ipv4", "accept"
+		if policy == "audited" {
+			ipVerdict, arpVerdict = "goto audit_ipv4", "goto audit_arp"
 		}
-		fmt.Fprintf(&b, "%sether type ip ip saddr %s notrack accept\n", prefix, l.addr)
-		fmt.Fprintf(&b, "%sether type arp arp saddr ip %s arp saddr ether %s accept\n", prefix, l.addr, l.mac)
-		if p == "lab-mesh" {
-			mesh = append(mesh, "\""+d+"\"")
+		ipv4 = append(ipv4, identity+" : "+ipVerdict)
+		arp = append(arp, identity+" . "+l.mac+" : "+arpVerdict)
+		if policy == "lab-mesh" {
+			mesh = append(mesh, name)
 		} else {
-			gatewayRules = append(gatewayRules, fmt.Sprintf("iifname \"%s\" ether type arp arp daddr ip 10.82.0.1 accept\niifname \"%s\" ip daddr 10.82.0.1 tcp dport %s accept\n", d, d, l.port()))
+			proxies = append(proxies, name)
+			tcp = append(tcp, name+" . "+l.port())
 		}
 	}
-	b.WriteString("}\n chain forward { type filter hook forward priority -210; policy drop;\n")
-	if len(mesh) > 0 {
-		set := "{ " + strings.Join(mesh, ", ") + " }"
-		fmt.Fprintf(&b, "iifname %s oifname %s accept\n", set, set)
+	var b strings.Builder
+	for _, set := range []struct {
+		kind, name string
+		elements   []string
+	}{{"map", "members_v4", ipv4}, {"map", "members_arp", arp}, {"set", "mesh_ports", mesh}, {"set", "proxy_ports", proxies}, {"set", "proxy_tcp", tcp}} {
+		if replace {
+			fmt.Fprintf(&b, "flush %s bridge sbox %s\n", set.kind, set.name)
+		}
+		if len(set.elements) != 0 {
+			fmt.Fprintf(&b, "add element bridge sbox %s { %s }\n", set.name, strings.Join(set.elements, ", "))
+		}
 	}
-	b.WriteString("}\n chain input { type filter hook input priority -210; policy drop;\n")
-	for _, s := range gatewayRules {
-		b.WriteString(s)
-	}
-	b.WriteString("}\n}\n")
 	return b.String()
 }
+
+func (t *taskNetwork) allocateSlot(preferred int) (int, error) {
+	var occupied [255]bool
+	for _, l := range t.links {
+		occupied[l.slot] = true
+	}
+	if preferred != 0 {
+		if preferred < 2 || preferred >= len(occupied) || occupied[preferred] {
+			return 0, errors.New("task network slot unavailable")
+		}
+		return preferred, nil
+	}
+	for slot := 2; slot < len(occupied); slot++ {
+		if !occupied[slot] {
+			return slot, nil
+		}
+	}
+	return 0, errors.New("task subnet full")
+}
+
 func (m *Manager) attachNetwork(ctx context.Context, n *Node) error {
 	if os.Getenv("SBOX_NETWORK_ENABLED") != "1" {
 		if n.spec.Network == "offline" || n.spec.Network == "" {
@@ -130,18 +242,15 @@ func (m *Manager) attachNetwork(ctx context.Context, n *Node) error {
 	if e := networkReady(); e != nil {
 		return e
 	}
-	m.netMu.Lock()
-	defer m.netMu.Unlock()
-	if m.networks == nil {
-		m.networks = map[string]*taskNetwork{}
-	}
+	slotState := m.lockNetwork(n.spec.TaskID)
+	defer m.unlockNetwork(n.spec.TaskID, slotState)
 	taskNS := key(n.spec.TaskID, "network")
 	peerNS := ""
 	if n.spec.Level == "L1" {
 		peerNS = key(n.spec.TaskID, n.spec.Name, "netns")
 	}
 	for _, ns := range []string{taskNS, peerNS} {
-		if ns == "" || (ns == taskNS && m.networks[n.spec.TaskID] != nil) {
+		if ns == "" || (ns == taskNS && slotState.network != nil) {
 			continue
 		}
 		if _, e := os.Stat(filepath.Join("/run/netns", ns)); e == nil {
@@ -157,22 +266,23 @@ func (m *Manager) attachNetwork(ctx context.Context, n *Node) error {
 	if e = os.WriteFile(filepath.Join(n.dir, "namespaces.json"), encoded, 0600); e != nil {
 		return e
 	}
-	t := m.networks[n.spec.TaskID]
+	t := slotState.network
 	fresh := t == nil
 	if fresh {
 		t = &taskNetwork{ns: taskNS, links: map[string]*link{}}
-		m.networks[n.spec.TaskID] = t
+		if _, err := t.allocateSlot(n.spec.NetworkSlot); err != nil {
+			return err
+		}
+		group, err := createGroup(m.cfg.TargetsCgroup, taskNS, false)
+		if err != nil {
+			return err
+		}
+		t.group = group
+		slotState.network = t
 	}
-	used := map[int]bool{}
-	for _, l := range t.links {
-		used[l.slot] = true
-	}
-	slot := 2
-	for used[slot] {
-		slot++
-	}
-	if slot >= 255 {
-		return errors.New("task subnet full")
+	slot, err := t.allocateSlot(n.spec.NetworkSlot)
+	if err != nil {
+		return err
 	}
 	l := &link{manager: m, task: t, dev: fmt.Sprintf("port%d", slot), slot: slot, addr: fmt.Sprintf("10.82.0.%d", slot), mac: fmt.Sprintf("02:82:00:00:00:%02x", slot)}
 	p := n.spec.Network
@@ -185,37 +295,40 @@ func (m *Manager) attachNetwork(ctx context.Context, n *Node) error {
 	// Reserve ownership before starting each operation. A command can create
 	// the object and lose its acknowledgement if its context expires.
 	if fresh {
-		if e := ip(ctx, "netns", "add", t.ns); e != nil {
+		if e := t.ip(ctx, "netns", "add", t.ns); e != nil {
 			return e
 		}
 	}
 	if n.spec.Level == "L1" {
 		l.peerNS = peerNS
 		l.hasPeer = true
-		if e := ip(ctx, "netns", "add", l.peerNS); e != nil {
+		if e := t.ip(ctx, "netns", "add", l.peerNS); e != nil {
 			return e
 		}
 		l.hasDev = true
 		if e := t.in(ctx, "link", "add", l.dev, "type", "veth", "peer", "name", "eth0", "netns", l.peerNS); e != nil {
 			return e
 		}
-		if e := ipBatch(ctx, l.peerNS, fmt.Sprintf("link set eth0 address %s up\naddr add %s/24 dev eth0\nlink set lo up\n", l.mac, l.addr)); e != nil {
+		if e := t.batch(ctx, l.peerNS, fmt.Sprintf("link set eth0 address %s up\naddr add %s/24 dev eth0\nlink set lo up\n", l.mac, l.addr)); e != nil {
 			return e
 		}
 	} else {
 		l.hasDev = true
+		if p == "offline" {
+			return t.batch(ctx, t.ns, "tuntap add dev "+l.dev+" mode tap\nlink set "+l.dev+" up\n")
+		}
 		if e := t.in(ctx, "tuntap", "add", "dev", l.dev, "mode", "tap"); e != nil {
 			return e
 		}
 	}
-	if n.spec.Level == "L1" && p == "offline" {
-		// The guest keeps its private address and a disconnected veth until a policy permits traffic.
+	if p == "offline" {
+		// Leave the offline L1 peer disconnected from every bridge.
 		return nil
 	}
 	if e := l.preparePort(ctx); e != nil {
 		return e
 	}
-	if e := t.nft(ctx, t.rules()); e != nil {
+	if e := t.nft(ctx, membershipRules([]*link{l}, false)); e != nil {
 		return e
 	}
 	if e := t.in(ctx, "link", "set", l.dev, "up"); e != nil {
@@ -230,14 +343,16 @@ func (l *link) preparePort(ctx context.Context) error {
 	}
 	t := l.task
 	if !t.bridged {
-		err := ipBatch(ctx, t.ns, "link add br-lab type bridge\naddr add 10.82.0.1/24 dev br-lab\nlink set br-lab up\nlink set lo up\n")
+		err := t.batch(ctx, t.ns, "link add br-lab type bridge\naddr add 10.82.0.1/24 dev br-lab\nlink set br-lab up\nlink set lo up\n")
 		if err == nil {
-			err = t.nft(ctx, `add table bridge sbox
-table inet sboxraw {
- chain raw { type filter hook prerouting priority raw; iifname "br-lab" notrack; }
- chain out { type filter hook output priority raw; oifname "br-lab" notrack; }
-}
-`)
+			err = t.nft(ctx, bridgePolicy)
+		}
+		if err == nil {
+			// The native bridge hooks enforce firewall policy before any port
+			// is attached. Avoid running the legacy routed hooks a second time
+			// for transit frames in this private, uplink-free namespace.
+			_, err = t.command(ctx, "", "netns", "exec", t.ns, "sh", "-ec",
+				`for name in iptables ip6tables arptables; do f=/proc/sys/net/bridge/bridge-nf-call-$name; if [ -e "$f" ]; then printf '0\n' > "$f"; fi; done`)
 		}
 		if err != nil {
 			cleanup, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -246,10 +361,15 @@ table inet sboxraw {
 		}
 		t.bridged = true
 	}
-	if err := t.in(ctx, "link", "set", l.dev, "master", "br-lab"); err != nil {
+	// The ingress firewall admits just one MAC per port. Install its
+	// unicast destination once instead of relearning it on every frame.
+	if err := t.batch(ctx, t.ns, "link set "+l.dev+" master br-lab\nlink set "+l.dev+" type bridge_slave learning off\n"); err != nil {
 		return err
 	}
-	if err := ip(ctx, "netns", "exec", t.ns, "tc", "qdisc", "replace", "dev", l.dev, "root", "tbf", "rate", "16mbit", "burst", "32kb", "latency", "40ms"); err != nil {
+	if err := t.ip(ctx, "netns", "exec", t.ns, "bridge", "fdb", "replace", l.mac, "dev", l.dev, "master", "static"); err != nil {
+		return err
+	}
+	if err := t.ip(ctx, "netns", "exec", t.ns, "tc", "qdisc", "replace", "dev", l.dev, "root", "tbf", "rate", "16mbit", "burst", "32kb", "latency", "40ms"); err != nil {
 		return err
 	}
 	l.attached = true
@@ -281,7 +401,7 @@ func (l *link) ensureGateway(ctx context.Context, n *Node, policy string) error 
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		listeners, err := outputCommand(ctx, "ip", "netns", "exec", l.task.ns, "ss", "-H", "-ltn", "sport", "=", ":"+l.port())
+		listeners, err := l.task.command(ctx, "", "netns", "exec", l.task.ns, "ss", "-H", "-ltn", "sport", "=", ":"+l.port())
 		if err == nil && len(strings.TrimSpace(string(listeners))) > 0 {
 			break
 		}
@@ -300,9 +420,9 @@ func (l *link) ensureGateway(ctx context.Context, n *Node, policy string) error 
 }
 func (l *link) close(ctx context.Context, taskID string) error {
 	m := l.manager
-	m.netMu.Lock()
-	defer m.netMu.Unlock()
-	if _, ok := l.task.links[l.dev]; !ok {
+	slot := m.lockNetwork(taskID)
+	defer m.unlockNetwork(taskID, slot)
+	if slot.network != l.task || l.task.links[l.dev] != l {
 		return nil
 	}
 	l.retiring = true
@@ -313,35 +433,47 @@ func (l *link) close(ctx context.Context, taskID string) error {
 		}
 		l.gateway = nil
 	}
+	// Revoke the interface index while the port is still owned. A later
+	// kernel interface cannot inherit permissions even if an index is reused.
+	if l.task.bridged && len(l.task.links) > 1 {
+		if err := l.task.nft(ctx, l.task.rules()); err != nil {
+			return err
+		}
+	}
 	if l.hasPeer {
-		if err := removeNetworkNamespace(ctx, l.peerNS); err != nil {
+		if err := l.task.removeNamespace(ctx, l.peerNS); err != nil {
 			return err
 		}
 		l.hasPeer = false
 	}
 	if len(l.task.links) == 1 {
-		if err := removeNetworkNamespace(ctx, l.task.ns); err != nil {
+		if err := l.task.removeNamespace(ctx, l.task.ns); err != nil {
 			return err
 		}
-		delete(m.networks, taskID)
+		if err := killGroup(ctx, l.task.group); err != nil {
+			return err
+		}
+		slot.network = nil
 	} else {
+		if l.spareTap != "" {
+			if err := l.task.removeLink(ctx, l.spareTap); err != nil {
+				return err
+			}
+			l.spareTap = ""
+		}
 		if l.hasDev {
 			if err := l.task.removeLink(ctx, l.dev); err != nil {
 				return err
 			}
 			l.hasDev = false
 		}
-		if l.task.bridged {
-			if err := l.task.nft(ctx, l.task.rules()); err != nil {
-				return err
-			}
-		}
+
 	}
 	delete(l.task.links, l.dev)
 	return nil
 }
 
-func removeNetworkNamespace(ctx context.Context, name string) error {
+func (t *taskNetwork) removeNamespace(ctx context.Context, name string) error {
 	path := filepath.Join("/run/netns", name)
 	if _, err := os.Lstat(path); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -349,7 +481,7 @@ func removeNetworkNamespace(ctx context.Context, name string) error {
 		}
 		return err
 	}
-	err := ip(ctx, "netns", "del", name)
+	err := t.ip(ctx, "netns", "del", name)
 	if err != nil {
 		if _, check := os.Lstat(path); errors.Is(check, os.ErrNotExist) {
 			return nil
@@ -365,7 +497,7 @@ func (t *taskNetwork) removeLink(ctx context.Context, device string) error {
 	}
 	// Deleting the peer namespace may already have removed a veth. Query the
 	// current namespace before treating a failed deletion as incomplete.
-	data, probeErr := outputCommand(ctx, "ip", "-n", t.ns, "-j", "link", "show")
+	data, probeErr := t.command(ctx, "", "-n", t.ns, "-j", "link", "show")
 	if probeErr != nil {
 		return errors.Join(err, probeErr)
 	}
@@ -384,6 +516,10 @@ func (t *taskNetwork) removeLink(ctx context.Context, device string) error {
 }
 
 func (n *Node) SetNetwork(ctx context.Context, p string) error {
+	if !n.transition.TryRLock() {
+		return errors.New("node is changing its snapshot state")
+	}
+	defer n.transition.RUnlock()
 	if !policyValid(p) {
 		return errors.New("invalid network policy")
 	}
@@ -394,9 +530,9 @@ func (n *Node) SetNetwork(ctx context.Context, p string) error {
 		}
 		return unavailable("node started without a managed network interface")
 	}
-	l.manager.netMu.Lock()
-	defer l.manager.netMu.Unlock()
-	if l.task.links[l.dev] != l || l.retiring {
+	slot := l.manager.lockNetwork(n.spec.TaskID)
+	defer l.manager.unlockNetwork(n.spec.TaskID, slot)
+	if slot.network != l.task || l.task.links[l.dev] != l || l.retiring {
 		return unavailable("node network link is being removed")
 	}
 	old := l.policy.Load().(string)
@@ -479,7 +615,7 @@ func newGateway(path string, h http.Handler) (*gateway, error) {
 	return g, nil
 }
 
-func recoverNamespaces(ctx context.Context, dir string) error {
+func (m *Manager) recoverNamespaces(ctx context.Context, dir string) error {
 	raw, e := os.ReadFile(filepath.Join(dir, "namespaces.json"))
 	if errors.Is(e, os.ErrNotExist) {
 		return nil
@@ -502,9 +638,26 @@ func recoverNamespaces(ctx context.Context, dir string) error {
 		if _, e = hex.DecodeString(hexID); e != nil {
 			return e
 		}
-		if e = removeNetworkNamespace(ctx, name); e != nil {
-			return e
+	}
+	if len(names) != 2 || names[1] == "" {
+		return errors.New("invalid saved task network")
+	}
+	t := &taskNetwork{ns: names[1], group: filepath.Join(m.cfg.TargetsCgroup, names[1])}
+	// An older bundle, or a previous recovery pass, may have no helper cgroup.
+	if _, err := os.Stat(t.group); errors.Is(err, os.ErrNotExist) {
+		t.group = ""
+	} else if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if name != "" {
+			if err := t.removeNamespace(ctx, name); err != nil {
+				return err
+			}
 		}
+	}
+	if t.group != "" {
+		return killGroup(ctx, t.group)
 	}
 	return nil
 }

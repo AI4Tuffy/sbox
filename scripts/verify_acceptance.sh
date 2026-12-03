@@ -31,7 +31,9 @@ if [[ $mode != --physical ]]; then
         esac
     done
     run python3 cmd/sbox-guest/testdata/verify.py
+    run python3 -B -m unittest discover -s scripts -p test_verify_loaded_api.py -v
     run scripts/verify-pi.py
+    run env SBOX_PI_BIN="${SBOX_PI_BIN:-$(command -v pi)}" go test -race -count=1 -v -run 'TestArchivedPiLeaf|TestRealPiCompletedTurn|TestColdPiRestoreKeepsAccounting' ./internal/control
     run scripts/verify-claude.py
     run scripts/verify-cloud.py
     run python3 scripts/verify-daemon.py
@@ -42,8 +44,9 @@ if [[ $mode != --physical ]]; then
 fi
 if [[ $mode != --portable ]]; then
     run deploy/verify-physical.sh
-    if [[ ${SBOX_QUALIFY_TASK_WORKLOADS:-0} == 1 ]]; then
+    if [[ ${SBOX_QUALIFY_TASK_WORKLOADS:-1} == 1 ]]; then
         run python3 scripts/verify-task-workloads.py
+        run python3 scripts/verify-pi-checkpoints.py
     else
         run scripts/verify-loaded-api.py
         run scripts/verify-isolation-window.py

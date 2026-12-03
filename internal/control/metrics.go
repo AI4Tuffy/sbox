@@ -1,14 +1,32 @@
 package control
 
 import (
-	"sbox/internal/runtime"
+	"maps"
 	"time"
+
+	"sbox/internal/runtime"
 )
+
+type telemetrySample struct {
+	CPU        *float64          `json:"cpu_percent"`
+	RAM        *int64            `json:"ram_bytes"`
+	RAMLimit   *int64            `json:"ram_limit"`
+	Quota      *int64            `json:"quota_bytes"`
+	QuotaLimit *int64            `json:"quota_limit"`
+	PSS        map[string]*int64 `json:"node_pss_bytes"`
+}
 
 func (c *Core) monitor(id string, b *live, exit <-chan struct{}) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
-	previous := map[*runtime.Node]int64{}
+	type cpuSample struct {
+		node   *runtime.Node
+		micros int64
+	}
+	previous := map[string]cpuSample{}
+	nodes := map[string]*runtime.Node{}
+	pss := map[string]*int64{}
+	workspace := c.workspace(id)
 	last := time.Now()
 	for {
 		select {
@@ -18,41 +36,47 @@ func (c *Core) monitor(id string, b *live, exit <-chan struct{}) {
 			return
 		case now := <-ticker.C:
 			b.mu.Lock()
-			nodes := make(map[string]*runtime.Node, len(b.nodes))
-			for k, v := range b.nodes {
-				nodes[k] = v
-			}
+			clear(nodes)
+			maps.Copy(nodes, b.nodes)
 			b.mu.Unlock()
+			for name := range previous {
+				if nodes[name] == nil {
+					delete(previous, name)
+				}
+			}
 			if len(nodes) == 0 {
+				last = now
 				continue
 			}
 			var delta, memory, limit int64
 			measured := true
 			cpuReady := true
-			pss := map[string]*int64{}
+			clear(pss)
 			for k, n := range nodes {
 				pss[k] = n.PSS()
 				m, ok := n.Usage()
 				if !ok {
 					measured = false
+					delete(previous, k)
 					continue
 				}
-				if prev, ok := previous[n]; ok {
-					delta += m.CPUMicros - prev
+				if prev := previous[k]; prev.node == n {
+					delta += m.CPUMicros - prev.micros
 				} else {
 					cpuReady = false
 				}
-				previous[n] = m.CPUMicros
+				previous[k] = cpuSample{n, m.CPUMicros}
 				memory += m.Memory
 				limit += m.Limit
 			}
-			used, maxQ, _ := c.Runtime.Quota(c.workspace(id))
-			data := map[string]any{"cpu_percent": nil, "ram_bytes": nil, "ram_limit": nil, "quota_bytes": used, "quota_limit": maxQ, "node_pss_bytes": pss}
+			used, maxQ, _ := c.Runtime.Quota(workspace)
+			data := telemetrySample{Quota: used, QuotaLimit: maxQ, PSS: pss}
 			if measured {
-				data["ram_bytes"] = memory
-				data["ram_limit"] = limit
+				data.RAM = &memory
+				data.RAMLimit = &limit
 				if cpuReady {
-					data["cpu_percent"] = 100 * float64(delta) / (float64(now.Sub(last).Microseconds()) * float64(len(nodes)))
+					cpu := 100 * float64(delta) / (float64(now.Sub(last).Microseconds()) * float64(len(nodes)))
+					data.CPU = &cpu
 				}
 			}
 			last = now

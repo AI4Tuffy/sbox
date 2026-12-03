@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,18 +16,76 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
 )
 
+type chvInstance struct {
+	group         string
+	diagnostic    *candidateLog
+	socket, vsock string
+	ramFile       string
+	client        *http.Client
+	cmd           *exec.Cmd
+	state         *sandboxProcess
+}
+
+func chvClient(socket string) *http.Client {
+	return &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		dial := dialUnix(socket)
+		conn, err := dial(ctx)
+		if !errors.Is(err, syscall.ECONNREFUSED) && !errors.Is(err, os.ErrNotExist) {
+			return conn, err
+		}
+		// bind(2) publishes the socket before listen(2). Retry only the
+		// connection, while no bytes of a mutating VM request have been sent.
+		retry, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+		defer cancel()
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-retry.Done():
+				return nil, err
+			case <-ticker.C:
+				conn, err = dial(retry)
+				if !errors.Is(err, syscall.ECONNREFUSED) && !errors.Is(err, os.ErrNotExist) {
+					return conn, err
+				}
+			}
+		}
+	}}}
+}
+
 type virtualMachine struct {
+	log              io.Writer
+	current          atomic.Pointer[chvInstance]
 	node             *Node
 	socket, fsSocket string
 	fsGroup          string
 	fsCmd            *exec.Cmd
 	fsState          *sandboxProcess
 	client           *http.Client
+}
+
+// The EROFS superblock starts at byte 1024. Its 16-byte volume_name starts at
+// byte 64 (Linux fs/erofs/erofs_fs.h). The label identifies only the boot ABI.
+func guestNetworkArgs(image, address string) (string, error) {
+	f, err := os.Open(image)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	var header [80]byte
+	if _, err = f.ReadAt(header[:], 1024); err != nil {
+		return "", err
+	}
+	if binary.LittleEndian.Uint32(header[0:4]) == 0xe0f5e1e2 && string(bytes.TrimRight(header[64:80], "\x00")) == "SBOX-GUEST-IP1" {
+		return " ip=off sbox.ipv4=" + address, nil
+	}
+	return " ip=" + address + ":::255.255.255.0::eth0:off", nil
 }
 
 func (m *Manager) startVM(ctx context.Context, n *Node) error {
@@ -38,9 +97,46 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 		return errors.New("guest context IDs exhausted")
 	}
 	vm := &virtualMachine{node: n, socket: filepath.Join(n.dir, "vmm.sock"), fsSocket: filepath.Join(n.dir, "fs.sock"), fsGroup: filepath.Join(n.group, "virtiofs")}
+	primaryGroup := n.group
+	if n.spec.Level == "L2" {
+		primaryGroup = filepath.Join(n.group, "vm-a")
+		vm.fsGroup = filepath.Join(primaryGroup, "virtiofs")
+	}
 	n.vm = vm
-	n.diagnostics.onPanic = func() { n.fail(errors.New("guest kernel panicked")) }
-	if err := m.startFilesystem(ctx, vm, false); err != nil {
+	n.diagnostics.onPanic = func() {
+		failure := errors.New("guest kernel panicked")
+		if n.spec.traceBoot || n.spec.traceInitcalls {
+			n.failAfterSerialDrain(failure, 30*time.Millisecond)
+			return
+		}
+		n.fail(failure)
+	}
+	// The filesystem server only needs the prepared workspace and cgroup.
+	// It can enter its private namespaces while the host provisions the TAP.
+	var ram string
+	startupJobs := 2
+	if n.spec.Level == "L2" && !m.cfg.AnonymousRAM {
+		startupJobs++
+	}
+	if err := runParallel(startupJobs, func(i int) error {
+		if i == 2 {
+			if err := m.prepareRAMDirectory(ctx, n); err != nil {
+				return err
+			}
+			var err error
+			ram, err = newGuestRAM(n.ramDir, "")
+			n.bootPhase("guest RAM ready")
+			return err
+		}
+		if i == 0 {
+			err := m.attachNetwork(ctx, n)
+			n.bootPhase("network ready")
+			return err
+		}
+		err := m.startFilesystem(ctx, vm, false)
+		n.bootPhase("virtiofsd ready")
+		return err
+	}); err != nil {
 		return err
 	}
 	c := m.cfg
@@ -50,19 +146,42 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 		}
 	}
 	cmdline := "console=ttyS0 quiet devtmpfs.mount=0 root=/dev/pmem0 rootfstype=erofs rootflags=dax=always rootwait ro init=/sbin/sbox-guest panic=-1 pci=realloc"
+	if n.spec.traceBoot || n.spec.traceInitcalls {
+		// x86 reports user-mode general-protection traps at KERN_INFO.
+		cmdline += " loglevel=7 printk.time=1"
+	}
+	if n.spec.traceInitcalls {
+		cmdline += " initcall_debug"
+	}
+	if n.spec.traceBoot {
+		cmdline += " sbox.boot-report=1"
+	}
 	if n.network != nil {
-		cmdline += " ip=" + n.network.addr + ":::255.255.255.0::eth0:off sbox.proxyport=" + n.network.port()
+		networkArgs, err := guestNetworkArgs(c.BaseImage, n.network.addr)
+		if err != nil {
+			return err
+		}
+		cmdline += networkArgs + " sbox.proxyport=" + n.network.port()
 	}
 	var cmd *exec.Cmd
 	if n.spec.Level == "L2" {
+		// This 128 MiB, 4 KiB-page VM often has free runs shorter than a
+		// 2 MiB pageblock after restore. Report 64 KiB runs to virtio-balloon.
+		cmdline += " page_reporting.page_reporting_order=4"
 		vhost := filepath.Join(n.dir, "vsock.sock")
-		n.transport = dialCHV(vhost)
-		transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return dialUnix(vm.socket)(ctx) }}
-		vm.client = &http.Client{Transport: transport}
+		vm.client = chvClient(vm.socket)
+		vm.log = &candidateLog{node: n, active: true}
+		vm.current.Store(&chvInstance{diagnostic: vm.log.(*candidateLog), group: primaryGroup, socket: vm.socket, vsock: vhost, client: vm.client, ramFile: ram})
+		n.transport = func(ctx context.Context) (net.Conn, error) { return dialCHV(dialUnix(vm.current.Load().vsock))(ctx) }
 		args := []string{"--api-socket", "path=" + vm.socket, "--kernel", c.Kernel, "--cmdline", cmdline,
-			"--cpus", "boot=1", "--memory", "size=128M,shared=on,thp=off", "--serial", "tty", "--console", "off",
+			"--cpus", "boot=1", "--balloon", "size=0,free_page_reporting=on", "--serial", "tty", "--console", "off",
 			"--pmem", "file=" + c.BaseImage + ",discard_writes=on,id=base", "--vsock", fmt.Sprintf("cid=%d,socket=%s", cid, vhost),
 			"--fs", "tag=workspace,id=workspace,socket=" + vm.fsSocket + ",num_queues=1,queue_size=128"}
+		if ram == "" {
+			args = append(args, "--memory", "size=128M,shared=on,thp=off")
+		} else {
+			args = append(args, "--memory", "size=0,shared=on,thp=off", "--memory-zone", "id="+ramZone+",size=128M,shared=on,file="+ram)
+		}
 		if c.RuntimesImage != "" {
 			args = append(args, "--pmem", "file="+c.RuntimesImage+",discard_writes=on,id=runtimes")
 		}
@@ -123,8 +242,16 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 			cmd = trustedCommand(c.QEMU, args...)
 		}
 	}
-	cmd.Stdout, cmd.Stderr = &n.diagnostics, &n.diagnostics
-	_, err := n.start(cmd)
+	if vm.log == nil {
+		vm.log = &n.diagnostics
+	}
+	cmd.Stdout, cmd.Stderr = vm.log, vm.log
+	state, err := n.startInGroup(cmd, primaryGroup, false)
+	n.bootPhase("VMM launched")
+	if cur := vm.current.Load(); err == nil && cur != nil {
+		cur.cmd = cmd
+		cur.state = state
+	}
 	return err
 }
 
@@ -158,7 +285,11 @@ func (m *Manager) startFilesystem(ctx context.Context, vm *virtualMachine, expec
 		cmd = trustedCommand("unshare", args...)
 	}
 
-	cmd.Stdout, cmd.Stderr = &vm.node.diagnostics, &vm.node.diagnostics
+	output := vm.log
+	if output == nil {
+		output = &vm.node.diagnostics
+	}
+	cmd.Stdout, cmd.Stderr = output, output
 	state, err := vm.node.startInGroup(cmd, vm.fsGroup, expectedExit)
 	if err != nil {
 		return err
@@ -186,40 +317,106 @@ func (v *virtualMachine) delete(ctx context.Context) error {
 	return err
 }
 
-func dialCHV(path string) func(context.Context) (net.Conn, error) {
+func dialCHV(dial func(context.Context) (net.Conn, error)) func(context.Context) (net.Conn, error) {
 	return func(ctx context.Context) (net.Conn, error) {
-		conn, err := dialUnix(path)(ctx)
+		conn, err := connectCHV(ctx, dial)
+		if !chvConnectionInterrupted(err) {
+			return conn, err
+		}
+		// A parked or replaced VMM can drop a connection in its vsock
+		// handshake. Only CONNECT has been sent at this boundary, so retry
+		// within a short deadline before allowing an application request.
+		retry, cancel := context.WithTimeout(ctx, 40*time.Millisecond)
+		defer cancel()
+		ticker := time.NewTicker(2 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-retry.Done():
+				return nil, err
+			case <-ticker.C:
+				conn, err = connectCHV(retry, dial)
+				if !chvConnectionInterrupted(err) {
+					return conn, err
+				}
+			}
+		}
+	}
+}
+
+func chvConnectionInterrupted(err error) bool {
+	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, io.EOF)
+}
+
+func connectCHV(ctx context.Context, dial func(context.Context) (net.Conn, error)) (connected net.Conn, err error) {
+	conn, err := dial(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			conn.Close()
+		}
+	}()
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(2 * time.Second)
+	}
+	if err = conn.SetDeadline(deadline); err != nil {
+		return nil, err
+	}
+	if _, err = io.WriteString(conn, "CONNECT 1024\n"); err != nil {
+		return nil, err
+	}
+	if connected, err = readCHVHandshake(conn); err != nil {
+		return nil, err
+	}
+	if err = connected.SetDeadline(time.Time{}); err != nil {
+		return nil, err
+	}
+	return connected, nil
+}
+
+type prefixedConn struct {
+	net.Conn
+	prefix *bytes.Reader
+}
+
+func (c *prefixedConn) Read(p []byte) (int, error) {
+	if c.prefix.Len() > 0 {
+		return c.prefix.Read(p)
+	}
+	return c.Conn.Read(p)
+}
+
+// CHV sends a short ASCII acknowledgement before switching to raw guest
+// traffic. Preserve any coalesced guest bytes; reject incomplete or long lines.
+func readCHVHandshake(conn net.Conn) (net.Conn, error) {
+	var buf [32]byte
+	for used := 0; used < len(buf); {
+		n, err := conn.Read(buf[used:])
+		if n > 0 {
+			used += n
+			if at := bytes.IndexByte(buf[:used], '\n'); at >= 0 {
+				port, ok := strings.CutPrefix(string(buf[:at]), "OK ")
+				if _, e := strconv.ParseUint(port, 10, 32); !ok || e != nil {
+					break
+				}
+				if at+1 < used {
+					return &prefixedConn{conn, bytes.NewReader(buf[at+1 : used])}, nil
+				}
+				return conn, nil
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
-		deadline, ok := ctx.Deadline()
-		if !ok {
-			deadline = time.Now().Add(2 * time.Second)
+		if n == 0 {
+			return nil, io.ErrNoProgress
 		}
-		conn.SetDeadline(deadline)
-		if _, err = fmt.Fprintf(conn, "CONNECT %d\n", guestPort); err == nil {
-			var text strings.Builder
-			for text.Len() < 32 {
-				var buf [1]byte
-				if _, err = io.ReadFull(conn, buf[:]); err != nil {
-					break
-				}
-				if buf[0] == '\n' {
-					if _, parseErr := strconv.ParseUint(strings.TrimPrefix(text.String(), "OK "), 10, 32); strings.HasPrefix(text.String(), "OK ") && parseErr == nil {
-						conn.SetDeadline(time.Time{})
-						return conn, nil
-					}
-					break
-				}
-				text.WriteByte(buf[0])
-			}
-			if err == nil {
-				err = errors.New("Cloud Hypervisor vsock handshake failed")
-			}
-		}
-		conn.Close()
-		return nil, err
 	}
+	return nil, errors.New("Cloud Hypervisor vsock handshake failed")
 }
 
 const afVSock = 40
@@ -310,6 +507,9 @@ type vmAPIError struct {
 func (e *vmAPIError) Error() string { return e.details }
 
 func (v *virtualMachine) api(ctx context.Context, endpoint string, value any) error {
+	return chvAPI(ctx, v.client, endpoint, value)
+}
+func chvAPI(ctx context.Context, client *http.Client, endpoint string, value any) error {
 	var body io.Reader
 	if value != nil {
 		payload, err := json.Marshal(value)
@@ -325,7 +525,7 @@ func (v *virtualMachine) api(ctx context.Context, endpoint string, value any) er
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	response, err := v.client.Do(req)
+	response, err := client.Do(req)
 	if err != nil {
 		return err
 	}

@@ -140,6 +140,8 @@ export function Timeline({ taskId, visible, snapshots, loaded, feed, error, pend
   navigate: (location: WorkbenchLocation) => void
 }) {
   const events = useStore(feed, (state) => state.branches)
+  const version = useStore(feed, (state) => state.snapshotsVersion)
+  const refreshedVersion = useRef(version)
   const [native, setNative] = useState<ReadonlyMap<string, Branch>>(() => new Map())
   const [next, setNext] = useState<string>()
   const [lastCursor, setLastCursor] = useState('')
@@ -174,6 +176,11 @@ export function Timeline({ taskId, visible, snapshots, loaded, feed, error, pend
     void load('')
     return () => { request.current?.abort(); request.current = null }
   }, [load])
+  useEffect(() => {
+    if (!visible || loading || failed || next || refreshedVersion.current === version) return
+    refreshedVersion.current = version
+    void load(lastCursor)
+  }, [visible, loading, failed, next, version, lastCursor, load])
   const rows = useMemo(() => arrangeTimeline(native, events, snapshots), [native, events, snapshots])
   const { scroller, indices, measure, reveal, handleKey, setFocused } = useHistoryWindow(rows.length)
   const selected = useMemo(() => linkedSnapshot ? rows.findIndex(({ snapshot }) => snapshot?.id === linkedSnapshot) : -1, [linkedSnapshot, rows])
@@ -217,7 +224,7 @@ const TimelineItem = memo(function TimelineItem({ row, index, size, taskId, sele
         event.preventDefault()
         navigate(target)
       }}><Link2 size={14} /></a>
-    </> : <div className="timeline-row">{details}</div>}
+    </> : <div className="timeline-row" title="No checkpoint was captured for this entry">{details}</div>}
   </div>
 })
 

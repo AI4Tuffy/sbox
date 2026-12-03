@@ -31,33 +31,27 @@ func makeFixtureDir(t *testing.T, path string) string {
 	return path
 }
 
-func TestRestoreWorkspaceRollsBackPartialInstall(t *testing.T) {
-	workspace := t.TempDir()
-	stage := makeFixtureDir(t, filepath.Join(workspace, ".restore"))
-	files := restoreWorkspace{
-		workspace: workspace, stage: stage,
-		old:  makeFixtureDir(t, filepath.Join(stage, "old")),
-		next: makeFixtureDir(t, filepath.Join(stage, "next")),
-	}
-	writeFixture(t, filepath.Join(workspace, "original"), "before")
-	writeFixture(t, filepath.Join(files.next, "!installed-first"), "after")
-	writeFixture(t, filepath.Join(files.next, ".restore"), "reserved name collides with staging")
-
-	if err := files.place(); err == nil {
-		t.Fatal("expected a conflict installing the reserved staging name")
-	}
-	if !slices.Equal(files.removed, []string{"original"}) || !slices.Equal(files.installed, []string{"!installed-first"}) {
-		t.Fatalf("unexpected partial changes: old=%v new=%v", files.removed, files.installed)
-	}
-	if err := files.rollback(); err != nil {
+func TestRestoreStagingIsOutsideWorkspace(t *testing.T) {
+	workspace := makeFixtureDir(t, filepath.Join(t.TempDir(), "workspace"))
+	journal, err := beginRestore(workspace, "", false)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if data, err := os.ReadFile(filepath.Join(workspace, "original")); err != nil || string(data) != "before" {
-		t.Fatalf("original did not return: %q %v", data, err)
+	if filepath.Dir(journal.files.stage) != filepath.Dir(workspace) {
+		t.Fatalf("restore staging is inside the exported workspace: %s", journal.files.stage)
 	}
-	if _, err := os.Stat(filepath.Join(workspace, "!installed-first")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("partially restored file remained visible: %v", err)
+	makeFixtureDir(t, journal.files.next)
+	name := filepath.Base(journal.files.stage)
+	writeFixture(t, filepath.Join(workspace, name), "original user file")
+	writeFixture(t, filepath.Join(journal.files.next, name), "snapshot user file")
+	if err := journal.place(t.Context()); err != nil {
+		t.Fatal(err)
 	}
+	assertRestoreContent(t, filepath.Join(workspace, name), "snapshot user file")
+	if err := journal.rollback(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	assertRestoreContent(t, filepath.Join(workspace, name), "original user file")
 }
 
 func TestRestoreRejectsIncompleteWorkspaceBeforeQuiescing(t *testing.T) {
@@ -94,7 +88,7 @@ func TestSnapshotResumesAfterLostPauseAcknowledgement(t *testing.T) {
 		}
 		return statusVMM(http.StatusNoContent), nil
 	})}}
-	if err := New(Config{}).snapshotVM(t.Context(), n, filepath.Join(t.TempDir(), "vm")); !errors.Is(err, io.ErrUnexpectedEOF) {
+	if err := whilePaused(t.Context(), []*Node{n}, func() error { t.Fatal("captured after ambiguous pause"); return nil }); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("unexpected snapshot result: %v", err)
 	}
 	if !slices.Equal(calls, []string{"vm.pause", "vm.resume"}) {
@@ -140,15 +134,16 @@ func TestDetachMountRecoversAfterLostUnmountAcknowledgement(t *testing.T) {
 func TestRestoreRollbackQuiescesEveryModifiedVMBeforeWorkspaceSwap(t *testing.T) {
 	root := t.TempDir()
 	workspace := makeFixtureDir(t, filepath.Join(root, "workspace"))
-	stage := makeFixtureDir(t, filepath.Join(workspace, ".restore"))
-	files := restoreWorkspace{
-		workspace: workspace, stage: stage,
-		old:     makeFixtureDir(t, filepath.Join(stage, "old")),
-		next:    makeFixtureDir(t, filepath.Join(stage, "next")),
-		removed: []string{"marker"}, installed: []string{"marker"},
+	journal, err := beginRestore(workspace, "", false)
+	if err != nil {
+		t.Fatal(err)
 	}
-	writeFixture(t, filepath.Join(files.old, "marker"), "original")
-	writeFixture(t, filepath.Join(workspace, "marker"), "target")
+	makeFixtureDir(t, journal.files.next)
+	writeFixture(t, filepath.Join(workspace, "marker"), "original")
+	writeFixture(t, filepath.Join(journal.files.next, "marker"), "target")
+	if err := journal.place(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 
 	var nodes []*Node
 	var calls []string
@@ -173,11 +168,52 @@ func TestRestoreRollbackQuiescesEveryModifiedVMBeforeWorkspaceSwap(t *testing.T)
 		}
 		nodes = append(nodes, n)
 	}
-	if err := New(Config{}).rollbackRestore(t.Context(), nodes, nodes, &files, root); err == nil {
+	if err := New(Config{}).rollbackRestore(t.Context(), nodes, nodes, journal, root, false); err == nil {
 		t.Fatal("expected an error reloading the rollback checkpoint")
 	}
 	want := []string{"first:vm.delete:target", "second:vm.delete:target", "first:vm.restore:original", "second:vm.restore:original"}
 	if !slices.Equal(calls, want) {
 		t.Fatalf("got %v, want %v", calls, want)
+	}
+}
+
+func TestRestoreMemoryMode(t *testing.T) {
+	for _, tc := range []struct {
+		ram              string
+		demand, onDemand bool
+	}{{"", false, false}, {"", true, true}, {"/private/ram", true, false}, {"/private/ram", false, false}} {
+		options := restoreMemoryOptions("/checkpoint", tc.ram, tc.demand)
+		if options["source_url"] != fileURL("/checkpoint") || (options["memory_restore_mode"] == "OnDemand") != tc.onDemand {
+			t.Errorf("RAM file %q demand %t: %v", tc.ram, tc.demand, options)
+		}
+	}
+}
+
+func TestStageFilesystemBindsOnlyManagedWorkspace(t *testing.T) {
+	const old = `[{"id":"workspace","tag":"workspace","socket":"/stale/socket","num_queues":1}]`
+	const private = "/run/sbox/next/private.sock"
+	for _, tc := range []struct {
+		config, socket string
+		ok             bool
+	}{
+		{old, private, true}, {"null", "", true}, {"[]", "", true},
+		{old, "", false}, {"[]", private, false}, {old, "relative", false},
+		{strings.Replace(old, `"tag":"workspace"`, `"tag":"foreign"`, 1), private, false},
+		{"[" + old[1:len(old)-1] + "," + old[1:], private, false},
+	} {
+		config := map[string]json.RawMessage{"fs": json.RawMessage(tc.config)}
+		err := stageFilesystem(config, tc.socket)
+		if (err == nil) != tc.ok {
+			t.Fatalf("stageFilesystem(%s,%q): %v", tc.config, tc.socket, err)
+		}
+		if err == nil && tc.socket != "" {
+			var fs []struct {
+				Socket string
+				Queues int `json:"num_queues"`
+			}
+			if err := json.Unmarshal(config["fs"], &fs); err != nil || fs[0].Socket != private || fs[0].Queues != 1 {
+				t.Fatalf("invalid rewritten device: %s (%v)", config["fs"], err)
+			}
+		}
 	}
 }

@@ -13,12 +13,12 @@
   "measuredPageActions": 62,
   "session": {
     "entries": 8192,
-    "replayElapsedMs": 2471.0363670000006,
+    "replayElapsedMs": 2378.4523089999984,
     "mountedAtHead": 19,
     "mountedAtTail": 19
   },
-  "medianPageActionMs": 138.47598800000014,
-  "p95PageActionMs": 165.1965570000002,
+  "medianPageActionMs": 133.58745399999862,
+  "p95PageActionMs": 171.55295000000024,
   "checks": [
     "retry cursor",
     "DOM bound",

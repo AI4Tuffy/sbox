@@ -1,2 +1,4 @@
 # SBOX engineering
 Keep one authoritative state machine. Record expected runtime failures; surface broken internal invariants. Use SQLite WAL. Never start user programs on the host as a fallback. Do not put credentials in argv or persistence. Preserve byte ranges, ordered replay and bounded buffering. No fabricated data. Use the reference design tokens, one-pixel borders and keyboard interactions. Run make build, go test -race ./..., and scripts/verify_acceptance.sh. Record unavailable host capabilities and actual measurements separately.
+
+Build the release guest with the locked Rust/musl target. Preserve prior Pi JSONL and CHV checkpoint formats. Run the browser, kernel and quota fixtures through normal product entry points. Keep migrations, fsync, cgroup boundaries, provider receipts and enforcement active in timed runs. Record numerator, denominator, sample count and host when comparing physical performance.

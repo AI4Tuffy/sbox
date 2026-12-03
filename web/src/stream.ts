@@ -18,6 +18,7 @@ export type Block = {
   live: boolean
   label: string
   execId?: string
+  liveLog?: boolean
   exit?: number
   elapsed?: number
   serial?: string
@@ -37,7 +38,19 @@ const tokenKinds = ['token', 'assistant_delta', 'message_delta', 'text_delta', '
 const knownStates = ['IDLE', 'RUNNING', 'INTERRUPTING', 'PAUSED', 'FAILED']
 const textValue = (value: unknown) => typeof value === 'string' ? value : undefined
 const numeric = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value : undefined
-const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' ? value as Record<string, unknown> : {}
+const emptyObject: Record<string, unknown> = Object.freeze({})
+const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' ? value as Record<string, unknown> : emptyObject
+
+// Native Pi and Claude repeat a small vocabulary on every token. Keep the
+// cache bounded even when an external provider invents a different event name.
+const eventNames = new Map<string, string>()
+function eventName(value: string) {
+  const known = eventNames.get(value)
+  if (known !== undefined) return known
+  const normalized = value.toLowerCase().replaceAll(/[.\-]/g, '_')
+  if (eventNames.size < 96 && value.length <= 64) eventNames.set(value, normalized)
+  return normalized
+}
 
 function utf8Bytes(text: string) {
   let size = text.length
@@ -68,6 +81,7 @@ export function createFeed() {
     spent: undefined as number | undefined,
     taskUpdate: undefined as Task | undefined,
     snapshotsVersion: 0,
+    checkpointError: '',
     budgetHit: false,
   }))
 }
@@ -124,6 +138,7 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
     const changed: Partial<ReturnType<Feed['getState']>> = {}
     const newIds: string[] = []
     const newBranches: Branch[] = []
+    const previewsToClip = new Set<string>()
     const setBlock = (block: Block) => {
       if (!blocks.has(block.id)) newIds.push(block.id)
       blocks.set(block.id, block)
@@ -140,9 +155,12 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
       const outer = object(event.data)
       const native = object(outer.event)
       const deltaPart = object(native.delta ?? outer.delta)
-      const data = { ...outer, ...object(outer.message), ...native, ...object(outer.assistantMessageEvent) }
-      const kind = event.kind.toLowerCase().replaceAll(/[.\-]/g, '_')
-      const type = (textValue(deltaPart.type) ?? textValue(data.type))?.toLowerCase().replaceAll(/[.\-]/g, '_') || kind
+      const envelope = object(outer.message)
+      const assistant = object(outer.assistantMessageEvent)
+      const data = native === emptyObject && envelope === emptyObject && assistant === emptyObject
+        ? outer : { ...outer, ...envelope, ...native, ...assistant }
+      const kind = eventName(event.kind)
+      const type = eventName(textValue(deltaPart.type) ?? textValue(data.type) ?? '') || kind
       if (kind === 'telemetry') {
         stageTelemetry(data)
         continue
@@ -160,7 +178,10 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
       if (kind.startsWith('task_') && typeof data.id === 'string' && Array.isArray(data.nodes)) {
         changed.taskUpdate = data as unknown as Task
       }
-      if (kind.includes('snapshot')) {
+      if (kind === 'snapshot_error') {
+        changed.checkpointError = textValue(data.text) ?? 'Checkpoint unavailable'
+      } else if (kind.includes('snapshot')) {
+        changed.checkpointError = ''
         changed.snapshotsVersion = (changed.snapshotsVersion ?? feed.getState().snapshotsVersion) + 1
       }
       if (kind.includes('branch') || type === 'session_fork' || type === 'session_switch') {
@@ -189,11 +210,13 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
         const failed = kind.includes('error') || data.isError === true
         const append = kind.includes('output') || kind.includes('log') || type === 'tool_execution_update'
         const output = append ? (previous?.text ?? '') + (chunk ?? '') : (chunk ?? previous?.text ?? '')
+        if (output.length > maxPreview) previewsToClip.add(id)
         setBlock({
           id, kind: 'exec', at: previous?.at ?? event.at, execId: textValue(data.exec_id) ?? previous?.execId,
+          liveLog: data.live_log === true || previous?.liveLog,
           label: command ?? previous?.label ?? textValue(data.toolName) ?? `sbx exec ${textValue(data.node) ?? execId}`,
           live: !failed && exit === undefined && !kind.includes('exit') && !kind.includes('finish') && !type.includes('_end'),
-          text: output.slice(-maxPreview), exit, elapsed, serial, failed,
+          text: output, exit, elapsed, serial, failed,
           truncated: data.truncated === true || previous?.truncated || output.length > maxPreview,
         })
         continue
@@ -237,8 +260,12 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
         continue
       }
       if (chunk || kind.includes('error') || kind.includes('interrupt') || kind.includes('budget') || kind.includes('snapshot')) {
-        setBlock({ id: `event:${event.seq}`, kind: 'notice', at: event.at, label: kind.replaceAll('_', ' '), text: chunk ?? textValue(data.reason) ?? textValue(data.error) ?? textValue(data.tag) ?? '', live: false })
+        setBlock({ id: `event:${event.seq}`, kind: 'notice', at: event.at, label: kind.replaceAll('_', ' '), text: chunk ?? textValue(data.reason) ?? textValue(data.error) ?? textValue(data.tag) ?? '', live: false, failed: kind.includes('error') })
       }
+    }
+    for (const id of previewsToClip) {
+      const block = blocks.get(id)!
+      if (block.text.length > maxPreview) blocks.set(id, { ...block, text: block.text.slice(-maxPreview) })
     }
     if (newIds.length) changed.ids = [...ids, ...newIds]
     if (newBranches.length) changed.branches = [...branches, ...newBranches]
@@ -300,7 +327,7 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
 
   function open() {
     if (closed) return
-    const channel = webSocket(taskPath(taskId, `stream?since_seq=${seq}`))
+    const channel = webSocket(taskPath(taskId, `stream?format=batch-v1&since_seq=${seq}`))
     socket = channel
     let saturated = false
     const stopAtPrefix = () => {
@@ -317,8 +344,29 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
       try {
         if (typeof message.data !== 'string') throw new Error('Invalid event frame type.')
         const size = utf8Bytes(message.data)
-        if (queue.length && queueBytes + size > maximumPendingBytes) { stopAtPrefix(); return }
-        push(JSON.parse(message.data) as WireEvent, size)
+        const batched = message.data.startsWith('[')
+        if (!batched && queue.length && queueBytes + size > maximumPendingBytes) { stopAtPrefix(); return }
+        const value = JSON.parse(message.data) as WireEvent | WireEvent[]
+        if (Array.isArray(value)) {
+          if (!value.length || value.length > 128) throw new Error('Invalid event batch length.')
+          if (queue.length + value.length <= maximumPending && queueBytes + size <= maximumPendingBytes) {
+            for (const event of value) push(event)
+            queueBytes += size
+          } else {
+            // Keep the exact prefix that fits. Only account per event on the
+            // boundary frame, including any extra bytes in the wire encoding.
+            const costs = value.map((event) => utf8Bytes(JSON.stringify(event)) + 1)
+            const extra = Math.max(0, size - costs.reduce((a, b) => a + b, 0))
+            for (const [i, event] of value.entries()) {
+              const cost = costs[i]! + (i === 0 ? extra : 0)
+              if (queue.length >= maximumPending || (queue.length && queueBytes + cost > maximumPendingBytes)) {
+                stopAtPrefix()
+                return
+              }
+              push(event, cost)
+            }
+          }
+        } else push(value, size)
         if (queue.length >= maximumPending || queueBytes >= maximumPendingBytes) stopAtPrefix()
       } catch (error) {
         saturated = true

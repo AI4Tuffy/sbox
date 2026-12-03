@@ -10,11 +10,15 @@ export async function serveFixture(dist) {
   const sockets = new Set()
   const stream = new WebSocketServer({ noServer: true })
   const terminal = new WebSocketServer({ noServer: true })
+  const liveLog = new WebSocketServer({ noServer: true })
+  const liveLogs = new Map()
   const events = []
   const snapshots = []
   const log = Buffer.from(Array.from({ length: 1200 }, (_, index) => `line ${String(index).padStart(4, '0')} task output for byte range verification\n`).join(''))
-  const counts = { terminal: 0, interrupt: 0, restore: 0, patch: 0, log: [], sent: 0, saturated: 0, replay: [], replayPages: [] }
+  let priced = true
+  const counts = { terminal: 0, interrupt: 0, restore: 0, patch: 0, log: [], liveLog: [], sent: 0, saturated: 0, replay: [], replayPages: [] }
   let task
+  let tasksCreated = 0
   let loadTimer
   let sequence = 0
   let activeExec = false
@@ -22,8 +26,23 @@ export async function serveFixture(dist) {
   let loadNumber = 0
   let rejectStream = false
   let bytePaging = false
+  const batchSockets = new WeakMap()
+  function flushSocket(socket, batch) {
+    if (!batch.text.length) return
+    if (socket.readyState === 1) socket.send(batch.text.length === 1 ? batch.text[0] : '[' + batch.text.join(',') + ']')
+    batch.text.length = 0
+    batch.bytes = 0
+  }
   const send = (socket, value) => {
-    if (socket.readyState === 1) socket.send(JSON.stringify(value))
+    if (socket.readyState !== 1) return
+    const text = JSON.stringify(value)
+    const batch = batchSockets.get(socket)
+    if (!batch) { socket.send(text); return }
+    const size = Buffer.byteLength(text)
+    if (batch.text.length === 128 || (batch.bytes && batch.bytes + size > 512 * 1024)) flushSocket(socket, batch)
+    if (!batch.text.length) queueMicrotask(() => flushSocket(socket, batch))
+    batch.text.push(text)
+    batch.bytes += size
   }
   const event = (kind, data) => {
     const envelope = { seq: ++sequence, task_id: task.id, kind, at: new Date().toISOString(), data }
@@ -65,10 +84,11 @@ export async function serveFixture(dist) {
       if (path === '/api/v1/tasks') {
         if (request.method === 'POST') {
           const config = await body(request)
-          task = { ...config, id: 'verification-task', state: 'IDLE', spent_usd: 0, nodes: config.nodes.map((node) => ({ ...node, state: 'READY', pss_bytes: 42 * 1024 ** 2 })) }
+          const id = ++tasksCreated === 1 ? 'verification-task' : `verification-task-${tasksCreated}`
+          task = { ...config, id, state: 'IDLE', spent_usd: 0, nodes: config.nodes.map((node) => ({ ...node, state: 'READY', pss_bytes: 42 * 1024 ** 2 })) }
           event('task.created', task)
           json(response, 201, task)
-        } else json(response, 200, task ? [task] : [])
+        } else json(response, 200, task ? [task] : [], { 'X-Sbox-USD-Budget': priced ? 'configured' : 'unpriced' })
         return
       }
       const prefix = `/api/v1/tasks/${task?.id}`
@@ -79,7 +99,9 @@ export async function serveFixture(dist) {
           counts.patch++
           const update = await body(request)
           task = { ...task, ...update }
-          if (task.state === 'PAUSED' && task.budget_usd > task.spent_usd) task = { ...task, state: 'IDLE' }
+          const funded = (!task.budget_usd || task.budget_usd > task.spent_usd) &&
+            (!task.token_limit || task.token_limit > (task.used_tokens ?? 0) + (task.estimated_tokens ?? 0))
+          if (task.state === 'PAUSED' && funded) task = { ...task, state: 'IDLE', blocked_reservation: undefined }
           event('task.updated', task)
         }
         json(response, 200, task)
@@ -108,6 +130,7 @@ export async function serveFixture(dist) {
       }
       if (resource === '/terminal') { json(response, 409, { error: 'Terminal requires a WebSocket connection' }); return }
       if (['/prompt', '/steer', '/follow-up'].includes(resource)) {
+        if (resource !== '/prompt' && task.state !== 'RUNNING') { json(response, 409, { error: 'steering requires a running turn' }); return }
         counts.sent++
         event(`user.${resource.slice(1)}`, await body(request))
         state('RUNNING')
@@ -162,6 +185,7 @@ export async function serveFixture(dist) {
     if (url.pathname === `/api/v1/tasks/${task.id}/stream`) {
       if (rejectStream) { rejectStream = false; socket.destroy(); return }
       stream.handleUpgrade(request, socket, head, (channel) => {
+        if (url.searchParams.get('format') === 'batch-v1') batchSockets.set(channel, { text: [], bytes: 0 })
         sockets.add(channel)
         channel.once('close', (_code, reason) => {
           sockets.delete(channel)
@@ -176,7 +200,19 @@ export async function serveFixture(dist) {
       channel.send(Buffer.from(serial ? '[sbox fixture] serial console connected\r\n' : '\x1b[32mworker-a\x1b[0m\r\n$ '))
       if (!serial) channel.on('message', (bytes) => channel.send(bytes, { binary: true }))
     })
-    else socket.destroy()
+    else {
+      const entry = liveLogs.get(url.pathname)
+      if (!entry) { socket.destroy(); return }
+      liveLog.handleUpgrade(request, socket, head, (channel) => {
+        const requested = Number(url.searchParams.get('offset'))
+        const offset = Math.max(0, entry.bytes.length - 32768, Math.min(requested, entry.bytes.length))
+        counts.liveLog.push({ requested, offset })
+        entry.channels.add(channel)
+        channel.once('close', () => entry.channels.delete(channel))
+        channel.send(JSON.stringify({ offset }))
+        for (let cursor = offset; cursor < entry.bytes.length; cursor += 8192) channel.send(entry.bytes.subarray(cursor, cursor + 8192))
+      })
+    }
   })
   await new Promise((ready) => server.listen(0, '127.0.0.1', ready))
   return {
@@ -184,15 +220,41 @@ export async function serveFixture(dist) {
     counts,
     event,
     state,
-    exhaustion() {
-      task = { ...task, spent_usd: task.budget_usd, state: 'PAUSED' }
-      event('task.state', task)
-      event('budget.exceeded', { spent_usd: task.spent_usd, text: 'Budget limit reached' })
+    blocked(reservation, available) {
+      task = { ...task, state: 'PAUSED', used_tokens: task.token_limit - available, estimated_tokens: 0, reserved_tokens: 0, blocked_reservation: { tokens: reservation } }
+      event('task.updated', task)
     },
+    exhaustion(quota = 'usd') {
+      task = quota === 'tokens'
+        ? { ...task, used_tokens: task.token_limit - 7000, estimated_tokens: 7000, state: 'PAUSED' }
+        : { ...task, spent_usd: task.budget_usd, state: 'PAUSED' }
+      event('task.state', task)
+      event('budget.exceeded', { spent_usd: task.spent_usd, text: quota === 'tokens' ? 'Token limit reached' : 'Budget limit reached' })
+    },
+    useUnpricedModel() { priced = false },
     initialize() {
       event('telemetry', { cpu_percent: 34, ram_bytes: 1.8 * 1024 ** 3, ram_limit: 48 * 1024 ** 3, quota_bytes: 1.2 * 1024 ** 3, quota_limit: 4 * 1024 ** 3, node_pss_bytes: { 'worker-a': 43 * 1024 ** 2, 'worker-b': null } })
       event('exec.started', { exec_id: 'build-1', argv: ['sbx', 'exec', 'worker-a', '--', 'make', '-j8'], node: 'worker-a' })
       event('exec.finished', { exec_id: 'build-1', argv: ['sbx', 'exec', 'worker-a', '--', 'make', '-j8'], node: 'worker-a', exit_code: 0, duration_ms: 1428, output: '[info] building targets…\n\nCompiling packages\nLinking executable\nWriting build manifest\nBuild completed successfully.' })
+    },
+    startLiveLog() {
+      const id = 'visible-live-log'
+      const entry = { bytes: Buffer.alloc(0), channels: new Set() }
+      liveLogs.set(`/api/v1/tasks/${task.id}/logs/${id}/stream`, entry)
+      event('exec.started', { exec_id: id, argv: ['sbx', 'exec', 'worker-a', '--', 'log-tail'], node: 'worker-a', live_log: true })
+      return {
+        active: () => entry.channels.size,
+        append(text) {
+          const bytes = Buffer.from(text)
+          entry.bytes = Buffer.concat([entry.bytes, bytes])
+          for (const channel of entry.channels) if (channel.readyState === 1) channel.send(bytes)
+        },
+        drop() { for (const channel of entry.channels) channel.terminate() },
+        finish() {
+          event('exec.finished', { exec_id: id, exit_code: 0, duration_ms: 100, output: entry.bytes.toString() })
+          for (const channel of entry.channels) channel.close(1000)
+        },
+      }
     },
     backlog(count) {
       const start = sequence
@@ -245,9 +307,10 @@ export async function serveFixture(dist) {
     },
     async close() {
       clearTimeout(loadTimer)
-      for (const channel of [...stream.clients, ...terminal.clients]) channel.terminate()
+      for (const channel of [...stream.clients, ...terminal.clients, ...liveLog.clients]) channel.terminate()
       stream.close()
       terminal.close()
+      liveLog.close()
       await new Promise((done) => server.close(done))
     },
   }
