@@ -1,0 +1,46 @@
+name: Hosted runtime qualification
+on:
+  push:
+    branches: [qualification, qualification-full]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hosted-qualification-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qualification:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: '1.100.1'
+      CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
+    steps:
+      - name: Select evidence directory
+        run: echo "SBOX_QUALIFY_EVIDENCE=$RUNNER_TEMP/sbox-qualification-evidence" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Probe the disposable runner
+        id: preflight
+        run: |
+          mkdir -p "$SBOX_QUALIFY_EVIDENCE"
+          deploy/ci-physical.sh --preflight |& tee "$SBOX_QUALIFY_EVIDENCE/preflight.log"
+      - uses: actions/setup-go@v5
+        if: github.ref == 'refs/heads/qualification-full' && steps.preflight.outputs.base == 'true'
+        with:
+          go-version-file: go.mod
+      - name: Execute physical qualification
+        if: github.ref == 'refs/heads/qualification-full' && steps.preflight.outputs.base == 'true'
+        run: |
+          deploy/ci-physical.sh --full '${{ steps.preflight.outputs.kvm }}' '${{ steps.preflight.outputs.vsock }}' |& tee "$SBOX_QUALIFY_EVIDENCE/qualification.log"
+      - name: Preserve original output and gate statuses
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbox-hosted-qualification-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/sbox-qualification-evidence/
+          if-no-files-found: error
+          retention-days: 14
