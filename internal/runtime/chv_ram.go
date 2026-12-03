@@ -168,6 +168,37 @@ func restoreMemoryOptions(stage, ramFile string, demand bool) map[string]any {
 	return options
 }
 
+// Probe once per daemon. Older installations keep their unplugged checkpoint
+// format. Native captures use a fresh virtiofsd for each restored generation.
+func (m *Manager) canTransferFS() bool {
+	m.fsCheck.Do(func() {
+		ctx, stop := context.WithTimeout(context.Background(), 3*time.Second)
+		defer stop()
+		ver, err := outputCommand(ctx, m.cfg.CloudHypervisor, "--version")
+		if err != nil || chvVersion(ver) < 55 {
+			return
+		}
+		raw, err := outputCommand(ctx, m.cfg.Virtiofsd, "--print-capabilities")
+		if err != nil {
+			return
+		}
+		var capabilities struct{ Features []string }
+		m.fsTransfer = json.Unmarshal(raw, &capabilities) == nil && slices.Contains(capabilities.Features, "migrate-precopy")
+	})
+	return m.fsTransfer
+}
+
+func chvVersion(raw []byte) int {
+	for _, field := range strings.Fields(string(raw)) {
+		if ver, ok := strings.CutPrefix(field, "v"); ok {
+			n, _, _ := strings.Cut(ver, ".")
+			major, _ := strconv.Atoi(n)
+			return major
+		}
+	}
+	return 0
+}
+
 // Version 54 cannot install page-fault handling for a vhost-user device.
 // Check both ends before using demand-paged shared guest RAM, including when
 // virtio-fs will be hotplugged after vm.restore on the new VMM.
@@ -183,15 +214,7 @@ func (m *Manager) checkDemandPaging() error {
 			m.pagingError = err
 			return
 		}
-		major := 0
-		for _, field := range strings.Fields(string(raw)) {
-			if strings.HasPrefix(field, "v") {
-				n, _, _ := strings.Cut(field[1:], ".")
-				major, _ = strconv.Atoi(n)
-				break
-			}
-		}
-		if major < 55 {
+		if chvVersion(raw) < 55 {
 			m.pagingError = errors.New("demand-paged shared memory requires Cloud Hypervisor 55+")
 			return
 		}

@@ -14,11 +14,8 @@ use std::sync::Arc;
 
 use control::Control;
 
-fn boot_mounts(profile: bool) -> io::Result<()> {
+fn boot_mounts() -> io::Result<()> {
     sys::mount(c"devtmpfs", c"/dev", c"devtmpfs", libc::MS_NOSUID, None)?;
-    if profile {
-        trace::progress(b"SBOX profile mounted devtmpfs\n");
-    }
     match fs::create_dir("/dev/pts") {
         Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
         _ => {}
@@ -107,8 +104,14 @@ fn serve(
     workspace: &CStr,
     vm_mode: bool,
     cmdline: &str,
+    boot_timing: Option<trace::BootTiming>,
 ) -> impl Fn(fs::File) + Clone + Send + 'static {
-    let control = Arc::new(Control::new(workspace.into(), vm_mode, proxy_port(cmdline)));
+    let control = Arc::new(Control::new(
+        workspace.into(),
+        vm_mode,
+        proxy_port(cmdline),
+        boot_timing,
+    ));
     move |client| {
         // A disconnected client does not affect the service or leave its process group live.
         let _ = control.serve(client);
@@ -140,6 +143,9 @@ fn run(args: &[OsString]) -> io::Result<()> {
             "sbox-guest requires the sandbox's privileged identity",
         ));
     }
+    if args.len() == 1 && args[0] == "--boot-inspect" && unsafe { libc::getppid() } == 1 {
+        return trace::collect(&mut io::stdout().lock());
+    }
     sys::subreaper()?;
     #[cfg(feature = "qualification")]
     if args.len() == 2 && args[0] == "--test-channel" {
@@ -148,19 +154,11 @@ fn run(args: &[OsString]) -> io::Result<()> {
             .and_then(|value| value.parse::<i32>().ok())
             .filter(|&fd| fd >= 3)
             .ok_or_else(|| io::Error::other("invalid guest test channel"))?;
-        return socket::serve_channel(gate, serve(sys::WORKSPACE, false, ""));
+        return socket::serve_channel(gate, serve(sys::WORKSPACE, false, "", None));
     }
-    let boot_profile = args.len() == 1 && args[0] == "--boot-profile";
-    if process::id() == 1 && (args.is_empty() || boot_profile) {
-        if boot_profile {
-            trace::progress(b"SBOX profile entered PID1\n");
-        }
+    if args.is_empty() && process::id() == 1 {
         let pid1 = trace::uptime_us();
-        boot_mounts(boot_profile)
-            .map_err(|error| io::Error::other(format!("VM mounts: {error}")))?;
-        if boot_profile {
-            trace::progress(b"SBOX profile mounted workspace\n");
-        }
+        boot_mounts().map_err(|error| io::Error::other(format!("VM mounts: {error}")))?;
         let cmdline = fs::read_to_string("/proc/cmdline")?;
         if let Some(ip) = kernel_option(&cmdline, "sbox.ipv4") {
             socket::configure_ipv4(ip)
@@ -168,13 +166,16 @@ fn run(args: &[OsString]) -> io::Result<()> {
         }
         let listener = socket::vsock_listener()?;
         socket::listen(&listener)?;
-        if boot_profile || kernel_option(&cmdline, "sbox.trace") == Some("1") {
-            trace::progress(b"SBOX profile opened listener\n");
-            if let Err(error) = trace::boot(pid1) {
-                eprintln!("SBOX profile unavailable: {error}");
-            }
-        }
-        socket::accept_clients(listener, true, serve(sys::WORKSPACE, true, &cmdline))
+        let boot_timing =
+            (kernel_option(&cmdline, "sbox.boot-report") == Some("1")).then(|| trace::BootTiming {
+                pid1,
+                ready: trace::uptime_us(),
+            });
+        socket::accept_clients(
+            listener,
+            true,
+            serve(sys::WORKSPACE, true, &cmdline, boot_timing),
+        )
     } else if (2..=3).contains(&args.len()) && args[0] == unix_mode {
         let path = sys::c_string(&args[1])?;
         let workspace = args.get(2).map(sys::c_string).transpose()?;
@@ -183,7 +184,12 @@ fn run(args: &[OsString]) -> io::Result<()> {
         socket::accept_clients(
             listener,
             false,
-            serve(workspace.as_deref().unwrap_or(sys::WORKSPACE), false, ""),
+            serve(
+                workspace.as_deref().unwrap_or(sys::WORKSPACE),
+                false,
+                "",
+                None,
+            ),
         )
     } else {
         eprintln!("usage: sbox-guest --unix SOCKET [WORKSPACE] | --agent COMMAND [ARG...] | --capabilities");

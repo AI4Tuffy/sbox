@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -273,22 +274,34 @@ func physicalBootPhases(t *testing.T, m *Manager, spec NodeSpec, expectedKASLR s
 	spec.traceBoot = true
 	spec.traceInitcalls = traceInitcalls
 	node, _ := startPhysical(t, m, spec)
-	deadline := time.Now().Add(500 * time.Millisecond)
-	var lines []string
-	for {
-		lines = node.Diagnostics()
-		if slices.Contains(lines, "SBOX profile complete") || time.Now().After(deadline) {
-			break
+	for _, line := range node.Diagnostics() {
+		if strings.HasPrefix(line, "SBOX profile host ") {
+			t.Log(line)
 		}
-		time.Sleep(time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	result, err := node.request(ctx, request{Op: "boot-profile"})
+	if err != nil {
+		// The ordinary daemon must survive even a failed diagnostic child.
+		ping, pingCancel := context.WithTimeout(t.Context(), time.Second)
+		defer pingCancel()
+		if _, heartbeat := node.request(ping, request{Op: "ping"}); heartbeat != nil {
+			err = errors.Join(err, fmt.Errorf("subsequent guest heartbeat: %w", heartbeat))
+		}
+		t.Fatalf("guest boot profile request: %v", err)
 	}
 	var guest, initcall, complete bool
 	var kaslr string
-	for _, line := range lines {
-		if strings.Contains(line, "SBOX profile") {
+	for _, line := range strings.Split(result.Head, "\n") {
+		if strings.HasPrefix(line, "SBOX profile ") {
 			t.Log(line)
 		}
-		guest = guest || strings.HasPrefix(line, "SBOX profile guest PID1=")
+		if strings.HasPrefix(line, "SBOX profile guest PID1=") {
+			var pid1, ready uint64
+			_, err := fmt.Sscanf(line, "SBOX profile guest PID1=%d us, mounts/network/listener ready=%d us", &pid1, &ready)
+			guest = err == nil && pid1 != 0 && ready >= pid1
+		}
 		initcall = initcall || strings.HasPrefix(line, "SBOX profile initcall ")
 		complete = complete || line == "SBOX profile complete"
 		if value, ok := strings.CutPrefix(line, "SBOX profile kernel KASLR enabled="); ok {
@@ -307,7 +320,7 @@ func physicalKernelProtection(t *testing.T, node *Node, expectedKASLR string) {
 	t.Helper()
 	// Read only the x86 boot header loadflags byte. The decompressor sets bit 1
 	// when it randomizes the kernel, and the guest never emits a kernel address.
-	result := execPhysical(t, node, "kernel-protection", "/bin/sh", "-ec", `
+	result := execPhysical(t, node, "kernel-protection-"+strconv.FormatInt(time.Now().UnixNano(), 36), "/bin/sh", "-ec", `
 od -An -tu1 -j 529 -N 1 /sys/kernel/boot_params/data
 cat /sys/devices/system/cpu/vulnerabilities/spec_rstack_overflow
 `)
@@ -509,7 +522,7 @@ func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
 	if pss := n.PSS(); pss == nil {
 		t.Error("post-restore cgroup PSS unavailable")
 	} else {
-		t.Logf("L2 post-restore PSS including empty standby and filesystem=%d bytes", *pss)
+		t.Logf("L2 post-restore cgroup PSS=%d bytes", *pss)
 		if *pss > 45_000_000 {
 			t.Error("L2 post-restore idle PSS threshold exceeded")
 		}
@@ -527,82 +540,283 @@ func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
 	})
 }
 
-// A mixed deployment can open both stock CHV checkpoints and the newer
-// linked-RAM format. Run the single-VMM recovery path explicitly as well.
-func TestPhysicalL2RAMFormats(t *testing.T) {
-	m, stage := requirePhysical(t)
-	m.cfg.DiskRollback = true
-	if os.Getenv("SBOX_HARDWARE_COMPARE_PAGING") == "1" {
-		m.cfg.demandPaging = true
+type physicalRAMBranch struct {
+	name string
+	ram  map[string][sha256.Size]byte
+}
+
+var physicalProbeSequence atomic.Uint64
+
+func physicalProbeID(prefix string) string {
+	// Logs are exclusive workspace files shared by all nodes, and archived
+	// generations can already contain earlier probe logs.
+	return prefix + "-" + strconv.FormatUint(physicalProbeSequence.Add(1), 36)
+}
+
+func seedPhysicalRAMBranch(t *testing.T, nodes []*Node, name string) physicalRAMBranch {
+	t.Helper()
+	workspace := nodes[0].spec.Workspace
+	if err := os.WriteFile(filepath.Join(workspace, "checkpoint-format"), []byte(name), 0644); err != nil {
+		t.Fatal(err)
 	}
-	t.Logf("mixed checkpoint format qualification: demand paging=%t", m.cfg.demandPaging)
-	spec := physicalSpec(t, stage, "L2", "format")
-	var paths []string
-	var digests [][sha256.Size]byte
-	for _, anonymous := range []bool{true, false} {
-		m.cfg.AnonymousRAM = anonymous
-		n, _ := startPhysical(t, m, spec)
-		value := fmt.Sprintf("ram-%t", anonymous)
-		if r := execPhysical(t, n, "save-"+value, "/bin/sh", "-c", "printf "+value+" > /tmp/format"); r.ExitCode != 0 {
-			t.Fatal(r)
-		}
+	branch := physicalRAMBranch{name: name, ram: make(map[string][sha256.Size]byte, len(nodes))}
+	for _, n := range nodes {
 		seed := make([]byte, 8<<20)
 		if _, err := rand.Read(seed); err != nil {
 			t.Fatal(err)
 		}
-		digests = append(digests, sha256.Sum256(seed))
-		seedFile := filepath.Join(spec.Workspace, "ram-input")
+		branch.ram[n.id] = sha256.Sum256(seed)
+		seedFile := filepath.Join(workspace, "out", "ram-input")
 		if err := os.WriteFile(seedFile, seed, 0644); err != nil {
 			t.Fatal(err)
 		}
-		if r := execPhysical(t, n, "seed-"+value, "cp", "/workspace/ram-input", "/tmp/ram-pages"); r.ExitCode != 0 {
+		if r := execPhysical(t, n, physicalProbeID("seed-"+name), "cp", "/workspace/out/ram-input", "/tmp/checkpoint-pages"); r.ExitCode != 0 {
 			t.Fatal(r)
 		}
-		// Only the tmpfs pages can supply the expected data after restore.
+		// The saved workspace has no copy of the expected RAM data.
 		if err := os.Remove(seedFile); err != nil {
 			t.Fatal(err)
 		}
-		path := filepath.Join(stage, value)
-		if err := m.Snapshot(t.Context(), []*Node{n}, path); err != nil {
-			t.Fatal(err)
-		}
-		paths = append(paths, path)
-		stopPhysical(t, n)
 	}
-	n, _ := startPhysical(t, m, spec)
-	for i, path := range paths {
-		if err := m.Restore(t.Context(), []*Node{n}, path); err != nil {
+	return branch
+}
+
+func verifyPhysicalRAMBranch(t *testing.T, nodes []*Node, branch physicalRAMBranch) {
+	t.Helper()
+	workspace := nodes[0].spec.Workspace
+	data, err := os.ReadFile(filepath.Join(workspace, "checkpoint-format"))
+	if err != nil || string(data) != branch.name {
+		t.Fatalf("workspace branch=%q, want %q: %v", data, branch.name, err)
+	}
+	for _, n := range nodes {
+		hostFile := filepath.Join(workspace, "out", "host-probe")
+		if err := os.WriteFile(hostFile, []byte(n.spec.Name), 0644); err != nil {
 			t.Fatal(err)
 		}
-		if r := execPhysical(t, n, fmt.Sprintf("read-%d", i), "cat", "/tmp/format"); r.ExitCode != 0 || r.Head != filepath.Base(path) {
-			t.Fatal(r)
+		result := execPhysical(t, n, physicalProbeID("branch-probe"), "/bin/sh", "-ec", `
+test "$(cat checkpoint-format)" = "$1"
+test "$(cat out/host-probe)" = "$2"
+printf '%s' "$2" > out/guest-probe
+cp /tmp/checkpoint-pages out/ram-export
+`, "probe", branch.name, n.spec.Name)
+		if result.ExitCode != 0 {
+			t.Fatalf("guest workspace/RAM probe failed for %s: %+v", n.spec.Name, result)
 		}
-		repeat := filepath.Join(stage, fmt.Sprintf("repeat-%d", i))
-		if err := m.Snapshot(t.Context(), []*Node{n}, repeat); err != nil {
-			t.Fatal(err)
+		guestFile := filepath.Join(workspace, "out", "guest-probe")
+		guestData, err := os.ReadFile(guestFile)
+		if err != nil || string(guestData) != n.spec.Name {
+			t.Fatalf("guest write for %s returned %q: %v", n.spec.Name, guestData, err)
 		}
-		for generation := 1; generation <= 2; generation++ {
-			if generation == 2 {
-				if err := m.Restore(t.Context(), []*Node{n}, repeat); err != nil {
-					t.Fatal(err)
-				}
-			}
-			id := fmt.Sprintf("ram-export-%d-%d", i, generation)
-			if r := execPhysical(t, n, id, "cp", "/tmp/ram-pages", "/workspace/ram-export"); r.ExitCode != 0 {
-				t.Fatal(r)
-			}
-			export := filepath.Join(spec.Workspace, "ram-export")
-			data, err := os.ReadFile(export)
-			if err != nil || sha256.Sum256(data) != digests[i] {
-				t.Fatalf("format %d generation %d random tmpfs pages changed across virtio-fs: %v", i, generation, err)
-			}
-			if err := os.Remove(export); err != nil {
+		export := filepath.Join(workspace, "out", "ram-export")
+		memory, err := os.ReadFile(export)
+		if err != nil || sha256.Sum256(memory) != branch.ram[n.id] {
+			t.Fatalf("random RAM in %s/%s changed across restore: %v", branch.name, n.spec.Name, err)
+		}
+		for _, file := range []string{hostFile, guestFile, export} {
+			if err := os.Remove(file); err != nil {
 				t.Fatal(err)
 			}
-			t.Logf("format=%s generation=%d verified %d random RAM bytes via restored virtio-fs", filepath.Base(path), generation, len(data))
 		}
 	}
-	t.Log("restored historical memfd and native XFS RAM on one disk-rollback node; both restored generations can checkpoint again")
+}
+
+func savePhysicalRAMFormat(t *testing.T, m *Manager, nodes []*Node, path string, legacy bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	if err := m.Snapshot(ctx, nodes, path); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(filepath.Join(path, "manifest.json"))
+	var manifest snapshotManifest
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(body, &manifest); err != nil || manifest.QuiescedFS == legacy {
+		t.Fatalf("checkpoint %s quiesced_fs=%t, want %t: %v", path, manifest.QuiescedFS, !legacy, err)
+	}
+	for _, n := range nodes {
+		file, err := os.Lstat(filepath.Join(path, n.id, ramArchive))
+		if legacy && !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("anonymous legacy checkpoint contains a linked RAM archive: %v", err)
+		}
+		if !legacy && (err != nil || !file.Mode().IsRegular() || file.Size() != guestRAMBytes) {
+			t.Fatalf("native file-backed checkpoint needs a %d-byte XFS RAM archive: %v", guestRAMBytes, err)
+		}
+	}
+}
+
+func testPhysicalRAMFormats(t *testing.T) {
+	m, stage := requirePhysical(t)
+	if !m.canTransferFS() {
+		t.Skip("UNAVAILABLE: Cloud Hypervisor 55+ and a native-migration virtiofsd are required for mixed formats")
+	}
+	m.cfg.DiskRollback = true
+	m.cfg.demandPaging = os.Getenv("SBOX_HARDWARE_COMPARE_PAGING") == "1"
+	t.Logf("mixed checkpoint format qualification: demand paging=%t", m.cfg.demandPaging)
+	spec := physicalSpec(t, stage, "L2", "format")
+	var branches [2]physicalRAMBranch
+	var paths [2]string
+	for i, name := range []string{"legacy-unplug-anonymous", "native-file-backed"} {
+		legacy := i == 0
+		m.cfg.AnonymousRAM, m.cfg.LegacyFSSnapshots = legacy, legacy
+		node, _ := startPhysical(t, m, spec)
+		branches[i] = seedPhysicalRAMBranch(t, []*Node{node}, name)
+		paths[i] = filepath.Join(stage, name)
+		savePhysicalRAMFormat(t, m, []*Node{node}, paths[i], legacy)
+		stopPhysical(t, node)
+	}
+	node, _ := startPhysical(t, m, spec)
+	nodes := []*Node{node}
+	restore := func(path string, commit func() error) error {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		return m.RestoreWithSession(ctx, nodes, path, commit)
+	}
+	if err := restore(paths[0], nil); err != nil {
+		t.Fatalf("prepare the initial legacy generation: %v", err)
+	}
+	for _, next := range []int{1, 0} {
+		previous := 1 - next
+		m.cfg.LegacyFSSnapshots = previous == 0
+		injected := errors.New("reject mixed-format commit")
+		called := false
+		err := restore(paths[next], func() error {
+			called = true
+			body, err := os.ReadFile(filepath.Join(spec.Workspace, "checkpoint-format"))
+			if err != nil || string(body) != branches[next].name {
+				return fmt.Errorf("mixed-format callback workspace=%q: %v", body, err)
+			}
+			probe, err := node.request(t.Context(), request{Op: "exec", ID: physicalProbeID("candidate-workspace"), TimeoutMS: 3000,
+				Argv: []string{"cat", "/workspace/checkpoint-format"}})
+			if err != nil || probe.ExitCode != 0 || probe.Head != branches[next].name {
+				return fmt.Errorf("mixed-format callback guest workspace=%+v: %v", probe, err)
+			}
+			return injected
+		})
+		if !called || !errors.Is(err, injected) || RestoreCommitted(err) {
+			t.Fatalf("mixed-format callback must leave original generation: %v", err)
+		}
+		verifyPhysicalRAMBranch(t, nodes, branches[previous])
+		if err := restore(paths[next], nil); err != nil {
+			t.Fatalf("restore %s from %s: %v", branches[next].name, branches[previous].name, err)
+		}
+		verifyPhysicalRAMBranch(t, nodes, branches[next])
+		t.Logf("%s to %s: rejected commit preserved the original RAM and workspace; successful restore writes both ways", branches[previous].name, branches[next].name)
+		m.cfg.LegacyFSSnapshots = next == 0
+		repeated := filepath.Join(stage, "repeat-"+branches[next].name)
+		savePhysicalRAMFormat(t, m, nodes, repeated, next == 0)
+		if err := restore(repeated, nil); err != nil {
+			t.Fatalf("restore the renewed %s checkpoint: %v", branches[next].name, err)
+		}
+		verifyPhysicalRAMBranch(t, nodes, branches[next])
+		t.Logf("renewed %s checkpoint restored with identical RAM and workspace", branches[next].name)
+	}
+}
+
+func testPhysicalNativeParkedGroup(t *testing.T) {
+	m, stage := requirePhysical(t)
+	if !m.canTransferFS() {
+		t.Skip("UNAVAILABLE: Cloud Hypervisor 55+ and a native-migration virtiofsd are required for the parked group")
+	}
+	m.cfg.DiskRollback, m.cfg.AnonymousRAM, m.cfg.LegacyFSSnapshots = false, false, false
+	spec := physicalSpec(t, stage, "L2", "writer")
+	writer, _ := startPhysical(t, m, spec)
+	spec.Name, spec.SourceReadOnly = "reader", true
+	reader, _ := startPhysical(t, m, spec)
+	nodes := []*Node{writer, reader}
+	setSource := func(value string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(spec.Workspace, "src", "branch"), []byte(value), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	verifySource := func(ctx context.Context, branch string) error {
+		for _, n := range nodes {
+			result, err := n.request(ctx, request{Op: "exec", ID: physicalProbeID("parked-source"), TimeoutMS: 3000,
+				Argv: []string{"/bin/sh", "-ec", `
+test "$(cat src/branch)" = "$1"
+if touch src/write-probe 2>/dev/null; then
+    rm src/write-probe
+    printf writable
+else
+    printf readonly
+fi`, "probe", branch}})
+			want := "writable"
+			if n.spec.SourceReadOnly {
+				want = "readonly"
+			}
+			if err != nil || result.ExitCode != 0 || result.Head != want {
+				return fmt.Errorf("%s source view=%+v, want %s: %v", n.spec.Name, result, want, err)
+			}
+		}
+		return nil
+	}
+	setSource("saved")
+	saved := seedPhysicalRAMBranch(t, nodes, "saved")
+	path := filepath.Join(stage, "native-group")
+	savePhysicalRAMFormat(t, m, nodes, path, false)
+	setSource("current")
+	current := seedPhysicalRAMBranch(t, nodes, "current")
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	old := make([]*chvInstance, len(nodes))
+	for i, n := range nodes {
+		old[i] = n.vm.current.Load()
+		space, err := n.stageBudget(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if space < minimumParkedBudget {
+			t.Skipf("UNAVAILABLE: %s has %d bytes of parked restore headroom, need %d", n.spec.Name, space, minimumParkedBudget)
+		}
+	}
+	injected := errors.New("reject parked native group")
+	called := false
+	err := m.RestoreWithSession(ctx, nodes, path, func() error {
+		called = true
+		for i, n := range nodes {
+			if n.vm.current.Load() == old[i] {
+				return fmt.Errorf("%s candidate did not replace the parked generation", n.spec.Name)
+			}
+			select {
+			case <-old[i].state.done:
+				return fmt.Errorf("%s original VM exited before commit", n.spec.Name)
+			default:
+			}
+		}
+		if err := verifySource(ctx, saved.name); err != nil {
+			return err
+		}
+		return injected
+	})
+	if !called || !errors.Is(err, injected) || RestoreCommitted(err) {
+		t.Fatalf("native parked group rejection did not preserve the original generation: %v", err)
+	}
+	for i, n := range nodes {
+		if n.vm.current.Load() != old[i] {
+			t.Fatalf("%s did not resume the same parked VM", n.spec.Name)
+		}
+	}
+	verifyPhysicalRAMBranch(t, nodes, current)
+	if err := verifySource(ctx, current.name); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Restore(ctx, nodes, path); err != nil {
+		t.Fatal(err)
+	}
+	verifyPhysicalRAMBranch(t, nodes, saved)
+	if err := verifySource(ctx, saved.name); err != nil {
+		t.Fatal(err)
+	}
+	t.Log("native group commit rejection resumed both parked VMs and preserved each RAM and source-write policy; later commit restored both nodes")
+}
+
+func TestPhysicalL2RAMFormats(t *testing.T) {
+	t.Run("L2", func(t *testing.T) {
+		t.Run("MixedDiskRestore", testPhysicalRAMFormats)
+		t.Run("NativeParkedGroup", testPhysicalNativeParkedGroup)
+	})
 }
 
 func memAvailable() (int64, error) {
@@ -676,10 +890,62 @@ func exerciseSharedMemory(t *testing.T, m *Manager, stage string) {
 	}
 }
 
+func exercisePhysicalL3GDB(t *testing.T) {
+	t.Run("DisabledByDefault", func(t *testing.T) {
+		t.Setenv("SBOX_L3_GDB", "")
+		m, stage := requirePhysical(t)
+		if m.cfg.L3Debug {
+			t.Fatal("L3 debug must be explicitly enabled")
+		}
+		node, _ := startPhysical(t, m, physicalSpec(t, stage, "L3", "no-debug"))
+		if _, err := os.Lstat(filepath.Join(node.dir, "gdb.sock")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("L3 GDB socket exists with the default configuration: %v", err)
+		}
+	})
+	t.Run("AttachDetach", func(t *testing.T) {
+		if err := checkTools("gdb"); err != nil {
+			t.Skipf("UNAVAILABLE: %v", err)
+		}
+		t.Setenv("SBOX_L3_GDB", "1")
+		m, stage := requirePhysical(t)
+		node, _ := startPhysical(t, m, physicalSpec(t, stage, "L3", "debug"))
+		socket := filepath.Join(node.dir, "gdb.sock")
+		state, err := os.Stat(node.dir)
+		if err != nil || state.Mode().Perm() != 0700 {
+			t.Fatalf("L3 debug socket must be in a private host directory: %v, %v", state, err)
+		}
+		info, err := os.Lstat(socket)
+		if err != nil || info.Mode()&os.ModeSocket == 0 {
+			t.Fatalf("L3 GDB Unix socket unavailable: %v, %v", info, err)
+		}
+		if got := execPhysical(t, node, physicalProbeID("debug-private"), "/bin/sh", "-ec", `
+test ! -e "$1"
+test ! -L "$1"
+matches=$(find /workspace -name gdb.sock -print -quit)
+test -z "$matches"
+`, "probe", socket); got.ExitCode != 0 {
+			t.Fatalf("debug socket accessible to guest or workspace: %+v", got)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		output, err := outputCommand(ctx, "gdb", "--nx", "--quiet", "--batch",
+			"-ex", "set auto-load off", "-ex", "set confirm off", "-ex", "set remotetimeout 3",
+			"-ex", "target remote "+socket, "-ex", "detach")
+		if err != nil || !bytes.Contains(output, []byte("detached")) {
+			t.Fatalf("GDB batch did not attach and detach: %v", err)
+		}
+		if err := node.awaitGuest(ctx); err != nil {
+			t.Fatalf("L3 guest heartbeat after GDB detach: %v", err)
+		}
+		t.Log("host GDB batch attached and detached through the private L3 Unix socket; guest heartbeat resumed")
+	})
+}
+
 func TestPhysical(t *testing.T) {
 	m, stage := requirePhysical(t)
 	t.Run("L1", func(t *testing.T) { exercisePhysicalL1(t, m, stage) })
 	t.Run("L2", func(t *testing.T) { exercisePhysicalL2(t, m, stage) })
+	t.Run("L3", func(t *testing.T) { t.Run("GDB", exercisePhysicalL3GDB) })
 	t.Run("DAX", func(t *testing.T) {
 		daxManager, daxStage := m, stage
 		if image := os.Getenv("SBOX_HARDWARE_DAX_IMAGE"); image != "" {

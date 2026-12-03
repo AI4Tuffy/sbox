@@ -17,7 +17,7 @@ func TestNetworkRulesRestrictEachPort(t *testing.T) {
 		net.links[dev] = l
 	}
 	rules := net.rules()
-	for _, required := range []string{`iifname . ether saddr . ip saddr vmap @members_v4`, `arp saddr ip . arp saddr ether vmap @members_arp`, `iifname @mesh_ports oifname @mesh_ports counter name mesh_forward accept`, `tcp dport @proxy_tcp accept`, `limit rate over 2000/second`, `limit rate over 2 mbytes/second`} {
+	for _, required := range []string{`meta iif . ether saddr . ip saddr vmap @members_v4`, `arp saddr ip . arp saddr ether vmap @members_arp`, `meta iif @mesh_ports meta oif @mesh_ports counter name mesh_forward accept`, `tcp dport @proxy_tcp accept`, `limit rate over 2000/second`, `limit rate over 2 mbytes/second`} {
 		if !strings.Contains(bridgePolicy, required) {
 			t.Fatal("missing rule", required)
 		}

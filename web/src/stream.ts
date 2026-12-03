@@ -18,6 +18,7 @@ export type Block = {
   live: boolean
   label: string
   execId?: string
+  liveLog?: boolean
   exit?: number
   elapsed?: number
   serial?: string
@@ -37,7 +38,19 @@ const tokenKinds = ['token', 'assistant_delta', 'message_delta', 'text_delta', '
 const knownStates = ['IDLE', 'RUNNING', 'INTERRUPTING', 'PAUSED', 'FAILED']
 const textValue = (value: unknown) => typeof value === 'string' ? value : undefined
 const numeric = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value : undefined
-const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' ? value as Record<string, unknown> : {}
+const emptyObject: Record<string, unknown> = Object.freeze({})
+const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' ? value as Record<string, unknown> : emptyObject
+
+// Native Pi and Claude repeat a small vocabulary on every token. Keep the
+// cache bounded even when an external provider invents a different event name.
+const eventNames = new Map<string, string>()
+function eventName(value: string) {
+  const known = eventNames.get(value)
+  if (known !== undefined) return known
+  const normalized = value.toLowerCase().replaceAll(/[.\-]/g, '_')
+  if (eventNames.size < 96 && value.length <= 64) eventNames.set(value, normalized)
+  return normalized
+}
 
 function utf8Bytes(text: string) {
   let size = text.length
@@ -142,9 +155,12 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
       const outer = object(event.data)
       const native = object(outer.event)
       const deltaPart = object(native.delta ?? outer.delta)
-      const data = { ...outer, ...object(outer.message), ...native, ...object(outer.assistantMessageEvent) }
-      const kind = event.kind.toLowerCase().replaceAll(/[.\-]/g, '_')
-      const type = (textValue(deltaPart.type) ?? textValue(data.type))?.toLowerCase().replaceAll(/[.\-]/g, '_') || kind
+      const envelope = object(outer.message)
+      const assistant = object(outer.assistantMessageEvent)
+      const data = native === emptyObject && envelope === emptyObject && assistant === emptyObject
+        ? outer : { ...outer, ...envelope, ...native, ...assistant }
+      const kind = eventName(event.kind)
+      const type = eventName(textValue(deltaPart.type) ?? textValue(data.type) ?? '') || kind
       if (kind === 'telemetry') {
         stageTelemetry(data)
         continue
@@ -197,6 +213,7 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
         if (output.length > maxPreview) previewsToClip.add(id)
         setBlock({
           id, kind: 'exec', at: previous?.at ?? event.at, execId: textValue(data.exec_id) ?? previous?.execId,
+          liveLog: data.live_log === true || previous?.liveLog,
           label: command ?? previous?.label ?? textValue(data.toolName) ?? `sbx exec ${textValue(data.node) ?? execId}`,
           live: !failed && exit === undefined && !kind.includes('exit') && !kind.includes('finish') && !type.includes('_end'),
           text: output, exit, elapsed, serial, failed,
@@ -327,13 +344,28 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
       try {
         if (typeof message.data !== 'string') throw new Error('Invalid event frame type.')
         const size = utf8Bytes(message.data)
-        if (queue.length && queueBytes + size > maximumPendingBytes) { stopAtPrefix(); return }
+        const batched = message.data.startsWith('[')
+        if (!batched && queue.length && queueBytes + size > maximumPendingBytes) { stopAtPrefix(); return }
         const value = JSON.parse(message.data) as WireEvent | WireEvent[]
         if (Array.isArray(value)) {
           if (!value.length || value.length > 128) throw new Error('Invalid event batch length.')
-          if (queue.length + value.length > maximumPending) { stopAtPrefix(); return }
-          for (const event of value) push(event)
-          queueBytes += size
+          if (queue.length + value.length <= maximumPending && queueBytes + size <= maximumPendingBytes) {
+            for (const event of value) push(event)
+            queueBytes += size
+          } else {
+            // Keep the exact prefix that fits. Only account per event on the
+            // boundary frame, including any extra bytes in the wire encoding.
+            const costs = value.map((event) => utf8Bytes(JSON.stringify(event)) + 1)
+            const extra = Math.max(0, size - costs.reduce((a, b) => a + b, 0))
+            for (const [i, event] of value.entries()) {
+              const cost = costs[i]! + (i === 0 ? extra : 0)
+              if (queue.length >= maximumPending || (queue.length && queueBytes + cost > maximumPendingBytes)) {
+                stopAtPrefix()
+                return
+              }
+              push(event, cost)
+            }
+          }
         } else push(value, size)
         if (queue.length >= maximumPending || queueBytes >= maximumPendingBytes) stopAtPrefix()
       } catch (error) {

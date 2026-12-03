@@ -33,6 +33,77 @@ PAIR_COUNT = 32
 QUALIFICATION_PORT = "5001"
 ISOLATION_WARMUP_SECONDS = 30
 
+LIVE_LOG_COMMAND = ["python3", "-c", """
+import sys, time
+from pathlib import Path
+sys.stdout.buffer.write(b'live-log begin\\n' + b'0123456789' * 4096 + b'\\n')
+sys.stdout.flush()
+deadline = time.monotonic() + 12
+while not Path('out/live-log-release').is_file():
+    if time.monotonic() >= deadline:
+        sys.exit(1)
+    time.sleep(.025)
+sys.stdout.buffer.write('live-log end 界\\n'.encode())
+"""]
+
+
+def verify_live_log(pool, execute, api, base, route, task, workspace, token):
+    first_bytes = len(b"live-log begin\n") + 40960 + 1
+    suffix_bytes = len("live-log end 界\n".encode())
+    job = pool.submit(execute, LIVE_LOG_COMMAND, 13)
+    cursor = 0
+    execution = None
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if job.done():
+            raise RuntimeError(f"live-log guest exited before subscription: {job.result()}")
+        if execution is None:
+            for event in api(route + f"/events?since_seq={cursor}", timeout=3):
+                cursor = event["seq"]
+                data = event["data"] or {}
+                if event["kind"] == "exec.started" and data.get("argv") == LIVE_LOG_COMMAND and data.get("live_log") is True:
+                    execution = data["exec_id"]
+                    if not re.fullmatch(r"[0-9a-f]{24}", execution):
+                        raise RuntimeError("unexpected live-log execution identifier")
+                    break
+        if execution:
+            log = workspace / ".sbox" / "logs" / (execution + ".log")
+            try:
+                if log.stat().st_size == first_bytes:
+                    break
+            except FileNotFoundError:
+                pass
+        time.sleep(.025)
+    else:
+        raise RuntimeError("could not find the live guest command and its initial log bytes")
+    verify_web_stream(workspace, base=base, token=token, task=task, execution=execution)
+    result = job.result(timeout=3)
+    if result["exit_code"] != 0 or result["bytes"] != first_bytes + suffix_bytes or not result["truncated"]:
+        raise RuntimeError(f"guest live-log result did not match the bounded log fixture: {result}")
+
+
+def verify_web_stream(directory, **options):
+    node = os.environ.get("SBOX_QUALIFY_NODE", "node")
+    subprocess.run([node, repo / "web/scripts/verify-live-workload-log.mjs"], cwd=directory,
+                   input=json.dumps(options), text=True, check=True, timeout=20)
+
+
+def verify_terminal(api, base, token, tasks):
+    task = api("", {"name": "fresh shell qualification", "network": "offline",
+                    "nodes": [{"name": name, "level": "L1"} for name in ("peer", "worker")]})
+    task_id = task["id"]
+    directory = tasks / task_id
+    route = "/" + task_id
+    if any(node["state"] != "STOPPED" for node in task["nodes"]):
+        raise RuntimeError("fresh shell did not start with cold compute nodes")
+    verify_web_stream(directory, base=base, token=token, task=task_id)
+    task = api(route)
+    if (task["state"] != "IDLE" or {node["name"]: node["state"] for node in task["nodes"]} != {"worker": "READY", "peer": "STOPPED"} or
+            any(task.get(field, 0) for field in ("used_tokens", "reserved_tokens", "estimated_tokens", "spent_usd", "reserved_usd")) or
+            any((directory / entry).exists() for entry in ("control.sock", "model.sock", "agent-sessions"))):
+        raise RuntimeError(f"shell did not execute independently of Agent launch and accounting: {task}")
+    print("PASS production cold L1 terminal starts only the second configured node, reconnects, and revokes the cookie with zero token/model activity", flush=True)
+
 
 def identity(*parts):
     return "sbox-" + hashlib.sha256("\0".join(parts).encode()).hexdigest()[:20]
@@ -384,6 +455,11 @@ def exercise(data, runtime, model, gate, trace_go_gc):
                     raise RuntimeError("replenishing tokens did not release the task")
                 print(f"PASS token limit={cap}, confirmed={reserved}, remaining reservation=0, guest exit=137, replenished=IDLE", flush=True)
 
+                model.complete_turn = False
+                prompt()
+                verify_live_log(pool, execute, api, base, route, task, directory / "workspace", token)
+                api(route + "/interrupt", {})
+
         if gate in {"all", "pid-limit", "oom-recovery"}:
             model.complete_turn = False
             prompt()
@@ -462,6 +538,8 @@ def exercise(data, runtime, model, gate, trace_go_gc):
             api(route + "/interrupt", {})
         if gate in {"all", "loaded-api"}:
             status.append(aggregate_load(api, prompt, execute, env, base))
+        if gate in {"all", "interrupt"}:
+            verify_terminal(api, base, token, data / "tasks")
         if any(code not in {0, 2} for code in status):
             return 1
         return 2 if 2 in status else 0

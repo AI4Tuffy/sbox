@@ -203,7 +203,9 @@ save_vm_cache() {
 
 build_qualification_image() {
     local kind=$1 work=$2 source=$3 image=$4 log="$2/$1-erofs.log" size digest
-    if ! sudo -n env TMPDIR="$work/tmp" "$repo/deploy/build-image.sh" "$kind" "$source" "$image" "$repo/bin/sbox-guest" |& tee "$log" >/dev/null; then
+    local args=("$kind" "$source" "$image")
+    if [[ $kind != runtimes ]]; then args+=("$repo/bin/sbox-guest"); fi
+    if ! sudo -n env TMPDIR="$work/tmp" "$repo/deploy/build-image.sh" "${args[@]}" |& tee "$log" >/dev/null; then
         tail -c 16384 "$log" | tr '\r' '\n' | tail -n 24 >&2
         return 1
     fi
@@ -309,11 +311,7 @@ build_dax_fixture() {
     fi
     mkdir "$work/runtime-source" || return 1
     dd if=/dev/urandom of="$work/runtime-source/benchmark-1g.bin" bs=1M count=1024 status=progress || return 1
-    mkfs.erofs "$work/runtimes.erofs" "$work/runtime-source" || return 1
-    local size
-    size=$(stat -c %s "$work/runtimes.erofs") || return 1
-    truncate -s "$(( (size + 2097151) / 2097152 * 2097152 ))" "$work/runtimes.erofs" || return 1
-    chmod 0444 "$work/runtimes.erofs" || return 1
+    build_qualification_image runtimes "$work" "$work/runtime-source" "$work/runtimes.erofs" || return 1
     rm -rf -- "$work/runtime-source"
 }
 
@@ -399,9 +397,22 @@ run_workloads() {
     run_hosted_gate daemon-api python3 "$repo/scripts/verify-daemon.py" --api-only
     if [[ $selected == full ]]; then
         if [[ $vm_ready == true && $pi_status == 0 ]]; then
-            run_hosted_gate pi-checkpoints sudo -n env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 \
-                "${runtime[@]}" "SBOX_QUALIFY_CONTROL_SLICE=$agent_slice" \
-                timeout --signal=INT --kill-after=30s 8m python3 "$repo/scripts/verify-pi-checkpoints.py"
+            # Separate tasks and daemons on the same runner. Include identical
+            # REST, RAM, filesystem, Pi, rejection and crash checks in each run.
+            local mode file_ram unplug
+            for mode in anonymous xfs unplug; do
+                file_ram=0
+                unplug=0
+                case $mode in
+                    anonymous) label=pi-checkpoints ;;
+                    xfs) label=pi-checkpoints-xfs; file_ram=1 ;;
+                    unplug) label=pi-checkpoints-unplug; unplug=1 ;;
+                esac
+                printf 'Measuring full Pi restore mode=%s, file RAM=%s, legacy unplug=%s\n' "$mode" "$file_ram" "$unplug"
+                run_hosted_gate "$label" sudo -n env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 \
+                    "${runtime[@]}" "SBOX_QUALIFY_CONTROL_SLICE=$agent_slice" "SBOX_CHV_FILE_RAM=$file_ram" "SBOX_CHV_UNPLUG_FS=$unplug" \
+                    timeout --signal=INT --kill-after=30s 8m python3 "$repo/scripts/verify-pi-checkpoints.py"
+            done
         else
             record_status pi-checkpoints 'UNAVAILABLE (requires both L2 and Pi image provisioning)'
             unavailable=true
@@ -423,7 +434,8 @@ run_workloads() {
                 fi
             fi
             run_hosted_gate "$label" sudo -n env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 \
-                "${runtime[@]}" "SBOX_QUALIFY_CONTROL_SLICE=$agent_slice" "SBOX_QUALIFY_IPERF=$traffic_tool" "SBOX_QUALIFY_GSRO=$gsro" \
+                "${runtime[@]}" "SBOX_QUALIFY_CONTROL_SLICE=$agent_slice" "SBOX_QUALIFY_NODE=$(command -v node)" \
+                "SBOX_QUALIFY_IPERF=$traffic_tool" "SBOX_QUALIFY_GSRO=$gsro" \
                 timeout --signal=INT --kill-after=30s 8m python3 "$repo/scripts/verify-task-workloads.py" --gate "$label"
         fi
     done
@@ -485,7 +497,7 @@ full() {
     fi
     if [[ $kvm == true ]]; then
         packages+=(bc bison flex libelf-dev libssl-dev libseccomp-dev libcap-ng-dev lz4 pkg-config)
-        if [[ $vsock == true ]]; then packages+=(qemu-system-x86); fi
+        if [[ $vsock == true ]]; then packages+=(gdb qemu-system-x86); fi
     fi
     sudo -n apt-get update
     sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"

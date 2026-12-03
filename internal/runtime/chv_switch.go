@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -33,7 +34,7 @@ func restorePhase(ctx context.Context, phase string) {
 
 // The saved guest still sees the same PCI devices, MAC and vsock CID. Each
 // local VMM needs its own host sockets and TAP while its predecessor is parked.
-func stageCHV(source, stage, socket, tap, ramDir string) (ram string, err error) {
+func stageCHV(source, stage, socket, tap, ramDir, fsSocket string) (ram string, err error) {
 	if err := os.Mkdir(stage, 0700); err != nil {
 		return "", err
 	}
@@ -93,6 +94,9 @@ func stageCHV(source, stage, socket, tap, ramDir string) (ram string, err error)
 			return "", err
 		}
 	}
+	if err := stageFilesystem(config, fsSocket); err != nil {
+		return "", err
+	}
 	ram, err = stageGuestMemory(config, source, ramDir)
 	if err != nil {
 		return "", err
@@ -108,6 +112,33 @@ func stageCHV(source, stage, socket, tap, ramDir string) (ram string, err error)
 		return ram, err
 	}
 	return ram, os.WriteFile(filepath.Join(stage, "config.json"), raw, 0600)
+}
+
+// A detached snapshot cannot silently supply a host backend. A native one
+// gets exactly the current generation's private socket, never the saved path.
+func stageFilesystem(config map[string]json.RawMessage, socket string) error {
+	var fs []map[string]json.RawMessage
+	if raw := config["fs"]; raw != nil {
+		if err := json.Unmarshal(raw, &fs); err != nil {
+			return err
+		}
+	}
+	if socket == "" {
+		if len(fs) != 0 {
+			return errors.New("detached checkpoint unexpectedly contains a filesystem device")
+		}
+		return nil
+	}
+	if len(fs) != 1 || string(fs[0]["id"]) != `"workspace"` || string(fs[0]["tag"]) != `"workspace"` || !filepath.IsAbs(socket) {
+		return errors.New("invalid quiesced workspace device")
+	}
+	var err error
+	fs[0]["socket"], err = json.Marshal(socket)
+	if err != nil {
+		return err
+	}
+	config["fs"], err = json.Marshal(fs)
+	return err
 }
 
 // While a replacement is tentative, keep its console and failure signals
@@ -127,13 +158,6 @@ func (d *candidateLog) Write(p []byte) (int, error) {
 	}
 	return d.pending.Write(p)
 }
-func (d *candidateLog) park() {
-	d.mu.Lock()
-	d.active = false
-	d.pending = lines{}
-	d.mu.Unlock()
-}
-
 func (d *candidateLog) check(activate bool) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -162,6 +186,11 @@ func (n *Node) initVMMemoryDomain() error {
 	return os.WriteFile(filepath.Join(n.group, "vm-a", "memory.oom.group"), []byte("1"), 0)
 }
 
+const (
+	restoreSafetyMargin = 32 << 20
+	minimumParkedBudget = guestRAMBytes + restoreSafetyMargin
+)
+
 func restoreHeadroom(n *Node) (int64, error) {
 	read := func(name string) (int64, error) {
 		b, e := os.ReadFile(filepath.Join(n.group, name))
@@ -178,9 +207,62 @@ func restoreHeadroom(n *Node) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	// Leave headroom for existing kernel objects, the original VMM, and
-	// in-flight writeback. Below 160 MiB prefer the single-VMM disk protocol.
-	return min(int64(256<<20), limit-used-(32<<20)), nil
+	return min(int64(256<<20), limit-used-restoreSafetyMargin), nil
+}
+
+// CHV writes immutable snapshots from inside the node. Cold file pages can
+// remain charged after their writer exits. Reclaim only inside this node and
+// re-read the hard accounting before authorizing a second VM. The original
+// VM has swap disabled, and retains its full rollback state throughout.
+func (n *Node) stageBudget(ctx context.Context) (int64, error) {
+	space, err := restoreHeadroom(n)
+	if err != nil || space >= minimumParkedBudget {
+		return space, err
+	}
+	stats, err := os.ReadFile(filepath.Join(n.group, "memory.stat"))
+	if err != nil {
+		return 0, err
+	}
+	var inactive, dirty, writeback int64
+	for line := range strings.Lines(string(stats)) {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), " ")
+		if !ok {
+			continue
+		}
+		var to *int64
+		switch key {
+		case "inactive_file":
+			to = &inactive
+		case "file_dirty":
+			to = &dirty
+		case "file_writeback":
+			to = &writeback
+		default:
+			continue
+		}
+		*to, err = strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return 0, err
+		}
+	}
+	required := int64(minimumParkedBudget) - space
+	if inactive-dirty-writeback < required {
+		return space, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	// EAGAIN means the kernel could reclaim only part of the request.
+	// Older hosts without memory.reclaim retain the disk rollback path.
+	err = os.WriteFile(filepath.Join(n.group, "memory.reclaim"), []byte(strconv.FormatInt(required+(8<<20), 10)), 0)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.EOPNOTSUPP) {
+		return space, nil
+	}
+	if err != nil && !errors.Is(err, syscall.EAGAIN) {
+		return 0, err
+	}
+	restorePhase(ctx, "inactive node file cache reclaimed")
+	return restoreHeadroom(n)
 }
 
 type chvSwitch struct {
@@ -204,12 +286,7 @@ func newSwitch(n *Node) *chvSwitch {
 	}
 	next := &chvInstance{group: filepath.Join(n.group, group), diagnostic: &candidateLog{node: n}, socket: filepath.Join(n.dir, api), vsock: filepath.Join(n.dir, sock)}
 	next.client = chvClient(next.socket)
-	reused := n.vm.standby != nil
-	if reused {
-		next = n.vm.standby
-		n.vm.standby = nil
-	}
-	s := &chvSwitch{node: n, old: old, next: next, scopeCreated: reused}
+	s := &chvSwitch{node: n, old: old, next: next}
 	s.oldFS = &virtualMachine{node: n}
 	s.oldFS.useFS(n.vm)
 	s.nextFS = &virtualMachine{node: n, client: next.client, fsSocket: filepath.Join(n.dir, "standby-fs.sock"), fsGroup: filepath.Join(next.group, "virtiofs"), log: next.diagnostic}
@@ -228,8 +305,8 @@ func newSwitch(n *Node) *chvSwitch {
 	return s
 }
 
-func (s *chvSwitch) prepare(ctx context.Context, m *Manager, source, stage string) error {
-	ram, err := stageCHV(source, stage, s.next.vsock, s.nextTap, s.node.ramDir)
+func (s *chvSwitch) prepare(ctx context.Context, m *Manager, source, stage, fsSocket string) error {
+	ram, err := stageCHV(source, stage, s.next.vsock, s.nextTap, s.node.ramDir, fsSocket)
 	if err != nil {
 		return err
 	}
@@ -256,16 +333,6 @@ func (s *chvSwitch) prepare(ctx context.Context, m *Manager, source, stage strin
 	} else {
 		cmd = trustedCommand(m.cfg.CloudHypervisor, args...)
 	}
-	if s.next.state != nil {
-		select {
-		case <-s.next.state.done:
-			s.next.cmd, s.next.state = nil, nil
-			s.next.client.CloseIdleConnections()
-		default:
-			restorePhase(ctx, "empty VMM reused")
-			return s.restoreRAM(ctx, stage, m.cfg.demandPaging)
-		}
-	}
 	for _, path := range []string{s.next.socket, s.next.vsock} {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -281,7 +348,7 @@ func (s *chvSwitch) prepare(ctx context.Context, m *Manager, source, stage strin
 		return err
 	}
 	restorePhase(ctx, "replacement VMM listening")
-	return s.restoreRAM(ctx, stage, m.cfg.demandPaging)
+	return nil
 }
 
 func (s *chvSwitch) restoreRAM(ctx context.Context, stage string, demand bool) error {
@@ -489,38 +556,18 @@ func (s *chvSwitch) retireOld(ctx context.Context) error {
 	s.node.stateMu.Lock()
 	s.old.state.expected = true
 	s.node.stateMu.Unlock()
-	// vm.delete releases the guest and devices while retaining only an empty
-	// VMM listener. The standby never owns a live guest or a checkpoint.
-	recycled := false
-	if !s.node.vm.standbyDisabled && chvAPI(ctx, s.old.client, "vm.delete", nil) == nil {
-		if err := killGroup(ctx, s.oldFS.fsGroup); err != nil {
-			return err
-		}
-		// The node's outer cgroup still caps both generations. Only keep a
-		// lightweight standby. If it cannot fit its own cap, start afresh.
-		if err := os.WriteFile(filepath.Join(s.old.group, "memory.max"), []byte("33554432"), 0); err == nil {
-			if total := s.node.PSS(); total != nil && *total <= 45_000_000 {
-				s.old.diagnostic.park()
-				s.node.vm.standby = s.old
-				recycled = true
-			} else {
-				s.node.vm.standbyDisabled = true
-			}
-		}
+	// The checkpoint and the new generation are durable. Retire both
+	// old processes in one cgroup operation; keep no empty listener that
+	// could be killed asynchronously by its new memory cap.
+	s.old.client.CloseIdleConnections()
+	if err := killGroup(ctx, s.old.group); err != nil {
+		return err
 	}
-	if !recycled {
-		// Both the old VMM and its namespace filesystem server live under
-		// this generation. Signal them together and join both Wait calls.
-		s.old.client.CloseIdleConnections()
-		if err := killGroup(ctx, s.old.group); err != nil {
-			return err
-		}
-		for _, process := range []*sandboxProcess{s.old.state, s.oldFS.fsState} {
-			select {
-			case <-process.done:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
+	for _, process := range []*sandboxProcess{s.old.state, s.oldFS.fsState} {
+		select {
+		case <-process.done:
+		case <-ctx.Done():
+			return ctx.Err()
 		}
 	}
 	if err := retireRAM(s.old.ramFile); err != nil {
@@ -564,7 +611,7 @@ func runParallel(count int, op func(int) error) error {
 // Keep the original live VMM and RAM paused until the durable session commit.
 // Preparing a target reads only immutable snapshot files and can overlap the
 // old guest's unmount. All candidates are stopped before the old tree returns.
-func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, operation string, commit func() error) (err error) {
+func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, operation string, native bool, prepare, commit func() error) (err error) {
 	task := nodes[0].spec.TaskID
 	committed := false
 	defer func() {
@@ -656,7 +703,7 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 		if e != nil {
 			return e
 		}
-		if headroom < 160<<20 {
+		if headroom < minimumParkedBudget {
 			return errors.New("insufficient memory to stage a second VMM")
 		}
 		if !s.scopeCreated {
@@ -695,11 +742,20 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 			return err
 		}
 		s := switches[i-1]
+		stage := filepath.Join(metadata, s.node.id)
 		prepareVM := func() error {
-			return s.prepare(ctx, m, filepath.Join(source, s.node.id), filepath.Join(metadata, s.node.id))
+			fsSocket := ""
+			if native {
+				fsSocket = s.nextFS.fsSocket
+			}
+			if err := s.prepare(ctx, m, filepath.Join(source, s.node.id), stage, fsSocket); err != nil {
+				return err
+			}
+			if native {
+				return nil
+			}
+			return s.restoreRAM(ctx, stage, m.cfg.demandPaging)
 		}
-		// A read-only export pins the selected src inode, so its filesystem
-		// server must start after placement at the canonical path.
 		if s.node.spec.SourceReadOnly {
 			return prepareVM()
 		}
@@ -712,6 +768,11 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 		}); err != nil {
 			return err
 		}
+		// The exported root inode is stable throughout a writable restore.
+		// Only the device-state import needs the fully placed replacement tree.
+		if native {
+			return nil
+		}
 		err := addFilesystem(ctx, s.nextFS)
 		restorePhase(ctx, "virtiofs PCI device added")
 		return err
@@ -719,18 +780,27 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 	if err != nil {
 		return err
 	}
-	if err = runParallel(len(nodes), func(i int) error {
-		s := switches[i]
-		if s.node.spec.SourceReadOnly {
-			s.fsStarted = true
-			if err := m.startFilesystem(ctx, s.nextFS, true); err != nil {
-				return err
+	if err = withSessionPreparation(prepare, func() error {
+		return runParallel(len(nodes), func(i int) error {
+			s := switches[i]
+			if s.node.spec.SourceReadOnly {
+				s.fsStarted = true
+				if err := m.startFilesystem(ctx, s.nextFS, true); err != nil {
+					return err
+				}
+				if !native {
+					if err := addFilesystem(ctx, s.nextFS); err != nil {
+						return err
+					}
+				}
 			}
-			if err := addFilesystem(ctx, s.nextFS); err != nil {
-				return err
+			if native {
+				if err := s.restoreRAM(ctx, filepath.Join(metadata, s.node.id), m.cfg.demandPaging); err != nil {
+					return err
+				}
 			}
-		}
-		return s.activate(ctx)
+			return s.activate(ctx)
+		})
 	}); err != nil {
 		return err
 	}

@@ -1,0 +1,364 @@
+round 1 base state benchtime=1200x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/state
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkPersistBurst/batch64-2         	    1200	    198005 ns/op	    324422 events/s	   22950 B/op	     662 allocs/op
+PASS
+round 1 candidate state benchtime=1200x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/state
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkPersistBurst/batch64-2         	    1200	     51906 ns/op	   1241320 events/s	    5540 B/op	      74 allocs/op
+PASS
+round 1 base control benchtime=400x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/control
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkTaskIndexHTTP/1-tasks-2         	     400	     10973 ns/op	    2735 B/op	      37 allocs/op
+BenchmarkTaskIndexHTTP/128-tasks-2       	     400	    392326 ns/op	  159423 B/op	     879 allocs/op
+PASS
+round 1 candidate control benchtime=400x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/control
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkTaskIndexHTTP/1-tasks-2         	     400	      2165 ns/op	    1366 B/op	      16 allocs/op
+BenchmarkTaskIndexHTTP/128-tasks-2       	     400	      9307 ns/op	   26415 B/op	      18 allocs/op
+PASS
+round 1 base runtime benchtime=500x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/runtime
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkSerialCapture/command-lines-2         	     500	     97019 ns/op	 675.50 MB/s	   65538 B/op	     128 allocs/op
+BenchmarkSerialCapture/long-line-2             	     500	     42576 ns/op	1539.28 MB/s	    4121 B/op	       1 allocs/op
+BenchmarkGuestHeartbeat-2                      	     500	     46859 ns/op	  268885 B/op	      31 allocs/op
+BenchmarkNodePSS-2                             	     500	    109500 ns/op	   23103 B/op	     331 allocs/op
+BenchmarkNodeUsage-2                           	     500	      8634 ns/op	    2936 B/op	      21 allocs/op
+PASS
+round 1 candidate runtime benchtime=500x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/runtime
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkSerialCapture/command-lines-2         	     500	      4991 ns/op	13131.62 MB/s	     204 B/op	       0 allocs/op
+BenchmarkSerialCapture/long-line-2             	     500	      2301 ns/op	28480.47 MB/s	    1638 B/op	       0 allocs/op
+BenchmarkGuestHeartbeat-2                      	     500	      8791 ns/op	    6430 B/op	      21 allocs/op
+BenchmarkNodePSS-2                             	     500	     63554 ns/op	    2568 B/op	      22 allocs/op
+BenchmarkNodeUsage-2                           	     500	      1186 ns/op	       1 B/op	       0 allocs/op
+PASS
+round 2 candidate state benchtime=1200x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/state
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkPersistBurst/batch64-2         	    1200	     60161 ns/op	   1069822 events/s	    5540 B/op	      74 allocs/op
+PASS
+round 2 base state benchtime=1200x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/state
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkPersistBurst/batch64-2         	    1200	    212677 ns/op	    301871 events/s	   22951 B/op	     662 allocs/op
+PASS
+round 2 candidate control benchtime=400x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/control
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkTaskIndexHTTP/1-tasks-2         	     400	      1753 ns/op	    1366 B/op	      16 allocs/op
+BenchmarkTaskIndexHTTP/128-tasks-2       	     400	      9198 ns/op	   26415 B/op	      18 allocs/op
+PASS
+round 2 base control benchtime=400x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/control
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkTaskIndexHTTP/1-tasks-2         	     400	     11607 ns/op	    2734 B/op	      37 allocs/op
+BenchmarkTaskIndexHTTP/128-tasks-2       	     400	    399985 ns/op	  161131 B/op	     879 allocs/op
+PASS
+round 2 candidate runtime benchtime=500x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/runtime
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkSerialCapture/command-lines-2         	     500	      3889 ns/op	16851.37 MB/s	     204 B/op	       0 allocs/op
+BenchmarkSerialCapture/long-line-2             	     500	      2306 ns/op	28415.17 MB/s	    1638 B/op	       0 allocs/op
+BenchmarkGuestHeartbeat-2                      	     500	      6890 ns/op	    6441 B/op	      21 allocs/op
+BenchmarkNodePSS-2                             	     500	     62209 ns/op	    2568 B/op	      22 allocs/op
+BenchmarkNodeUsage-2                           	     500	      1135 ns/op	       1 B/op	       0 allocs/op
+PASS
+round 2 base runtime benchtime=500x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/runtime
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkSerialCapture/command-lines-2         	     500	     77167 ns/op	 849.28 MB/s	   65538 B/op	     128 allocs/op
+BenchmarkSerialCapture/long-line-2             	     500	     40518 ns/op	1617.47 MB/s	    4121 B/op	       1 allocs/op
+BenchmarkGuestHeartbeat-2                      	     500	     44140 ns/op	  268879 B/op	      31 allocs/op
+BenchmarkNodePSS-2                             	     500	     97973 ns/op	   23103 B/op	     331 allocs/op
+BenchmarkNodeUsage-2                           	     500	      7170 ns/op	    2936 B/op	      21 allocs/op
+PASS
+round 3 base state benchtime=1200x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/state
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkPersistBurst/batch64-2         	    1200	    204946 ns/op	    313465 events/s	   22951 B/op	     662 allocs/op
+PASS
+round 3 candidate state benchtime=1200x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/state
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkPersistBurst/batch64-2         	    1200	     54844 ns/op	   1174133 events/s	    5536 B/op	      74 allocs/op
+PASS
+round 3 base control benchtime=400x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/control
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkTaskIndexHTTP/1-tasks-2         	     400	     15605 ns/op	    2735 B/op	      37 allocs/op
+BenchmarkTaskIndexHTTP/128-tasks-2       	     400	    360828 ns/op	  160521 B/op	     879 allocs/op
+PASS
+round 3 candidate control benchtime=400x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/control
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkTaskIndexHTTP/1-tasks-2         	     400	      1711 ns/op	    1366 B/op	      16 allocs/op
+BenchmarkTaskIndexHTTP/128-tasks-2       	     400	      9665 ns/op	   26428 B/op	      18 allocs/op
+PASS
+round 3 base runtime benchtime=500x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/runtime
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkSerialCapture/command-lines-2         	     500	     76508 ns/op	 856.59 MB/s	   65538 B/op	     128 allocs/op
+BenchmarkSerialCapture/long-line-2             	     500	     43359 ns/op	1511.47 MB/s	    4121 B/op	       1 allocs/op
+BenchmarkGuestHeartbeat-2                      	     500	     46514 ns/op	  268889 B/op	      31 allocs/op
+BenchmarkNodePSS-2                             	     500	     99879 ns/op	   23101 B/op	     331 allocs/op
+BenchmarkNodeUsage-2                           	     500	      7134 ns/op	    2952 B/op	      21 allocs/op
+PASS
+round 3 candidate runtime benchtime=500x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/runtime
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkSerialCapture/command-lines-2         	     500	      4350 ns/op	15066.61 MB/s	     204 B/op	       0 allocs/op
+BenchmarkSerialCapture/long-line-2             	     500	      2066 ns/op	31728.39 MB/s	    1638 B/op	       0 allocs/op
+BenchmarkGuestHeartbeat-2                      	     500	      7933 ns/op	    6442 B/op	      21 allocs/op
+BenchmarkNodePSS-2                             	     500	     73078 ns/op	    2552 B/op	      22 allocs/op
+BenchmarkNodeUsage-2                           	     500	       892.9 ns/op	       1 B/op	       0 allocs/op
+PASS
+round 4 candidate state benchtime=1200x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/state
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkPersistBurst/batch64-2         	    1200	     45158 ns/op	   1429852 events/s	    5540 B/op	      74 allocs/op
+PASS
+round 4 base state benchtime=1200x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/state
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkPersistBurst/batch64-2         	    1200	    203783 ns/op	    315259 events/s	   22952 B/op	     662 allocs/op
+PASS
+round 4 candidate control benchtime=400x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/control
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkTaskIndexHTTP/1-tasks-2         	     400	      1758 ns/op	    1366 B/op	      16 allocs/op
+BenchmarkTaskIndexHTTP/128-tasks-2       	     400	     10732 ns/op	   26428 B/op	      18 allocs/op
+PASS
+round 4 base control benchtime=400x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/control
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkTaskIndexHTTP/1-tasks-2         	     400	     11202 ns/op	    2735 B/op	      37 allocs/op
+BenchmarkTaskIndexHTTP/128-tasks-2       	     400	    577768 ns/op	  159425 B/op	     879 allocs/op
+PASS
+round 4 candidate runtime benchtime=500x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/runtime
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkSerialCapture/command-lines-2         	     500	      5041 ns/op	13000.91 MB/s	     204 B/op	       0 allocs/op
+BenchmarkSerialCapture/long-line-2             	     500	      2646 ns/op	24771.45 MB/s	    1638 B/op	       0 allocs/op
+BenchmarkGuestHeartbeat-2                      	     500	      8367 ns/op	    6435 B/op	      21 allocs/op
+BenchmarkNodePSS-2                             	     500	     83900 ns/op	    2568 B/op	      22 allocs/op
+BenchmarkNodeUsage-2                           	     500	      1748 ns/op	       1 B/op	       0 allocs/op
+PASS
+round 4 base runtime benchtime=500x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/runtime
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkSerialCapture/command-lines-2         	     500	     72967 ns/op	 898.16 MB/s	   65538 B/op	     128 allocs/op
+BenchmarkSerialCapture/long-line-2             	     500	     43936 ns/op	1491.62 MB/s	    4121 B/op	       1 allocs/op
+BenchmarkGuestHeartbeat-2                      	     500	     41987 ns/op	  268870 B/op	      31 allocs/op
+BenchmarkNodePSS-2                             	     500	     99098 ns/op	   23086 B/op	     331 allocs/op
+BenchmarkNodeUsage-2                           	     500	      7541 ns/op	    2952 B/op	      21 allocs/op
+PASS
+round 5 base state benchtime=1200x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/state
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkPersistBurst/batch64-2         	    1200	    204827 ns/op	    314028 events/s	   22951 B/op	     662 allocs/op
+PASS
+round 5 candidate state benchtime=1200x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/state
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkPersistBurst/batch64-2         	    1200	     49642 ns/op	   1298035 events/s	    5540 B/op	      74 allocs/op
+PASS
+round 5 base control benchtime=400x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/control
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkTaskIndexHTTP/1-tasks-2         	     400	     11122 ns/op	    2735 B/op	      37 allocs/op
+BenchmarkTaskIndexHTTP/128-tasks-2       	     400	    345375 ns/op	  159722 B/op	     879 allocs/op
+PASS
+round 5 candidate control benchtime=400x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/control
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkTaskIndexHTTP/1-tasks-2         	     400	      2124 ns/op	    1366 B/op	      16 allocs/op
+BenchmarkTaskIndexHTTP/128-tasks-2       	     400	     10587 ns/op	   26428 B/op	      18 allocs/op
+PASS
+round 5 base runtime benchtime=500x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/runtime
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkSerialCapture/command-lines-2         	     500	     72546 ns/op	 903.37 MB/s	   65538 B/op	     128 allocs/op
+BenchmarkSerialCapture/long-line-2             	     500	     42629 ns/op	1537.37 MB/s	    4121 B/op	       1 allocs/op
+BenchmarkGuestHeartbeat-2                      	     500	     46351 ns/op	  268883 B/op	      31 allocs/op
+BenchmarkNodePSS-2                             	     500	    105444 ns/op	   23096 B/op	     331 allocs/op
+BenchmarkNodeUsage-2                           	     500	      7982 ns/op	    2952 B/op	      21 allocs/op
+PASS
+round 5 candidate runtime benchtime=500x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/runtime
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkSerialCapture/command-lines-2         	     500	      4243 ns/op	15445.19 MB/s	     204 B/op	       0 allocs/op
+BenchmarkSerialCapture/long-line-2             	     500	      2102 ns/op	31180.80 MB/s	    1638 B/op	       0 allocs/op
+BenchmarkGuestHeartbeat-2                      	     500	      7486 ns/op	    6437 B/op	      21 allocs/op
+BenchmarkNodePSS-2                             	     500	     81571 ns/op	    2568 B/op	      22 allocs/op
+BenchmarkNodeUsage-2                           	     500	      1374 ns/op	       1 B/op	       0 allocs/op
+PASS
+round 6 candidate state benchtime=1200x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/state
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkPersistBurst/batch64-2         	    1200	     46435 ns/op	   1386915 events/s	    5540 B/op	      74 allocs/op
+PASS
+round 6 base state benchtime=1200x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/state
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkPersistBurst/batch64-2         	    1200	    219606 ns/op	    292402 events/s	   22951 B/op	     662 allocs/op
+PASS
+round 6 candidate control benchtime=400x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/control
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkTaskIndexHTTP/1-tasks-2         	     400	      2562 ns/op	    1366 B/op	      16 allocs/op
+BenchmarkTaskIndexHTTP/128-tasks-2       	     400	      9361 ns/op	   26428 B/op	      18 allocs/op
+PASS
+round 6 base control benchtime=400x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/control
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkTaskIndexHTTP/1-tasks-2         	     400	     11749 ns/op	    2735 B/op	      37 allocs/op
+BenchmarkTaskIndexHTTP/128-tasks-2       	     400	    396649 ns/op	  159709 B/op	     879 allocs/op
+PASS
+round 6 candidate runtime benchtime=500x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/runtime
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkSerialCapture/command-lines-2         	     500	      4673 ns/op	14023.08 MB/s	     204 B/op	       0 allocs/op
+BenchmarkSerialCapture/long-line-2             	     500	      2293 ns/op	28575.22 MB/s	    1638 B/op	       0 allocs/op
+BenchmarkGuestHeartbeat-2                      	     500	     10857 ns/op	    6434 B/op	      21 allocs/op
+BenchmarkNodePSS-2                             	     500	     67790 ns/op	    2568 B/op	      22 allocs/op
+BenchmarkNodeUsage-2                           	     500	      1523 ns/op	       1 B/op	       0 allocs/op
+PASS
+round 6 base runtime benchtime=500x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/runtime
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkSerialCapture/command-lines-2         	     500	     84703 ns/op	 773.72 MB/s	   65538 B/op	     128 allocs/op
+BenchmarkSerialCapture/long-line-2             	     500	     48669 ns/op	1346.57 MB/s	    4121 B/op	       1 allocs/op
+BenchmarkGuestHeartbeat-2                      	     500	     50346 ns/op	  268896 B/op	      31 allocs/op
+BenchmarkNodePSS-2                             	     500	    113574 ns/op	   23070 B/op	     331 allocs/op
+BenchmarkNodeUsage-2                           	     500	      8054 ns/op	    2952 B/op	      21 allocs/op
+PASS
+round 7 base state benchtime=1200x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/state
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkPersistBurst/batch64-2         	    1200	    367488 ns/op	    175561 events/s	   22951 B/op	     662 allocs/op
+PASS
+round 7 candidate state benchtime=1200x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/state
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkPersistBurst/batch64-2         	    1200	     55744 ns/op	   1155729 events/s	    5540 B/op	      74 allocs/op
+PASS
+round 7 base control benchtime=400x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/control
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkTaskIndexHTTP/1-tasks-2         	     400	     11487 ns/op	    2735 B/op	      37 allocs/op
+BenchmarkTaskIndexHTTP/128-tasks-2       	     400	    404461 ns/op	  159423 B/op	     879 allocs/op
+PASS
+round 7 candidate control benchtime=400x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/control
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkTaskIndexHTTP/1-tasks-2         	     400	      2161 ns/op	    1366 B/op	      16 allocs/op
+BenchmarkTaskIndexHTTP/128-tasks-2       	     400	     14643 ns/op	   26429 B/op	      18 allocs/op
+PASS
+round 7 base runtime benchtime=500x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/runtime
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkSerialCapture/command-lines-2         	     500	     74362 ns/op	 881.31 MB/s	   65538 B/op	     128 allocs/op
+BenchmarkSerialCapture/long-line-2             	     500	     42512 ns/op	1541.60 MB/s	    4121 B/op	       1 allocs/op
+BenchmarkGuestHeartbeat-2                      	     500	     47358 ns/op	  268890 B/op	      31 allocs/op
+BenchmarkNodePSS-2                             	     500	    103551 ns/op	   23068 B/op	     331 allocs/op
+BenchmarkNodeUsage-2                           	     500	      8197 ns/op	    2952 B/op	      21 allocs/op
+PASS
+round 7 candidate runtime benchtime=500x GOMAXPROCS=2
+goos: linux
+goarch: amd64
+pkg: sbox/internal/runtime
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkSerialCapture/command-lines-2         	     500	      4264 ns/op	15369.81 MB/s	     204 B/op	       0 allocs/op
+BenchmarkSerialCapture/long-line-2             	     500	      2197 ns/op	29829.66 MB/s	    1638 B/op	       0 allocs/op
+BenchmarkGuestHeartbeat-2                      	     500	      8740 ns/op	    6440 B/op	      21 allocs/op
+BenchmarkNodePSS-2                             	     500	     82975 ns/op	    2568 B/op	      22 allocs/op
+BenchmarkNodeUsage-2                           	     500	      1393 ns/op	       1 B/op	       0 allocs/op
+PASS

@@ -428,6 +428,10 @@ func loadRestoreJournal(workspace string) (*restoreJournal, error) {
 }
 
 func (j *restoreJournal) finishPi(committed bool) error {
+	return j.finishPreparedPi(committed, false)
+}
+
+func (j *restoreJournal) finishPreparedPi(committed, syncedDirect bool) error {
 	sessions := filepath.Join(filepath.Dir(j.files.workspace), "agent-sessions")
 	if err := requireSnapshotEntry(sessions, os.ModeDir); err != nil {
 		if errors.Is(err, os.ErrNotExist) && !committed {
@@ -449,6 +453,15 @@ func (j *restoreJournal) finishPi(committed bool) error {
 		if !entry.Mode().IsRegular() {
 			return errors.New("committed Pi session is not a regular file")
 		}
+		if syncedDirect {
+			if _, err := root.Lstat(staging); errors.Is(err, os.ErrNotExist) {
+				// Direct publication already synced the file and its directory.
+				// No legacy staging entry changed since that durable publication.
+				return nil
+			} else if err != nil {
+				return err
+			}
+		}
 	} else if err := root.Remove(final); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -464,7 +477,11 @@ func (j *restoreJournal) finishPi(committed bool) error {
 // FinalizeManagedRestore retires metadata only after the runtime restored a
 // consistent workspace and the controller finished the Pi switch. On error the
 // startup replay can still determine the selected side from SQLite.
-func FinalizeManagedRestore(workspace, id string, committed bool) (err error) {
+func FinalizeManagedRestore(workspace, id string, committed bool) error {
+	return FinalizePreparedRestore(context.Background(), workspace, id, committed, false)
+}
+
+func FinalizePreparedRestore(ctx context.Context, workspace, id string, committed, directPiFork bool) (err error) {
 	defer func() {
 		if committed && err != nil {
 			err = &committedRestoreError{err}
@@ -483,13 +500,19 @@ func FinalizeManagedRestore(workspace, id string, committed bool) (err error) {
 	if err := requireSnapshotEntry(j.files.stage, os.ModeDir); !errors.Is(err, os.ErrNotExist) {
 		return errors.Join(errors.New("incomplete workspace restore retained for startup recovery"), err)
 	}
-	if err := j.finishPi(committed); err != nil {
+	if err := j.finishPreparedPi(committed, directPiFork); err != nil {
 		return err
 	}
+	restorePhase(ctx, "Pi final file and staging verified")
 	if err := j.removeManagedVMMStages(); err != nil {
 		return err
 	}
-	return j.remove()
+	restorePhase(ctx, "VM archive staging finalized")
+	err = j.remove()
+	if err == nil {
+		restorePhase(ctx, "restore journal unlinked and synced")
+	}
+	return err
 }
 
 func recoverWorkspaceRestores(ctx context.Context, data string, committed func(task, operation string) (bool, error)) error {
