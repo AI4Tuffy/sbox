@@ -41,7 +41,8 @@ type Config struct {
 	HostUID, HostGID                                    int
 	BootTimeout                                         time.Duration
 	L3Debug                                             bool
-	DiskRollback, AnonymousRAM, DemandPaging            bool
+	DiskRollback, AnonymousRAM                          bool
+	demandPaging                                        bool // Hardware comparison only, pending end-to-end vhost-user negotiation.
 }
 
 func ConfigFromEnv() Config {
@@ -57,7 +58,7 @@ func ConfigFromEnv() Config {
 		TargetsCgroup: setting("SBOX_TARGETS_CGROUP", "/sys/fs/cgroup/sbox.slice/sbox-targets.slice"),
 		AgentCgroup:   setting("SBOX_AGENT_CGROUP", "/sys/fs/cgroup/sbox.slice/sbox-control.slice"),
 		XFSQuota:      setting("SBOX_XFS_QUOTA", "xfs_quota"), QuotaRegistry: setting("SBOX_QUOTA_REGISTRY", "/var/lib/sbox/project-ids"),
-		HostUID: 166000, HostGID: 166000, BootTimeout: 10 * time.Second, L3Debug: os.Getenv("SBOX_L3_GDB") == "1", DiskRollback: os.Getenv("SBOX_DISK_ROLLBACK") == "1", AnonymousRAM: os.Getenv("SBOX_CHV_FILE_RAM") != "1", DemandPaging: os.Getenv("SBOX_CHV_DEMAND_PAGING") == "1",
+		HostUID: 166000, HostGID: 166000, BootTimeout: 10 * time.Second, L3Debug: os.Getenv("SBOX_L3_GDB") == "1", DiskRollback: os.Getenv("SBOX_DISK_ROLLBACK") == "1", AnonymousRAM: os.Getenv("SBOX_CHV_FILE_RAM") != "1",
 	}
 }
 
@@ -69,7 +70,8 @@ func setting(key, fallback string) string {
 }
 
 type NodeSpec struct {
-	traceBoot bool // qualification-only boot outside the timed distribution
+	// Qualification-only diagnostics outside the timed distribution.
+	traceBoot, traceInitcalls bool
 	// NetworkSlot fixes the address to the node ordinal when a topology boots in parallel.
 	// Zero selects the next unused slot for standalone runtime callers.
 	NetworkSlot                             int
@@ -355,7 +357,7 @@ func groupPIDs(group string) ([]string, error) {
 
 func (m *Manager) Start(ctx context.Context, spec NodeSpec) (*Node, error) {
 	var started time.Time
-	if spec.traceBoot {
+	if spec.traceBoot || spec.traceInitcalls {
 		started = time.Now()
 	}
 	if spec.NetworkSlot != 0 && (spec.NetworkSlot < 2 || spec.NetworkSlot >= 255) {
@@ -408,7 +410,7 @@ func (m *Manager) Start(ctx context.Context, spec NodeSpec) (*Node, error) {
 		defer stopCancel()
 		stopErr := n.Stop(stop)
 		if tail := n.Diagnostics(); len(tail) > 0 {
-			if spec.traceBoot {
+			if spec.traceBoot || spec.traceInitcalls {
 				tail = slices.DeleteFunc(tail, func(line string) bool { return strings.Contains(line, "Kernel Offset:") })
 			}
 			tail = tail[max(0, len(tail)-8):]

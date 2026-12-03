@@ -18,6 +18,12 @@ import (
 
 type restoreTraceKey struct{}
 
+func WithRestoreObserver(ctx context.Context, observe func(string)) context.Context {
+	return context.WithValue(ctx, restoreTraceKey{}, observe)
+}
+
+func ObserveRestorePhase(ctx context.Context, phase string) { restorePhase(ctx, phase) }
+
 // Qualification supplies a timeline on a separate, untimed restore.
 func restorePhase(ctx context.Context, phase string) {
 	if observe, ok := ctx.Value(restoreTraceKey{}).(func(string)); ok {
@@ -234,12 +240,16 @@ func (s *chvSwitch) prepare(ctx context.Context, m *Manager, source, stage strin
 		// Only this transition may use the alternate name in this task namespace.
 		// Leave it disconnected from the bridge until the old machine is paused.
 		s.tapCreated = true
-		commands := "tuntap add dev " + s.nextTap + " mode tap\n"
-		if s.offline {
-			commands += "link set " + s.nextTap + " up\n"
-		}
-		if err := l.task.batch(ctx, l.task.ns, commands); err != nil {
-			return err
+		if l.spareTap == s.nextTap {
+			l.spareTap = ""
+		} else {
+			commands := "tuntap add dev " + s.nextTap + " mode tap\n"
+			if s.offline {
+				commands += "link set " + s.nextTap + " up\n"
+			}
+			if err := l.task.batch(ctx, l.task.ns, commands); err != nil {
+				return err
+			}
 		}
 		args = append([]string{"netns", "exec", l.task.ns, m.cfg.CloudHypervisor}, args...)
 		cmd = trustedCommand("ip", args...)
@@ -253,7 +263,7 @@ func (s *chvSwitch) prepare(ctx context.Context, m *Manager, source, stage strin
 			s.next.client.CloseIdleConnections()
 		default:
 			restorePhase(ctx, "empty VMM reused")
-			return s.restoreRAM(ctx, stage, m.cfg.DemandPaging)
+			return s.restoreRAM(ctx, stage, m.cfg.demandPaging)
 		}
 	}
 	for _, path := range []string{s.next.socket, s.next.vsock} {
@@ -271,15 +281,11 @@ func (s *chvSwitch) prepare(ctx context.Context, m *Manager, source, stage strin
 		return err
 	}
 	restorePhase(ctx, "replacement VMM listening")
-	return s.restoreRAM(ctx, stage, m.cfg.DemandPaging)
+	return s.restoreRAM(ctx, stage, m.cfg.demandPaging)
 }
 
 func (s *chvSwitch) restoreRAM(ctx context.Context, stage string, demand bool) error {
-	options := map[string]any{"source_url": fileURL(stage)}
-	if demand && s.next.ramFile == "" {
-		options["memory_restore_mode"] = "OnDemand"
-	}
-	err := chvAPI(ctx, s.next.client, "vm.restore", options)
+	err := chvAPI(ctx, s.next.client, "vm.restore", restoreMemoryOptions(stage, s.next.ramFile, demand))
 	restorePhase(ctx, "replacement RAM restored")
 	return err
 }
@@ -503,11 +509,18 @@ func (s *chvSwitch) retireOld(ctx context.Context) error {
 		}
 	}
 	if !recycled {
-		if err := s.stopInstance(ctx, s.old); err != nil {
-			return err
-		}
+		// Both the old VMM and its namespace filesystem server live under
+		// this generation. Signal them together and join both Wait calls.
+		s.old.client.CloseIdleConnections()
 		if err := killGroup(ctx, s.old.group); err != nil {
 			return err
+		}
+		for _, process := range []*sandboxProcess{s.old.state, s.oldFS.fsState} {
+			select {
+			case <-process.done:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
 	}
 	if err := retireRAM(s.old.ramFile); err != nil {
@@ -518,11 +531,15 @@ func (s *chvSwitch) retireOld(ctx context.Context) error {
 		return err
 	}
 	if l := s.node.network; l != nil {
-		if !s.offline {
-			if err := l.task.in(ctx, "link", "set", s.nextTap, "up"); err != nil {
-				s.node.fail(err)
-				return err
-			}
+		if s.offline {
+			// Neither TAP has ever joined the bridge. Slot ownership lasts
+			// until Node.Stop and the idle port has no attached VMM.
+			l.spareTap = s.oldTap
+			return nil
+		}
+		if err := l.task.in(ctx, "link", "set", s.nextTap, "up"); err != nil {
+			s.node.fail(err)
+			return err
 		}
 		return l.task.removeLink(ctx, s.oldTap)
 	}
@@ -655,50 +672,51 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 			return err
 		}
 	}
-	err = runParallel(1+3*len(nodes), func(i int) error {
+	// Moving an export requires every old guest to be parked. It does not
+	// require the independent replacement VMMs to finish restoring RAM.
+	// Candidates stay paused until both sides have completed successfully.
+	err = runParallel(1+len(switches), func(i int) error {
 		if i == 0 {
-			e := m.prepareRestoreTree(ctx, task, filepath.Join(source, "workspace"), journal)
-			restorePhase(ctx, "XFS reflink ready")
-			return e
+			err := runParallel(1+len(switches), func(j int) error {
+				if j == 0 {
+					err := m.prepareRestoreTree(ctx, task, filepath.Join(source, "workspace"), journal)
+					restorePhase(ctx, "XFS reflink ready")
+					return err
+				}
+				err := switches[j-1].park(ctx)
+				restorePhase(ctx, "previous VM parked")
+				return err
+			})
+			if err != nil {
+				return err
+			}
+			err = journal.place(ctx)
+			restorePhase(ctx, "durable workspace placed")
+			return err
 		}
-		s := switches[(i-1)/3]
-		switch (i - 1) % 3 {
-		case 0:
+		s := switches[i-1]
+		prepareVM := func() error {
 			return s.prepare(ctx, m, filepath.Join(source, s.node.id), filepath.Join(metadata, s.node.id))
-		case 1:
-			// A private read-only bind pins the src inode. Install the target
-			// workspace first, then bind its src for these nodes.
-			if s.node.spec.SourceReadOnly {
-				return nil
+		}
+		// A read-only export pins the selected src inode, so its filesystem
+		// server must start after placement at the canonical path.
+		if s.node.spec.SourceReadOnly {
+			return prepareVM()
+		}
+		if err := runParallel(2, func(j int) error {
+			if j == 0 {
+				return prepareVM()
 			}
 			s.fsStarted = true
 			return m.startFilesystem(ctx, s.nextFS, true)
-		default:
-			e := s.park(ctx)
-			restorePhase(ctx, "previous VM parked")
-			return e
+		}); err != nil {
+			return err
 		}
+		err := addFilesystem(ctx, s.nextFS)
+		restorePhase(ctx, "virtiofs PCI device added")
+		return err
 	})
 	if err != nil {
-		return err
-	}
-	// Paused guests cannot access files or process the ACPI hotplug until
-	// resume. Install the PCI device while XFS swaps and syncs the workspace.
-	// Read-only exports bind the selected src inode only after that swap.
-	if err = runParallel(1+len(nodes), func(i int) error {
-		if i == 0 {
-			e := journal.place(ctx)
-			restorePhase(ctx, "durable workspace placed")
-			return e
-		}
-		s := switches[i-1]
-		if s.node.spec.SourceReadOnly {
-			return nil
-		}
-		e := addFilesystem(ctx, s.nextFS)
-		restorePhase(ctx, "virtiofs PCI device added")
-		return e
-	}); err != nil {
 		return err
 	}
 	if err = runParallel(len(nodes), func(i int) error {

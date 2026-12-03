@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -324,7 +325,15 @@ func (c *Core) task(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		} else if path, ok := strings.CutPrefix(rest, "snapshots/"); ok && r.Method == "POST" && strings.HasSuffix(path, "/restore") {
-			e = c.checkpoint(r.Context(), id, "", strings.TrimSuffix(path, "/restore"))
+			ctx := r.Context()
+			if r.Header.Get("X-Sbox-Restore-Profile") == "1" && os.Getenv("SBOX_QUALIFY_RESTORE_PROFILE") == "1" {
+				start := time.Now()
+				ctx = rt.WithRestoreObserver(ctx, func(phase string) {
+					log.Printf("SBOX REST restore phase +%s %s", time.Since(start), phase)
+				})
+				defer rt.ObserveRestorePhase(ctx, "HTTP response written")
+			}
+			e = c.checkpoint(ctx, id, "", strings.TrimSuffix(path, "/restore"))
 		} else {
 			jsonOut(w, 404, map[string]string{"error": "unknown task operation"})
 			return
@@ -550,21 +559,35 @@ func (c *Core) stream(w http.ResponseWriter, r *http.Request, id string, after i
 	ctx := watchPeer(r.Context(), ws, nil)
 	keep := time.NewTicker(20 * time.Second)
 	defer keep.Stop()
+	batchFrames := r.URL.Query().Get("format") == "batch-v1"
 	for {
 		wake := c.Store.Wait(id)
 		events, more, e := c.Store.EventPage(id, after)
 		if e != nil {
 			return
 		}
-		for _, ev := range events {
-			buf, e := json.Marshal(ev)
-			if e != nil {
-				panic(e)
+		// Preserve the one-event wire format by default. The browser can
+		// accept a whole already-committed page without a callback per token.
+		if batchFrames && len(events) > 1 {
+			buf, err := json.Marshal(events)
+			if err != nil {
+				panic(err)
 			}
 			if cwrite(ws, websocket.TextMessage, buf) != nil {
 				return
 			}
-			after = ev.Seq
+			after = events[len(events)-1].Seq
+		} else {
+			for _, ev := range events {
+				buf, e := json.Marshal(ev)
+				if e != nil {
+					panic(e)
+				}
+				if cwrite(ws, websocket.TextMessage, buf) != nil {
+					return
+				}
+				after = ev.Seq
+			}
 		}
 		if more {
 			continue

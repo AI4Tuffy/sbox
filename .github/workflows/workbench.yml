@@ -1,0 +1,45 @@
+name: Workbench interaction and rendering
+on:
+  push:
+    branches: [main, qualification-workloads]
+    paths: ['web/**', '.github/workflows/workbench.yml']
+  pull_request:
+    paths: ['web/**', '.github/workflows/workbench.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  chromium:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build the production workbench
+        working-directory: web
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+          npx playwright install --with-deps chromium
+      - name: Measure rendering and exercise eight workbench states
+        run: SBOX_EVIDENCE_DIR="$RUNNER_TEMP/workbench" node web/scripts/verify.mjs
+      - name: Exercise byte replay and paged history
+        if: '!cancelled()'
+        run: |
+          mkdir -p "$RUNNER_TEMP/workbench"
+          SBOX_REPLAY_OUTPUT="$RUNNER_TEMP/workbench" SBOX_VERIFY_DIST="$PWD/web/dist" node web/scripts/replay-verify.mjs
+          SBOX_HISTORY_OUTPUT="$RUNNER_TEMP/workbench" node web/scripts/history-verify.mjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: workbench-evidence
+          path: ${{ runner.temp }}/workbench
+          if-no-files-found: error

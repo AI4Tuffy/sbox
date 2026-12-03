@@ -1,9 +1,11 @@
 package control
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/gorilla/websocket"
 	"io"
 	"net/http"
@@ -293,5 +295,68 @@ func TestRejectedReservationCanResumeAfterOtherRequestSettles(t *testing.T) {
 	active, err := db.Get(task.ID)
 	if err != nil || active.State != "IDLE" || active.Blocked != nil || active.UsedTokens != 15 || active.HeldTokens != 0 || active.TokenLimit != 110 {
 		t.Fatal(active, err)
+	}
+}
+
+func TestOptionalEventFramesResumeAcrossPageBoundary(t *testing.T) {
+	root := t.TempDir()
+	db, err := state.Open(filepath.Join(root, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	core := New(db, runtime.New(runtime.ConfigFromEnv()), root, "test-administrator", proxy.Config{})
+	defer core.Close()
+	task, err := core.create(createInput{Name: "frames"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := make([]state.PendingEvent, 130)
+	for i := range batch {
+		batch[i] = state.PendingEvent{Kind: "stream", Data: json.RawMessage(`{"text":"hello"}`)}
+	}
+	if err := db.AppendBatch(task.ID, batch); err != nil {
+		t.Fatal(err)
+	}
+	rows, _, err := db.EventPage(task.ID, 0)
+	if err != nil || len(rows) != 128 {
+		t.Fatal(len(rows), err)
+	}
+	server := httptest.NewServer(core.HTTP(fstest.MapFS{}))
+	defer server.Close()
+	endpoint := "ws" + strings.TrimPrefix(server.URL, "http") + "/api/v1/tasks/" + task.ID + "/stream?"
+	read := func(query string, v any) {
+		t.Helper()
+		conn, _, err := websocket.DefaultDialer.Dial(endpoint+query, http.Header{"Authorization": []string{"Bearer test-administrator"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.ReadJSON(v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var first state.Event
+	read("since_seq=0", &first)
+	if first.Seq != rows[0].Seq {
+		t.Fatal(first.Seq, rows[0].Seq)
+	}
+	var page []state.Event
+	read("format=batch-v1&since_seq=0", &page)
+	if len(page) != len(rows) {
+		t.Fatal(len(page), len(rows))
+	}
+	for i := range page {
+		if page[i].Seq != rows[i].Seq || !bytes.Equal(rows[i].Data, page[i].Data) {
+			t.Fatalf("changed event at %d", i)
+		}
+	}
+	tail := page[len(page)-1].Seq
+	read(fmt.Sprintf("format=batch-v1&since_seq=%d", tail), &page)
+	if len(page) != 3 || page[0].Seq != tail+1 || page[2].Seq != tail+3 {
+		t.Fatal(tail, page)
 	}
 }

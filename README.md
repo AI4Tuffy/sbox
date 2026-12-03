@@ -6,7 +6,7 @@ SBOX 是面向 Linux 的本地计算沙箱工作台。一个任务有独立的 A
 
 ## 启动工作台
 
-需要 Linux、Go 1.27.4+、Node 22.12+、npm、C 编译器和静态 libc。
+需要 Linux、Go 1.27.4+、Node 22.12+、npm、C 编译器、静态 libc，以及安装了 `x86_64-unknown-linux-musl` 目标的 Rust/Cargo。CI 固定 Rust 1.100.1。
 
 ```bash
 make build
@@ -25,7 +25,7 @@ Timeline 按父子关系浏览 Pi 原生会话历史。选择保存过快照的�
 
 运行时接收 `SBOX_MODEL_KEY`、`SBOX_MODEL_ORIGIN`、`SBOX_MODEL` 和 `SBOX_MODEL_INPUT_LIMIT`。通过宿主进程管理器传入真实密钥。Origin 是单个 HTTPS 源。输入上界应取所选模型实际可收费的最大输入 token 数。每 token 价格以十亿分之一美元指定，变量为 `SBOX_INPUT_NUSD`、`SBOX_CACHED_NUSD`、`SBOX_CACHE_WRITE_NUSD` 和 `SBOX_OUTPUT_NUSD`。例如每百万 token 一美元对应 `1000`。缓存写价和长上下文价格要覆盖允许的最高费率。
 
-Pi 的 `SBOX_MODEL_API` 支持 `anthropic-messages` 和 `openai-completions`。Claude 使用 Messages API。省略全部四项费率可只按 token 限额。有明确价格时填全四项，确认免费的费率可填 `0`。输入上限须为正整数。新任务默认限额为 1,000,000 token，创建任务或 PATCH `token_limit` 可调整。`used_tokens` 来自回执，`reserved_tokens` 是在途预留，`estimated_tokens` 是中断或重启后缺少完整回执的保守用量。达到限额后任务暂停。美元预算 `budget_usd` 可按需另设。代理按模型最大输入和请求的最大输出预留预算。预算不足可直接在面板追加。回执缺失时，代理保留预留费用并写入 `billing.estimated` 事件。提供商回执超过预留时，代理暂停任务并另存原始申报的纳美元金额，供对账。供应商计价变化需要同步更新宿主机费率。
+Pi 的 `SBOX_MODEL_API` 支持 `anthropic-messages` 和 `openai-completions`。Claude 使用 Messages API。省略全部四项费率可只按 token 限额。有明确价格时填全四项，确认免费的费率可填 `0`。输入上限须为正整数。新任务默认限额为 1,000,000 token，创建任务或 PATCH `token_limit` 可调整。`used_tokens` 来自回执，`reserved_tokens` 是在途预留，`estimated_tokens` 是中断或重启后缺少完整回执的保守用量。达到限额后任务暂停。美元预算 `budget_usd` 可按需另设。代理按模型最大输入和请求的最大输出预留预算。余额无法覆盖下一次请求时，工作台显示这一笔请求需要的额度。可单独追加所缺的 token 或美元；若在途预留结算后余额已足，点击 Resume 即可继续。上游 429 会返回 MODEL_RATE_LIMITED 和经过校验的 Retry-After，保留本地额度。回执缺失时，代理保留预留费用并写入 `billing.estimated` 事件。提供商回执超过预留时，代理暂停任务并另存原始申报的纳美元金额，供对账。供应商计价变化需要同步更新宿主机费率。
 
 ### 网络
 
@@ -43,7 +43,7 @@ export SBOX_ADMIN_TOKEN="$(cat state/admin-token)"
 
 ## 复验
 
-PVE 部署的 16 项门槛、真实模型 token 限额和当前发布阻断见[阶段验收报告](verification/STAGE-2.md)。
+最新版本的 16 项实测和剩余瓶颈见[本轮验收](verification/STAGE-3.md)。上轮 8 vCPU PVE 机器的读数与真实免费模型账单保存在[PVE 验收](verification/STAGE-2.md)。
 
 ```bash
 npm --prefix web exec -- playwright install chromium

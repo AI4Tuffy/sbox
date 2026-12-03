@@ -147,19 +147,22 @@ verified_download() {
 }
 
 make_slice() {
-    local name=$1 cpus=$2
+    local name=$1 cpus=$2 profile=$3 protections
+    protections=$(sed -n '/^CPUWeight=/p; /^MemoryLow=/p' "$repo/deploy/$profile")
     sudo -n tee "/run/systemd/system/$name" >/dev/null <<EOF_SLICE
 [Slice]
 CPUAccounting=yes
 MemoryAccounting=yes
 TasksAccounting=yes
 AllowedCPUs=$cpus
+$protections
 EOF_SLICE
     sudo -n systemctl daemon-reload
     sudo -n systemctl start "$name"
     local cgroup
     cgroup=$(sudo -n systemctl show -p ControlGroup --value "$name")
     [[ $cgroup == "/$name" ]] || { printf 'Unexpected cgroup for %s: %s\n' "$name" "$cgroup" >&2; return 1; }
+    sudo -n systemctl show -p CPUWeight -p MemoryLow -p CPUQuotaPerSecUSec "$name"
     printf '+cpu +memory +pids\n' | sudo -n tee "/sys/fs/cgroup$cgroup/cgroup.subtree_control" >/dev/null
 }
 
@@ -368,21 +371,6 @@ run_hosted_gate() {
     esac
 }
 
-prepare_iperf3() {
-    local work=$1 source="$1/iperf-3.22.1"
-    verified_download 'https://downloads.es.net/pub/iperf/iperf-3.22.1.tar.gz' \
-        "$work/iperf3.tar.gz" de018b5252e2a7068c89fac8b35a295d83334f2b7814aa9532a2a8107b04a4a9 || return 1
-    tar -xzf "$work/iperf3.tar.gz" -C "$work" || return 1
-    # Upstream's 65507-byte maximum batches >1000 of our 64-byte
-    # datagrams. Limit one system call to 64 segments for Linux UDP_SEGMENT.
-    grep -qx '#define GSO_BF_MAX_SIZE MAX_UDP_BLOCKSIZE' "$source/src/iperf.h" || return 1
-    sed -i 's/^#define GSO_BF_MAX_SIZE MAX_UDP_BLOCKSIZE$/#define GSO_BF_MAX_SIZE 4096/' "$source/src/iperf.h" || return 1
-    (cd -- "$source" && ./configure --disable-shared --without-openssl && make -j"$(nproc)") || return 1
-    install -m 0755 "$source/src/iperf3" "$work/bin/iperf3" || return 1
-    "$work/bin/iperf3" --version || return 1
-    rm -rf -- "$source" "$work/iperf3.tar.gz"
-}
-
 prepare_iperf() {
     local work=$1 source="$1/iperf-2.2.2"
     verified_download 'https://downloads.sourceforge.net/project/iperf2/iperf-2.2.2.tar.gz' \
@@ -425,7 +413,7 @@ run_workloads() {
             unavailable=true
         else
             if [[ $label == loaded-api ]]; then
-                if prepare_iperf3 "$stage" |& tee "$evidence/iperf3-build.log"; then
+                if "$repo/deploy/build-qualification-iperf.sh" "$stage/bin/iperf3" |& tee "$evidence/iperf3-build.log"; then
                     traffic_tool="$stage/bin/iperf3"
                     gsro=1
                 elif prepare_iperf "$stage" |& tee "$evidence/iperf-build.log"; then
@@ -550,9 +538,9 @@ full() {
     cpus=$(python3 -c 'import os; print(*sorted(os.sched_getaffinity(0)))')
     if [[ $cpus != *' '* ]]; then printf 'UNAVAILABLE two eligible cores are required\n' >&2; exit 2; fi
     printf 'Hosted CPU assignments: control=%s, compute=%s\n' "${cpus%% *}" "${cpus#* }"
-    make_slice "$agent_slice" "${cpus%% *}"
-    make_slice "$target_slice" "${cpus#* }"
-    runtime=(SBOX_CHV_DEMAND_PAGING=1 "SBOX_HARDWARE_DIR=$mounts/data" "SBOX_ROOTFS=$mounts/root" "SBOX_AGENT_ROOTFS=$mounts/agent"
+    make_slice "$agent_slice" "${cpus%% *}" sbox-control.slice
+    make_slice "$target_slice" "${cpus#* }" sbox-targets.slice
+    runtime=("SBOX_HARDWARE_DIR=$mounts/data" "SBOX_ROOTFS=$mounts/root" "SBOX_AGENT_ROOTFS=$mounts/agent"
         "SBOX_GUEST=$guest" "SBOX_SBX=$sbx" "SBOX_BASE_IMAGE=$stage/base.erofs"
         "SBOX_TARGETS_CGROUP=/sys/fs/cgroup/$target_slice" "SBOX_AGENT_CGROUP=/sys/fs/cgroup/$agent_slice"
         "SBOX_CLOUD_HYPERVISOR=$stage/bin/cloud-hypervisor" "SBOX_VIRTIOFSD=$stage/bin/virtiofsd"

@@ -24,8 +24,23 @@ export async function serveFixture(dist) {
   let loadNumber = 0
   let rejectStream = false
   let bytePaging = false
+  const batchSockets = new WeakMap()
+  function flushSocket(socket, batch) {
+    if (!batch.text.length) return
+    if (socket.readyState === 1) socket.send(batch.text.length === 1 ? batch.text[0] : '[' + batch.text.join(',') + ']')
+    batch.text.length = 0
+    batch.bytes = 0
+  }
   const send = (socket, value) => {
-    if (socket.readyState === 1) socket.send(JSON.stringify(value))
+    if (socket.readyState !== 1) return
+    const text = JSON.stringify(value)
+    const batch = batchSockets.get(socket)
+    if (!batch) { socket.send(text); return }
+    const size = Buffer.byteLength(text)
+    if (batch.text.length === 128 || (batch.bytes && batch.bytes + size > 512 * 1024)) flushSocket(socket, batch)
+    if (!batch.text.length) queueMicrotask(() => flushSocket(socket, batch))
+    batch.text.push(text)
+    batch.bytes += size
   }
   const event = (kind, data) => {
     const envelope = { seq: ++sequence, task_id: task.id, kind, at: new Date().toISOString(), data }
@@ -168,6 +183,7 @@ export async function serveFixture(dist) {
     if (url.pathname === `/api/v1/tasks/${task.id}/stream`) {
       if (rejectStream) { rejectStream = false; socket.destroy(); return }
       stream.handleUpgrade(request, socket, head, (channel) => {
+        if (url.searchParams.get('format') === 'batch-v1') batchSockets.set(channel, { text: [], bytes: 0 })
         sockets.add(channel)
         channel.once('close', (_code, reason) => {
           sockets.delete(channel)
