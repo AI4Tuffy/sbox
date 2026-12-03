@@ -57,6 +57,21 @@ const Markdown = memo(function Markdown({ text, live }: { text: string; live: bo
     }
     // A live fenced code block stays plain until its closing fence arrives.
     const tokens = markdown.lexer(tail)
+    // Preserve Marked's tokenization. A literal paragraph can update the
+    // existing DOM text node directly, without reparsing an HTML fragment
+    // or replacing every glyph node on each streamed word.
+    const paragraphs: string[] = []
+    let literal = true
+    for (const token of tokens) {
+      if (token.type === 'space') continue
+      if (token.type !== 'paragraph' || token.text.includes('&') ||
+          !token.tokens?.every((part) => part.type === 'text' && !('tokens' in part) && part.text === part.raw)) {
+        literal = false
+        break
+      }
+      paragraphs.push(token.text)
+    }
+    if (literal) return { parts: cache.parts, paragraphs }
     const last = tokens.at(-1)
     if (last?.type === 'code' && /^\s*[`~]{3}/.test(last.raw) && !/[\r\n]\s*[`~]{3,}\s*$/.test(last.raw)) {
       const plain = last.text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
@@ -64,7 +79,9 @@ const Markdown = memo(function Markdown({ text, live }: { text: string; live: bo
     }
     return { parts: cache.parts, tail: safeHtml(markdown.parser(tokens)) }
   }, [text, live])
-  return <div className="markdown">{parsed.parts.map((html, index) => <HtmlPart key={index} html={html} />)}<HtmlPart key="tail" html={parsed.tail} /></div>
+  return <div className="markdown">{parsed.parts.map((html, index) => <HtmlPart key={index} html={html} />)}{parsed.paragraphs
+    ? <div className="markdown-part">{parsed.paragraphs.map((text, index) => <p key={index}>{text}</p>)}</div>
+    : <HtmlPart key="tail" html={parsed.tail} />}</div>
 })
 
 const logPageBytes = 8192

@@ -69,7 +69,8 @@ func setting(key, fallback string) string {
 }
 
 type NodeSpec struct {
-	traceBoot bool // qualification-only boot outside the timed distribution
+	// Qualification-only diagnostics outside the timed distribution.
+	traceBoot, traceInitcalls bool
 	// NetworkSlot fixes the address to the node ordinal when a topology boots in parallel.
 	// Zero selects the next unused slot for standalone runtime callers.
 	NetworkSlot                             int
@@ -355,7 +356,7 @@ func groupPIDs(group string) ([]string, error) {
 
 func (m *Manager) Start(ctx context.Context, spec NodeSpec) (*Node, error) {
 	var started time.Time
-	if spec.traceBoot {
+	if spec.traceBoot || spec.traceInitcalls {
 		started = time.Now()
 	}
 	if spec.NetworkSlot != 0 && (spec.NetworkSlot < 2 || spec.NetworkSlot >= 255) {
@@ -408,7 +409,7 @@ func (m *Manager) Start(ctx context.Context, spec NodeSpec) (*Node, error) {
 		defer stopCancel()
 		stopErr := n.Stop(stop)
 		if tail := n.Diagnostics(); len(tail) > 0 {
-			if spec.traceBoot {
+			if spec.traceBoot || spec.traceInitcalls {
 				tail = slices.DeleteFunc(tail, func(line string) bool { return strings.Contains(line, "Kernel Offset:") })
 			}
 			tail = tail[max(0, len(tail)-8):]

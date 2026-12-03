@@ -25,10 +25,31 @@ pub fn uptime_us() -> u64 {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } == 0 {
+    // The kernel clock is authoritative while early boot may still switch
+    // clock sources. Avoid the userspace fast path for these two samples.
+    if unsafe { libc::syscall(libc::SYS_clock_gettime, libc::CLOCK_BOOTTIME, &mut ts) } == 0 {
         ts.tv_sec as u64 * 1_000_000 + ts.tv_nsec as u64 / 1_000
     } else {
         0
+    }
+}
+
+pub fn progress(line: &[u8]) {
+    let fd = unsafe {
+        libc::open(
+            c"/dev/ttyS0".as_ptr(),
+            libc::O_WRONLY | libc::O_NOCTTY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    unsafe {
+        libc::write(
+            if fd < 0 { libc::STDERR_FILENO } else { fd },
+            line.as_ptr().cast(),
+            line.len(),
+        );
+        if fd >= 0 {
+            libc::close(fd);
+        }
     }
 }
 
@@ -52,17 +73,26 @@ fn initcall(record: &[u8]) -> Option<(&str, u64)> {
 }
 
 fn collect(serial: &mut File, start: u64, ready: u64) -> io::Result<()> {
-    writeln!(serial, "SBOX profile guest PID1={start} us, mounts/network/listener ready={ready} us")?;
+    writeln!(
+        serial,
+        "SBOX profile guest PID1={start} us, mounts/network/listener ready={ready} us"
+    )?;
     if cfg!(target_arch = "x86_64") {
         // The x86 decompressor sets KASLR_FLAG in the boot header's loadflags byte.
         let mut flags = [0];
         match File::open("/sys/kernel/boot_params/data")
             .and_then(|params| params.read_exact_at(&mut flags, 0x211))
         {
-            Ok(()) => writeln!(serial, "SBOX profile kernel KASLR enabled={}", flags[0] & 2 != 0)?,
+            Ok(()) => writeln!(
+                serial,
+                "SBOX profile kernel KASLR enabled={}",
+                flags[0] & 2 != 0
+            )?,
             Err(error) => writeln!(serial, "SBOX profile kernel KASLR unavailable: {error}")?,
         }
-        if let Ok(status) = std::fs::read_to_string("/sys/devices/system/cpu/vulnerabilities/spec_rstack_overflow") {
+        if let Ok(status) =
+            std::fs::read_to_string("/sys/devices/system/cpu/vulnerabilities/spec_rstack_overflow")
+        {
             writeln!(serial, "SBOX profile kernel SRSO {}", status.trim())?;
         }
     }

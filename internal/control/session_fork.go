@@ -155,7 +155,7 @@ func persistPiFork(ctx context.Context, dir *os.Root, checkpoint, source, leaf, 
 	}
 	defer archive.Close()
 	cwd, branch, err := indexPiArchiveFork(ctx, archive, leaf)
-	if errors.Is(err, errPiForkFormat) {
+	if errors.Is(err, errPiForkFormat) || errors.Is(err, bufio.ErrTooLong) {
 		return false, nil
 	}
 	if err != nil {

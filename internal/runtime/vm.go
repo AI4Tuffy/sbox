@@ -84,7 +84,7 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 	n.vm = vm
 	n.diagnostics.onPanic = func() {
 		failure := errors.New("guest kernel panicked")
-		if n.spec.traceBoot {
+		if n.spec.traceBoot || n.spec.traceInitcalls {
 			n.failAfterSerialDrain(failure, 30*time.Millisecond)
 			return
 		}
@@ -125,8 +125,11 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 		}
 	}
 	cmdline := "console=ttyS0 quiet devtmpfs.mount=0 root=/dev/pmem0 rootfstype=erofs rootflags=dax=always rootwait ro init=/sbin/sbox-guest panic=-1 pci=realloc"
-	if n.spec.traceBoot {
-		cmdline += " initcall_debug loglevel=5 printk.time=1 sbox.trace=1"
+	if n.spec.traceBoot || n.spec.traceInitcalls {
+		cmdline += " loglevel=5 printk.time=1"
+	}
+	if n.spec.traceInitcalls {
+		cmdline += " initcall_debug"
 	}
 	if n.network != nil {
 		networkArgs, err := guestNetworkArgs(c.BaseImage, n.network.addr)
@@ -134,6 +137,11 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 			return err
 		}
 		cmdline += networkArgs + " sbox.proxyport=" + n.network.port()
+	}
+	if n.spec.traceBoot {
+		// Linux passes arguments after -- directly to init so the guest can
+		// report its entry before it mounts /proc and reads the command line.
+		cmdline += " -- --boot-profile"
 	}
 	var cmd *exec.Cmd
 	if n.spec.Level == "L2" {

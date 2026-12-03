@@ -283,6 +283,15 @@ func TestRealPiCompletedTurnMatchesArchivedLeaf(t *testing.T) {
 			if err := dir.RemoveAll(stage); err != nil {
 				t.Fatal(err)
 			}
+			const legacy = "migration.jsonl"
+			legacyBytes := bytes.Replace(originalBytes, []byte(`"version":3`), []byte(`"version":2`), 1)
+			if bytes.Equal(legacyBytes, originalBytes) {
+				t.Fatal("installed Pi did not create the expected v3 archive")
+			}
+			if err := os.WriteFile(filepath.Join(archivedDir, legacy), legacyBytes, 0600); err != nil {
+				t.Fatal(err)
+			}
+			assertRealPiMigratesArchive(t, ctx, s, dir, checkpoint, legacy, archive, event.CheckpointTimestamp)
 			if err := s.Switch(ctx, path); err != nil {
 				t.Fatal(err)
 			}
@@ -397,4 +406,50 @@ func assertPiForkEquivalent(t *testing.T, root *os.Root, native, direct, source 
 		newHeader.Version != oldHeader.Version || newHeader.Cwd != oldHeader.Cwd || newHeader.ParentSession != source || !bytes.Equal(bodies[direct], bodies[native]) {
 		t.Fatalf("direct fork differs from native Pi lineage or entries: direct=%+v native=%+v", newHeader, oldHeader)
 	}
+}
+
+func assertRealPiMigratesArchive(t *testing.T, ctx context.Context, s *agent.Session, dir *os.Root, checkpoint, legacy, leaf string, timestamp int64) {
+	t.Helper()
+	stage, final := rt.RestoredSessionPaths("abcdef1234567890abcdef13")
+	if fast, err := persistPiFork(ctx, dir, checkpoint, sessionPrefix+legacy, leaf, final); err != nil || fast {
+		t.Fatalf("v2 Pi archive did not select native migration: %t %v", fast, err)
+	}
+	staged, err := stageSession(dir, stage, checkpoint, sessionPrefix+legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Switch(ctx, filepath.Join(dir.Name(), staged)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Clone(ctx); err != nil {
+		t.Fatal(err)
+	}
+	native, err := s.SessionPath(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := publishSession(dir, stage, sessionPrefix+stage+"/"+filepath.Base(native), final); err != nil {
+		t.Fatal(err)
+	}
+	defer dir.RemoveAll(stage)
+	if err := s.Switch(ctx, filepath.Join(dir.Name(), final)); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := sessionLeaf(filepath.Dir(dir.Name()), sessionPrefix+final, timestamp); err != nil || got != leaf {
+		t.Fatalf("real Pi migration lost the archived leaf: %s %v", got, err)
+	}
+	migrated, err := dir.ReadFile(final)
+	if err != nil {
+		t.Fatal(err)
+	}
+	line, _, _ := bytes.Cut(migrated, []byte{'\n'})
+	var header piForkHeader
+	if err := json.Unmarshal(line, &header); err != nil || header.Version != piForkVersion {
+		t.Fatalf("real Pi did not publish a v3 fork: %+v %v", header, err)
+	}
+	archived, err := os.ReadFile(filepath.Join(checkpoint, "sessions", legacy))
+	if err != nil || !bytes.Contains(archived, []byte(`"version":2`)) {
+		t.Fatalf("Pi migration modified the immutable source: %v", err)
+	}
+	t.Log("real Pi opened a migrated v2 archive as an independent v3 session")
 }

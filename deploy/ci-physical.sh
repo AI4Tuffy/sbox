@@ -572,7 +572,7 @@ full() {
                 record_status 'Shared DAX image' "UNAVAILABLE (fixture status $dax_status)"
                 unavailable=true
             fi
-            run_suite VM '^(TestPhysical|TestPhysicalL2RAMFormats|TestPhysicalVirtiofsWorkspace|TestPhysicalCredentialCanary)$/^(L2|L3|DAX|L3RuntimeImage)$' \
+            run_suite VM '^(TestPhysical|TestPhysicalQuiescedFS|TestPhysicalL2RAMFormats|TestPhysicalVirtiofsWorkspace|TestPhysicalCredentialCanary)$/^(L2|L3|DAX|L3RuntimeImage)$' \
                 "${dax_env[@]}" "${compression_env[@]}" SBOX_HARDWARE_EXPECT_KASLR=true "SBOX_HARDWARE_L2_PVH_ELF=$stage/vmlinux"
         elif (( vm_status == 2 )); then
             record_status VM 'UNAVAILABLE (kernel provisioning prerequisites)'

@@ -268,9 +268,10 @@ func physicalColdStarts(t *testing.T, m *Manager, spec NodeSpec) []time.Duration
 	return samples
 }
 
-func physicalBootPhases(t *testing.T, m *Manager, spec NodeSpec, expectedKASLR string) {
+func physicalBootPhases(t *testing.T, m *Manager, spec NodeSpec, expectedKASLR string, traceInitcalls bool) {
 	t.Helper()
 	spec.traceBoot = true
+	spec.traceInitcalls = traceInitcalls
 	node, _ := startPhysical(t, m, spec)
 	deadline := time.Now().Add(500 * time.Millisecond)
 	var lines []string
@@ -294,7 +295,7 @@ func physicalBootPhases(t *testing.T, m *Manager, spec NodeSpec, expectedKASLR s
 			kaslr = value
 		}
 	}
-	if !guest || !initcall || !complete || (kaslr != "true" && kaslr != "false") {
+	if !guest || (traceInitcalls && !initcall) || !complete || (kaslr != "true" && kaslr != "false") {
 		t.Fatalf("incomplete guest boot profile (PID 1=%t, initcalls=%t, complete=%t, KASLR=%q)", guest, initcall, complete, kaslr)
 	}
 	if expectedKASLR != "" && kaslr != expectedKASLR {
@@ -366,7 +367,7 @@ func comparePhysicalL2Compression(t *testing.T, gzip *Manager, gzipSpec NodeSpec
 			} else if peak := slices.Max(v.pss); peak > 45_000_000 {
 				t.Errorf("L2 %s peak idle VMM and filesystem PSS=%d bytes exceeds limit=45000000", v.name, peak)
 			}
-			physicalBootPhases(t, v.m, v.spec, "true")
+			physicalBootPhases(t, v.m, v.spec, "true", true)
 		})
 	}
 }
@@ -374,8 +375,18 @@ func comparePhysicalL2Compression(t *testing.T, gzip *Manager, gzipSpec NodeSpec
 func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
 	spec := physicalSpec(t, stage, "L2", "cold")
 	measured(t, "L2 cold heartbeat", physicalColdStarts(t, m, spec), 200*time.Millisecond)
+	expectedKASLR := setting("SBOX_HARDWARE_EXPECT_KASLR", "true")
+	t.Run("KernelInitcallsOnly", func(t *testing.T) {
+		kernelOnly := spec
+		kernelOnly.traceInitcalls = true
+		node, _ := startPhysical(t, m, kernelOnly)
+		physicalKernelProtection(t, node, expectedKASLR)
+	})
+	t.Run("GuestPhasesOnly", func(t *testing.T) {
+		physicalBootPhases(t, m, spec, expectedKASLR, false)
+	})
 	t.Run("BootPhases", func(t *testing.T) {
-		physicalBootPhases(t, m, spec, setting("SBOX_HARDWARE_EXPECT_KASLR", "true"))
+		physicalBootPhases(t, m, spec, expectedKASLR, true)
 	})
 	if legacy := os.Getenv("SBOX_HARDWARE_L2_PVH_ELF"); legacy != "" {
 		t.Run("PVHComparison", func(t *testing.T) {
@@ -388,7 +399,7 @@ func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
 			node, _ := startPhysical(t, comparison, pvh)
 			t.Run("KernelProtection", func(t *testing.T) { physicalKernelProtection(t, node, "false") })
 			stopPhysical(t, node)
-			physicalBootPhases(t, comparison, pvh, "false")
+			physicalBootPhases(t, comparison, pvh, "false", true)
 		})
 	}
 	if alternate := os.Getenv("SBOX_HARDWARE_L2_LZ4"); alternate != "" {
@@ -408,7 +419,7 @@ func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
 		}
 	})
 	t.Run("KernelProtection", func(t *testing.T) {
-		physicalKernelProtection(t, n, setting("SBOX_HARDWARE_EXPECT_KASLR", "true"))
+		physicalKernelProtection(t, n, expectedKASLR)
 	})
 	if r := execPhysical(t, n, "initial", "/bin/sh", "-c", "printf snapshot > checkpoint.txt && printf :ram-snapshot > /tmp/ram-marker"); r.ExitCode != 0 {
 		t.Fatal(r)
