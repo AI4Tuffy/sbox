@@ -301,8 +301,8 @@ prepare_pi() {
     cp -- "$work/pi/package-lock.json" "$evidence/pi-package-lock.json" || return 1
     sudo -n install -d -m 0755 "$source/usr/local/bin" "$source/opt/sbox-qualification-pi" || return 1
     sudo -n install -m 0755 "$node" "$source/usr/local/bin/node" || return 1
-    sudo -n cp -a -- "$work/pi/node_modules/." "$source/opt/sbox-qualification-pi/" || return 1
-    sudo -n ln -s /opt/sbox-qualification-pi/@mariozechner/pi-coding-agent/dist/cli.js "$source/usr/local/bin/pi" || return 1
+    sudo -n cp -a -- "$work/pi/node_modules" "$source/opt/sbox-qualification-pi/" || return 1
+    sudo -n ln -s /opt/sbox-qualification-pi/node_modules/@mariozechner/pi-coding-agent/dist/cli.js "$source/usr/local/bin/pi" || return 1
     sudo -n chroot "$source" /usr/local/bin/node --version || return 1
     sudo -n chroot "$source" /usr/local/bin/pi --version || return 1
     rm -rf -- "$work/pi"
