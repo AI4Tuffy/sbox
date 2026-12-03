@@ -44,7 +44,8 @@ func TestCloudCascade(t *testing.T) {
 	cfg.StateDir = filepath.Join(root, "runtime")
 	core := New(db, rt.New(cfg), root, "cloud-test-administrator", proxy.Config{})
 	defer core.Close()
-	task, err := core.create(createInput{Name: "cloud-fixture", Nodes: []nodeInput{{Name: "worker", Level: "L1"}}})
+	tokenLimit := int64(3_000_000)
+	task, err := core.create(createInput{Name: "cloud-fixture", TokenLimit: &tokenLimit, Nodes: []nodeInput{{Name: "worker", Level: "L1"}}})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -2,6 +2,7 @@
 """Check the installed Claude Code stream-json control channel without a model call."""
 import json
 import os
+import pwd
 import select
 import shutil
 import subprocess
@@ -13,12 +14,17 @@ if not binary:
     print("UNAVAILABLE Claude stream-json executable")
     raise SystemExit(2)
 with tempfile.TemporaryDirectory() as root:
+    identity = {}
+    if os.geteuid() == 0:
+        account = pwd.getpwnam("nobody")
+        os.chown(root, account.pw_uid, account.pw_gid)
+        identity = {"user": account.pw_uid, "group": account.pw_gid, "extra_groups": []}
     env = {"PATH":os.environ["PATH"], "HOME":root, "CLAUDE_CONFIG_DIR":root, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC":"1",
            "ANTHROPIC_BASE_URL":"http://127.0.0.1:1", "ANTHROPIC_API_KEY":"fixture-not-a-provider-key"}
-    version = subprocess.check_output([binary,"--version"],env=env,text=True,stderr=subprocess.STDOUT).strip()
+    version = subprocess.check_output([binary,"--version"],cwd=root,env=env,text=True,stderr=subprocess.STDOUT,**identity).strip()
     p = subprocess.Popen([binary,"-p","--input-format","stream-json","--output-format","stream-json","--verbose",
                           "--include-partial-messages","--permission-mode","bypassPermissions","--tools",""],
-                         cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+                         cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0, **identity)
     try:
         for op in ("initialize","interrupt"):
             req = {"type":"control_request","request_id":op,"request":{"subtype":op}}

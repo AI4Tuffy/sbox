@@ -11,6 +11,50 @@ import (
 	"testing"
 )
 
+func TestExplicitFreeTariff(t *testing.T) {
+	up := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"usage":{"prompt_tokens":17,"completion_tokens":3}}`)
+	}))
+	defer up.Close()
+	db, err := state.Open(filepath.Join(t.TempDir(), "billing"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Create(state.Task{ID: "free", TokenLimit: 42, State: "RUNNING"}); err != nil {
+		t.Fatal(err)
+	}
+	pauses := 0
+	h := Handler{Store: db, Task: "free", Token: "fixture", Config: Config{Origin: up.URL, Key: "key", Tariff: Tariff{Model: "free", MaxInput: 17}}, Client: up.Client(), Pause: func() { pauses++ }}
+	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"free","max_tokens":5}`))
+	req.Header.Set("Authorization", "Bearer fixture")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	task, err := db.Get("free")
+	if err != nil || w.Code != 200 || task.Held != 0 || task.Spent != 0 || task.UsedTokens != 20 || task.HeldTokens != 0 {
+		t.Fatal(err, w.Code, task)
+	}
+	h.Config.Tariff.Input = -1
+	if h.Config.Check() == nil {
+		t.Fatal("missing price was accepted")
+	}
+	h.Config.Tariff.Output, h.Config.Tariff.Cached, h.Config.Tariff.CacheWrite = -1, -1, -1
+	for _, want := range []int{200, 429} {
+		req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"free","max_tokens":5}`))
+		req.Header.Set("Authorization", "Bearer fixture")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != want {
+			t.Fatalf("unpriced request returned %d, want %d", w.Code, want)
+		}
+	}
+	task, err = db.Get("free")
+	if err != nil || task.UsedTokens != 40 || task.HeldTokens != 0 || task.EstimatedTokens != 0 || pauses != 1 {
+		t.Fatal(err, task, pauses)
+	}
+	t.Logf("limit=%d confirmed=%d reserved=%d next_http=429 pauses=%d", task.TokenLimit, task.UsedTokens, task.HeldTokens, pauses)
+}
+
 func TestStreamBudgetPrefixAndCredentialBoundary(t *testing.T) {
 	const raw = "{ \"model\":\"fixture\", \"max_tokens\":1, \"stream\":true, \"messages\":[{\"role\":\"user\",\"content\":\"α\\u2028z\"}] }"
 	calls := 0

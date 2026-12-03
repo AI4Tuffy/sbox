@@ -82,9 +82,10 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 			return err
 		}
 		n.transport = dialVSock(cid)
+		const ramMiB = 256
 		args := []string{"-no-user-config", "-nodefaults", "-display", "none", "-no-reboot", "-nic", "none",
 			"-machine", "q35,accel=kvm,memory-backend=ram", "-cpu", "host", "-smp", "1",
-			"-object", "memory-backend-memfd,id=ram,size=128M,share=on",
+			"-object", fmt.Sprintf("memory-backend-memfd,id=ram,size=%dM,share=on", ramMiB),
 			"-kernel", kernel, "-append", cmdline, "-serial", "stdio",
 			"-qmp", "unix:" + vm.socket + ",server=on,wait=off",
 			"-chardev", "socket,id=workspace,path=" + vm.fsSocket,
@@ -94,7 +95,7 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 		if c.L3Debug {
 			args = append(args, "-gdb", "unix:"+filepath.Join(n.dir, "gdb.sock")+",server=on,wait=off")
 		}
-		maxMemory := int64(128 << 20)
+		maxMemory := int64(ramMiB << 20)
 		slots := 0
 		for i, image := range []string{c.BaseImage, c.RuntimesImage} {
 			if image == "" {
@@ -113,7 +114,7 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 			args = append(args, "-object", fmt.Sprintf("memory-backend-file,id=%s,mem-path=%s,size=%d,share=on,readonly=on,rom=on", id, image, info.Size()),
 				"-device", "virtio-pmem-pci,memdev="+id)
 		}
-		args = append(args, "-m", fmt.Sprintf("128M,slots=%d,maxmem=%dM", slots, maxMemory>>20))
+		args = append(args, "-m", fmt.Sprintf("%dM,slots=%d,maxmem=%dM", ramMiB, slots, maxMemory>>20))
 		if n.network != nil {
 			args = append(args, "-netdev", "tap,id=lab,ifname="+n.network.dev+",script=no,downscript=no", "-device", "virtio-net-pci,netdev=lab,mac="+n.network.mac)
 			args = append([]string{"netns", "exec", n.network.task.ns, c.QEMU}, args...)

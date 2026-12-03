@@ -96,11 +96,12 @@ type nodeInput struct {
 type createInput struct {
 	Name, Engine, Network string
 	Budget                *float64 `json:"budget_usd"`
+	TokenLimit            *int64   `json:"token_limit"`
 	Nodes                 []nodeInput
 }
 
 func (c *Core) create(in createInput) (state.Task, error) {
-	t := state.Task{ID: state.ID(), Name: strings.TrimSpace(in.Name), Engine: in.Engine, Network: in.Network, Budget: 2, State: "IDLE"}
+	t := state.Task{ID: state.ID(), Name: strings.TrimSpace(in.Name), Engine: in.Engine, Network: in.Network, TokenLimit: state.DefaultTokenLimit, State: "IDLE"}
 	if t.Engine == "" {
 		t.Engine = "pi"
 	}
@@ -110,7 +111,13 @@ func (c *Core) create(in createInput) (state.Task, error) {
 	if in.Budget != nil {
 		t.Budget = *in.Budget
 	}
-	if t.Name == "" || len(t.Name) > 120 || !validConfig(t.Engine, t.Network) || t.Budget <= 0 || t.Budget > 1e6 || len(in.Nodes) > 64 {
+	if in.TokenLimit != nil {
+		t.TokenLimit = *in.TokenLimit
+	}
+	if t.Budget > 0 && c.Proxy.Tariff.Unpriced() {
+		return t, invalid("USD budget requires configured prices; use token_limit for this model")
+	}
+	if t.Name == "" || len(t.Name) > 120 || !validConfig(t.Engine, t.Network) || t.TokenLimit < 1 || t.TokenLimit > state.MaxTokenLimit || t.Budget < 0 || t.Budget > 1e6 || len(in.Nodes) > 64 {
 		return t, invalid("invalid task configuration")
 	}
 	if len(in.Nodes) == 0 {
@@ -324,7 +331,7 @@ func (c *Core) start(ctx context.Context, t state.Task, b *live) error {
 		if err != nil {
 			return err
 		}
-		if err = os.WriteFile(filepath.Join(dir, "models.json"), encoded, 0444); err != nil {
+		if err = writeAgentInput(filepath.Join(dir, "models.json"), encoded); err != nil {
 			return err
 		}
 	}
@@ -353,8 +360,16 @@ func (c *Core) instructions(t state.Task) error {
 	for _, n := range t.Nodes {
 		nodes = append(nodes, n.Name+" ("+n.Level+")")
 	}
-	body := fmt.Sprintf("# SBOX task\n\nNodes: %s\nNetwork: %s\nRuntime layers: /opt/runtimes\nBudget: $%.2f of $%.2f spent at launch. For current values run sbx status.\nRun target commands with sbx exec NODE -- PROGRAM [ARGS...].\n", strings.Join(nodes, ", "), t.Network, t.Spent, t.Budget)
-	return os.WriteFile(filepath.Join(dir, "instructions.md"), []byte(body), 0444)
+	body := fmt.Sprintf("# SBOX task\n\nNodes: %s\nNetwork: %s\nRuntime layers: /opt/runtimes\nToken quota: %d of %d accounted at launch. For current values run sbx status.\nRun target commands with sbx exec NODE -- PROGRAM [ARGS...].\n", strings.Join(nodes, ", "), t.Network, t.AccountedTokens(), t.TokenLimit)
+	return writeAgentInput(filepath.Join(dir, "instructions.md"), []byte(body))
+}
+
+func writeAgentInput(path string, data []byte) error {
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		return err
+	}
+	// The agent reads the bind mount with its mapped UID under the service's 0077 umask.
+	return os.Chmod(path, 0444)
 }
 func (c *Core) watchNode(id, name string, b *live, n *rt.Node) {
 	select {
@@ -514,7 +529,7 @@ func (c *Core) message(ctx context.Context, id, kind, msg string) error {
 		b.mu.Unlock()
 		return conflict("task is paused or interrupting")
 	}
-	if t.Spent >= t.Budget {
+	if t.Exhausted() {
 		b.mu.Unlock()
 		return state.ErrBudget
 	}

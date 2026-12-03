@@ -17,6 +17,7 @@ env = {**os.environ, "SBOX_ADMIN_TOKEN": token}
 env.pop("SBOX_MODEL_KEY", None)
 with tempfile.TemporaryDirectory() as folder:
     data = Path(folder) / "state"
+    env["SBOX_RUNTIME_STATE"] = str(Path(folder) / "runtime")
     p = subprocess.Popen([ROOT / "bin/sboxd", "-data", data, "-listen", "127.0.0.1:0"],
                          stderr=subprocess.PIPE, text=True, env=env)
     try:

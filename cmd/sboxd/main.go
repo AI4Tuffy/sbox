@@ -26,10 +26,10 @@ import (
 func price(key string) int64 {
 	s := os.Getenv("SBOX_" + key)
 	if s == "" {
-		return 0
+		return -1
 	}
 	n, e := strconv.ParseInt(s, 10, 64)
-	if e != nil {
+	if e != nil || n < 0 {
 		log.Fatalf("invalid SBOX_%s", key)
 	}
 	return n

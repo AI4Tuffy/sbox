@@ -381,6 +381,7 @@ func (c *Core) patch(w http.ResponseWriter, r *http.Request, t state.Task) (resu
 	var in struct {
 		Engine, Network *string
 		Budget          *float64 `json:"budget_usd"`
+		TokenLimit      *int64   `json:"token_limit"`
 	}
 	if e := body(w, r, &in); e != nil {
 		return e
@@ -402,7 +403,10 @@ func (c *Core) patch(w http.ResponseWriter, r *http.Request, t state.Task) (resu
 	if !validConfig(engine, network) {
 		return invalid("unknown engine or network policy")
 	}
-	if in.Budget != nil && (*in.Budget <= 0 || *in.Budget > 1e6 || *in.Budget < t.Spent+t.Held) {
+	if in.TokenLimit != nil && (*in.TokenLimit < 1 || *in.TokenLimit > state.MaxTokenLimit || *in.TokenLimit < t.AccountedTokens()+t.HeldTokens) {
+		return invalid("token limit below committed usage or outside range")
+	}
+	if in.Budget != nil && (*in.Budget < 0 || *in.Budget > 1e6 || (*in.Budget > 0 && (c.Proxy.Tariff.Unpriced() || *in.Budget < t.Spent+t.Held))) {
 		return invalid("budget below committed spending or outside range")
 	}
 	if engine != t.Engine {
@@ -447,14 +451,23 @@ func (c *Core) patch(w http.ResponseWriter, r *http.Request, t state.Task) (resu
 		}
 	}
 	return c.Store.Update(t.ID, "task.updated", func(v *state.Task) error {
+		replenished := false
+		if in.TokenLimit != nil {
+			if *in.TokenLimit < v.AccountedTokens()+v.HeldTokens {
+				return conflict("tokens already committed")
+			}
+			replenished = *in.TokenLimit > v.TokenLimit
+			v.TokenLimit = *in.TokenLimit
+		}
 		if in.Budget != nil {
-			if *in.Budget < v.Spent+v.Held {
+			if *in.Budget > 0 && *in.Budget < v.Spent+v.Held {
 				return conflict("budget is already committed")
 			}
-			if *in.Budget > v.Budget && v.State == "PAUSED" {
-				v.State = "IDLE"
-			}
+			replenished = replenished || *in.Budget > v.Budget || (*in.Budget == 0 && v.Budget > 0)
 			v.Budget = *in.Budget
+		}
+		if replenished && v.State == "PAUSED" && !v.Exhausted() {
+			v.State = "IDLE"
 		}
 		v.Engine = engine
 		v.Network = network

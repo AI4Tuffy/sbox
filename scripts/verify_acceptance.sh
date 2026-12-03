@@ -17,7 +17,7 @@ if [[ $mode != --physical ]]; then
     make build || exit 1
     run go test -race -count=1 ./...
     run go vet ./...
-    run go test -v -count=1 -run TestStreamBudgetPrefixAndCredentialBoundary ./internal/proxy
+    run go test -v -count=1 -run 'Test(ExplicitFreeTariff|StreamBudgetPrefixAndCredentialBoundary)$' ./internal/proxy
     for name in sboxd sbox-guest sbx sbox-mcp; do
         bytes=$(stat -c %s "bin/$name") || exit 1
         printf '%s %s bytes\n' "$name" "$bytes"
@@ -42,8 +42,12 @@ if [[ $mode != --physical ]]; then
 fi
 if [[ $mode != --portable ]]; then
     run deploy/verify-physical.sh
-    run scripts/verify-loaded-api.py
-    run scripts/verify-isolation-window.py
+    if [[ ${SBOX_QUALIFY_TASK_WORKLOADS:-0} == 1 ]]; then
+        run python3 scripts/verify-task-workloads.py
+    else
+        run scripts/verify-loaded-api.py
+        run scripts/verify-isolation-window.py
+    fi
 fi
 if ((failed)); then echo 'FAIL one or more gates'; exit 1; fi
 if ((unavailable)); then echo 'UNAVAILABLE one or more gates'; exit 2; fi

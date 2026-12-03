@@ -35,6 +35,7 @@ type link struct {
 	policy                 atomic.Value
 	gateway                *gateway
 	hasDev, hasPeer        bool
+	retiring               bool
 }
 
 func (l *link) port() string { return strconv.Itoa(8100 + l.slot) }
@@ -45,7 +46,7 @@ func networkReady() error {
 	if os.Geteuid() != 0 {
 		return unavailable("network namespaces require host root")
 	}
-	return checkTools("ip", "nft", "socat", "tc")
+	return checkTools("ip", "nft", "socat", "tc", "ss")
 }
 func policyValid(p string) bool {
 	return p == "offline" || p == "lab-mesh" || p == "pull-only" || p == "audited"
@@ -56,6 +57,14 @@ func ip(ctx context.Context, args ...string) error {
 }
 func (t *taskNetwork) in(ctx context.Context, args ...string) error {
 	return ip(ctx, append([]string{"-n", t.ns}, args...)...)
+}
+func ipBatch(ctx context.Context, ns, commands string) error {
+	cmd := exec.CommandContext(ctx, "ip", "-n", ns, "-batch", "-")
+	cmd.Stdin = strings.NewReader(commands)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("configure network namespace %s: %w: %s", ns, err, output)
+	}
+	return nil
 }
 func (t *taskNetwork) nft(ctx context.Context, rules string) error {
 	cmd := exec.CommandContext(ctx, "ip", "netns", "exec", t.ns, "nft", "-f", "-")
@@ -177,10 +186,8 @@ func (m *Manager) attachNetwork(ctx context.Context, n *Node) error {
 		if e := ip(ctx, "netns", "add", t.ns); e != nil {
 			return e
 		}
-		for _, args := range [][]string{{"link", "add", "br-lab", "type", "bridge"}, {"addr", "add", "10.82.0.1/24", "dev", "br-lab"}, {"link", "set", "br-lab", "up"}, {"link", "set", "lo", "up"}} {
-			if e := t.in(ctx, args...); e != nil {
-				return e
-			}
+		if e := ipBatch(ctx, t.ns, "link add br-lab type bridge\naddr add 10.82.0.1/24 dev br-lab\nlink set br-lab up\nlink set lo up\n"); e != nil {
+			return e
 		}
 		if e := t.nft(ctx, "add table bridge sbox\n"+t.rules()+`table inet sboxraw {
  chain raw { type filter hook prerouting priority raw; iifname "br-lab" notrack; }
@@ -200,10 +207,8 @@ func (m *Manager) attachNetwork(ctx context.Context, n *Node) error {
 		if e := t.in(ctx, "link", "add", l.dev, "type", "veth", "peer", "name", "eth0", "netns", l.peerNS); e != nil {
 			return e
 		}
-		for _, args := range [][]string{{"link", "set", "eth0", "address", l.mac}, {"addr", "add", l.addr + "/24", "dev", "eth0"}, {"link", "set", "eth0", "up"}, {"link", "set", "lo", "up"}} {
-			if e := ip(ctx, append([]string{"-n", l.peerNS}, args...)...); e != nil {
-				return e
-			}
+		if e := ipBatch(ctx, l.peerNS, fmt.Sprintf("link set eth0 address %s up\naddr add %s/24 dev eth0\nlink set lo up\n", l.mac, l.addr)); e != nil {
+			return e
 		}
 	} else {
 		l.hasDev = true
@@ -214,8 +219,10 @@ func (m *Manager) attachNetwork(ctx context.Context, n *Node) error {
 	if e := t.in(ctx, "link", "set", l.dev, "master", "br-lab"); e != nil {
 		return e
 	}
-	if e := t.nft(ctx, t.rules()); e != nil {
-		return e
+	if !fresh {
+		if e := t.nft(ctx, t.rules()); e != nil {
+			return e
+		}
 	}
 	// Bound packets sent toward a node, including proxy download traffic.
 	if e := ip(ctx, "netns", "exec", t.ns, "tc", "qdisc", "replace", "dev", l.dev, "root", "tbf", "rate", "16mbit", "burst", "32kb", "latency", "40ms"); e != nil {
@@ -224,8 +231,15 @@ func (m *Manager) attachNetwork(ctx context.Context, n *Node) error {
 	if e := t.in(ctx, "link", "set", l.dev, "up"); e != nil {
 		return e
 	}
+	return l.ensureGateway(ctx, n, p)
+}
+
+func (l *link) ensureGateway(ctx context.Context, n *Node, policy string) error {
+	if l.gateway != nil || (policy != "pull-only" && policy != "audited") {
+		return nil
+	}
 	cache := filepath.Join(n.dir, "pull-cache")
-	if e := os.Mkdir(cache, 0700); e != nil {
+	if e := os.MkdirAll(cache, 0700); e != nil {
 		return e
 	}
 	sock := filepath.Join(n.dir, "egress.sock")
@@ -233,11 +247,34 @@ func (m *Manager) attachNetwork(ctx context.Context, n *Node) error {
 	if e != nil {
 		return e
 	}
-	l.gateway = g
-	relay := trustedCommand("ip", "netns", "exec", t.ns, "socat", "TCP4-LISTEN:"+l.port()+",bind=10.82.0.1,reuseaddr,fork,max-children=16", "UNIX-CONNECT:"+sock)
+	relay := trustedCommand("ip", "netns", "exec", l.task.ns, "socat", "TCP4-LISTEN:"+l.port()+",bind=10.82.0.1,reuseaddr,fork,max-children=16", "UNIX-CONNECT:"+sock)
 	relay.Stderr = &n.diagnostics
-	_, e = n.start(relay)
-	return e
+	process, e := n.start(relay)
+	if e != nil {
+		return errors.Join(e, g.close())
+	}
+	// A policy switch can be followed immediately by a request to this port.
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		listeners, err := outputCommand(ctx, "ip", "netns", "exec", l.task.ns, "ss", "-H", "-ltn", "sport", "=", ":"+l.port())
+		if err == nil && len(strings.TrimSpace(string(listeners))) > 0 {
+			break
+		}
+		if err != nil || ctx.Err() != nil {
+			_ = relay.Process.Kill()
+			return errors.Join(err, ctx.Err(), g.close())
+		}
+		select {
+		case <-process.done:
+			return errors.Join(errors.New("egress relay exited before listening"), g.close())
+		case <-ticker.C:
+		}
+	}
+	l.gateway = g
+	return nil
 }
 func (l *link) close(ctx context.Context, taskID string) error {
 	m := l.manager
@@ -246,6 +283,7 @@ func (l *link) close(ctx context.Context, taskID string) error {
 	if _, ok := l.task.links[l.dev]; !ok {
 		return nil
 	}
+	l.retiring = true
 	l.policy.Store("offline")
 	if l.gateway != nil {
 		if err := l.gateway.close(); err != nil {
@@ -334,7 +372,7 @@ func (n *Node) SetNetwork(ctx context.Context, p string) error {
 	}
 	l.manager.netMu.Lock()
 	defer l.manager.netMu.Unlock()
-	if l.task.links[l.dev] != l || l.gateway == nil {
+	if l.task.links[l.dev] != l || l.retiring {
 		return unavailable("node network link is being removed")
 	}
 	old := l.policy.Load().(string)
@@ -347,7 +385,12 @@ func (n *Node) SetNetwork(ctx context.Context, p string) error {
 		return e
 	}
 	l.policy.Store("offline")
-	l.gateway.reset()
+	if l.gateway != nil {
+		l.gateway.reset()
+	}
+	if e := l.ensureGateway(ctx, n, p); e != nil {
+		return e
+	}
 	l.policy.Store(p)
 	if e := l.task.nft(ctx, l.task.rules()); e != nil {
 		l.policy.Store("offline")

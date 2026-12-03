@@ -29,9 +29,11 @@ identities = [processes(g) for g in groups]
 if any(not item for item in identities):
     raise RuntimeError("missing live control processes")
 initial = [domain(g) for g in groups]
+memory_types = ("anon", "file", "kernel")
 start = time.monotonic()
 time.sleep(2)
 baseline = [domain(g) for g in groups]
+baseline_types = [counters(g / "memory.stat") for g in groups]
 seconds = time.monotonic() - start
 base_cpu = [(new[1]-old[1])/seconds/10000 for old,new in zip(initial,baseline)]
 events = limit_events()
@@ -49,7 +51,13 @@ elapsed = time.monotonic()-start
 cpu_change = [abs((domain(g)[1]-baseline[i][1])/elapsed/10000-base_cpu[i]) for i,g in enumerate(groups)]
 latest = limit_events()
 print(f"MEASURE OOM-kill/PID-limit counters {events} -> {latest}; peak RAM changes (%) {peak}; CPU changes (percentage points) {cpu_change}")
-if latest == events:
+for name, group, initial_types, (initial_bytes, _) in zip(("agent","control"), groups, baseline_types, baseline):
+    final_types = counters(group / "memory.stat")
+    changes = {k: final_types[k] - initial_types[k] for k in memory_types}
+    print(f"MEASURE {name} baseline={initial_bytes} bytes, window memory.stat deltas={changes}")
+required_event = os.environ.get("SBOX_OBSERVE_EVENT")
+observed = latest[0] > events[0] if required_event == "oom_kill" else latest != events
+if not observed:
     print("UNAVAILABLE no target limit event during observation")
     raise SystemExit(2)
 raise SystemExit(0 if max(peak+cpu_change)<2 else 1)

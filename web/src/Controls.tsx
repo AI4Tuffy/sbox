@@ -45,7 +45,9 @@ export function Sidebar({ tasks, task, node, feed, onTask, onNode, onCreate }: {
   const [compute, setCompute] = useState(true)
   const spent = task?.spent_usd ?? 0
   const budget = task?.budget_usd ?? 0
-  const percent = budget > 0 ? Math.min(100, 100 * spent / budget) : 0
+  const tokens = (task?.used_tokens ?? 0) + (task?.estimated_tokens ?? 0)
+  const tokenLimit = task?.token_limit ?? 0
+  const percent = tokenLimit ? 100 * tokens / tokenLimit : budget ? 100 * spent / budget : 0
   const ChevronProjects = projects ? ChevronDown : ChevronRight
   const ChevronCompute = compute ? ChevronDown : ChevronRight
   return <nav className="sidebar" aria-label="Projects and compute">
@@ -71,8 +73,10 @@ export function Sidebar({ tasks, task, node, feed, onTask, onNode, onCreate }: {
       </div>
     </div>
     <div className="side-budget">
-      <div className="meter-caption"><span>Budget</span><span className="numeric budget-counter">{task ? <><strong>{money(spent)}</strong> / {money(budget)}</> : '—'}</span></div>
-      <Meter percent={task ? percent : null} tone={percent >= 100 ? 'danger' : undefined} label="Budget" />
+      <div className="meter-caption"><span>{tokenLimit ? 'Tokens' : 'Budget'}</span><span className="numeric budget-counter">{tokenLimit ? <><strong>{tokens.toLocaleString()}</strong> / {tokenLimit.toLocaleString()}</> : budget ? <><strong>{money(spent)}</strong> / {money(budget)}</> : '—'}</span></div>
+      <Meter percent={task ? percent : null} tone={percent >= 100 ? 'danger' : undefined} label={tokenLimit ? "Token quota" : "Budget"} />
+      {!!task?.estimated_tokens && <div className="tree-meta">{task.estimated_tokens.toLocaleString()} estimated</div>}
+      {!!tokenLimit && (spent > 0 || budget > 0) && <div className="tree-meta">Cost {money(spent)}{budget > 0 ? ` / ${money(budget)}` : ""}</div>}
     </div>
   </nav>
 }
@@ -124,7 +128,7 @@ export function Inspector({ task, feed, pending, onConfig, onTemplate }: {
   task?: Task
   feed: Feed
   pending: boolean
-  onConfig: (config: { network?: Network; engine?: Engine; budget_usd?: number }) => void
+  onConfig: (config: { network?: Network; engine?: Engine; budget_usd?: number; token_limit?: number }) => void
   onTemplate: (text: string) => void
 }) {
   const [templates, setTemplates] = useState(savedTemplates)
@@ -152,13 +156,22 @@ export function Inspector({ task, feed, pending, onConfig, onTemplate }: {
     <section className="inspector-section"><Resources feed={feed} /></section>
     <section className="inspector-section"><h2 className="section-label">Network policy</h2><Segments label="Network policy" options={networkOptions} value={task?.network ?? 'offline'} disabled={!task || pending} onChange={(network) => onConfig({ network })} /></section>
     <section className="inspector-section"><h2 className="section-label">Engine</h2><Segments label="Engine" options={engineOptions} value={task?.engine ?? 'pi'} disabled={!task || pending} onChange={(engine) => onConfig({ engine })} /></section>
-    <section className="inspector-section"><h2 className="section-label">Budget limit</h2>
+    <section className="inspector-section"><h2 className="section-label">Token limit</h2>
+      <form className="budget-editor" onSubmit={(event) => {
+        event.preventDefault()
+        const value = Number(new FormData(event.currentTarget).get("token_limit"))
+        onConfig({ token_limit: value })
+      }}>
+        <input className="numeric" key={`${task?.id}:${task?.token_limit}`} name="token_limit" aria-label="Task token limit" type="number" step="1" min="1" max="1000000000000" defaultValue={task?.token_limit} disabled={!task || pending} required />
+        <button className="button" disabled={!task || pending}>Apply tokens</button>
+      </form>
+      <h2 className="section-label">Optional USD limit</h2>
       <form className="budget-editor" onSubmit={(event) => {
         event.preventDefault()
         const value = Number(new FormData(event.currentTarget).get('budget'))
-        if (Number.isFinite(value) && value >= 0.01) onConfig({ budget_usd: value })
+        if (Number.isFinite(value) && value >= 0) onConfig({ budget_usd: value })
       }}>
-        <label className="dollar-field"><span>$</span><input key={`${task?.id ?? ''}:${task?.budget_usd ?? ''}`} name="budget" className="numeric" aria-label="Budget limit in USD" type="number" min="0.01" step="0.01" defaultValue={task ? task.budget_usd.toFixed(2) : undefined} disabled={!task || pending} required /></label>
+        <label className="dollar-field"><span>$</span><input key={`${task?.id ?? ''}:${task?.budget_usd ?? ''}`} name="budget" className="numeric" aria-label="Budget limit in USD" type="number" min="0" step="0.01" placeholder="None" defaultValue={task?.budget_usd?.toFixed(2)} disabled={!task || pending} /></label>
         <button className="button" disabled={!task || pending}>Apply</button>
       </form>
     </section>
@@ -196,7 +209,7 @@ export function Modal({ title, children, onClose, error }: { title: string; chil
   </dialog>
 }
 
-export type CreateTask = { name: string; nodes: { name: string; level: Level }[]; engine: Engine; network: Network; budget_usd: number }
+export type CreateTask = { name: string; nodes: { name: string; level: Level }[]; engine: Engine; network: Network; token_limit: number; budget_usd?: number }
 export function NewTaskForm({ pending, onCreate }: { pending: boolean; onCreate: (options: CreateTask) => void }) {
   const [nodes, setNodes] = useState([{ key: 0, name: 'worker-a', level: 'L1' as Level }])
   const nodeKey = useRef(1)
@@ -210,11 +223,12 @@ export function NewTaskForm({ pending, onCreate }: { pending: boolean; onCreate:
       return
     }
     setWarning('')
-    onCreate({ name: String(fields.get('name')).trim(), nodes: requested, engine: fields.get('engine') as Engine, network: fields.get('network') as Network, budget_usd: Number(fields.get('budget')) })
+    onCreate({ name: String(fields.get('name')).trim(), nodes: requested, engine: fields.get('engine') as Engine, network: fields.get('network') as Network, token_limit: Number(fields.get('token_limit')), ...(fields.get('budget') ? { budget_usd: Number(fields.get('budget')) } : {}) })
   }}>
     <label>Task name<input name="name" required maxLength={96} placeholder="Example: build-check" autoFocus pattern=".*\S.*" /></label>
     <div className="form-columns"><label>Engine<select name="engine">{engineOptions.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}</select></label><label>Network policy<select name="network">{networks.map((item) => <option key={item}>{item}</option>)}</select></label></div>
-    <label>Budget limit (USD)<input className="numeric" type="number" name="budget" min="0.01" step="0.01" required defaultValue="1.00" /></label>
+    <label>Token limit<input className="numeric" type="number" name="token_limit" min="1" max="1000000000000" step="1" required defaultValue="1000000" /></label>
+    <label>Budget limit (USD)<input className="numeric" type="number" name="budget" min="0.01" step="0.01" placeholder="Optional" /></label>
     <div className="section-heading"><span>Compute nodes</span><button type="button" className="button" onClick={() => {
       const key = nodeKey.current++
       setNodes([...nodes, { key, name: `worker-${key + 1}`, level: 'L1' }])

@@ -5,11 +5,14 @@ export type Network = (typeof networks)[number]
 export type Engine = (typeof engines)[number]
 export type Level = (typeof levels)[number]
 export type Node = { name: string; level: Level; state: string; pss_bytes?: number | null }
-export type TaskConfig = { name: string; engine: Engine; network: Network; budget_usd: number }
+export type TaskConfig = { name: string; engine: Engine; network: Network; budget_usd?: number; token_limit?: number }
 export type Task = TaskConfig & {
   id: string
   state: 'IDLE' | 'RUNNING' | 'INTERRUPTING' | 'PAUSED' | 'FAILED'
-  spent_usd: number
+  spent_usd?: number
+  used_tokens?: number
+  estimated_tokens?: number
+  reserved_tokens?: number
   nodes: Node[]
 }
 export type Snapshot = {

@@ -8,6 +8,8 @@ Authenticated same-origin REST under /api/v1. Bearer token or HttpOnly session c
 ## Guest contract
 Transport is AF_UNIX or AF_VSOCK, one JSON request and one JSON response per connection, terminated by LF. Exec {op:"exec",id,argv,timeout_ms}; cancel {op:"cancel",id}; ping {op:"ping"}; sync/unmount/remount for snapshot quiescence. Result includes ok, error and execution fields where appropriate. Guest lives inside isolation. Never run user commands on the host as a substitute.
 
+New tasks default to a 1,000,000-token quota. POST/PATCH `token_limit` accepts a positive integer up to 1,000,000,000,000. A missing USD cap disables the monetary limit. Usage is conserved as confirmed `used_tokens`, outstanding `reserved_tokens`, and `estimated_tokens` for missing receipts. Unpriced models support token-only enforcement. The proxy reserves the maximum input plus requested output before forwarding and pauses the task with 429 if the reservation exceeds remaining capacity.
+
 ## Acceptance gates
 L1 cold-ready P95 ≤60 ms, L2 heartbeat ≤200 ms, L2 triplet restore ≤80 ms, idle VM+virtiofsd PSS ≤45 MB, five VMs reading 1 GB shared layer add ≤250 MB, interrupt P95 ≤50 ms, loaded control API P99 ≤15 ms. Static guest <2.5 MB, CLI <4 MB, daemon ≤35 MB and idle RSS ≤40 MB. Credentials confined to host, $0.05 cap charged ≤$0.06, confined symlinks, 4 GB XFS quota, network isolation and <2% control-domain disturbance. Render at 1440×900, exercise eight UI states under 200 log lines/s, 80 tokens/s and 1 Hz telemetry, ≥60 FPS, no long task >50 ms and CLS 0.00. Unavailable prerequisites are a distinct outcome and never count as a pass.
 

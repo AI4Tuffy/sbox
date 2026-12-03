@@ -27,14 +27,24 @@ type Config struct {
 	Tariff      Tariff
 }
 
+func (p Tariff) Unpriced() bool {
+	return p.Input == -1 && p.Output == -1 && p.Cached == -1 && p.CacheWrite == -1
+}
+
 func (c Config) Check() error {
 	u, e := url.Parse(c.Origin)
 	p := c.Tariff
 	if e != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || strings.Trim(u.Path, "/") != "" || c.Key == "" || p.Model == "" {
 		return errors.New("configure a fixed HTTPS model origin, model, tariff and key on the host")
 	}
-	for _, v := range []int64{p.MaxInput, p.Input, p.Cached, p.Output, p.CacheWrite} {
-		if v < 1 || v > 10000000 {
+	if p.MaxInput < 1 || p.MaxInput > 10000000 {
+		return errors.New("invalid model input ceiling")
+	}
+	if p.Unpriced() {
+		return nil
+	}
+	for _, v := range []int64{p.Input, p.Cached, p.Output, p.CacheWrite} {
+		if v < 0 || v > 10000000 {
 			return errors.New("invalid proxy tariff or model input ceiling")
 		}
 	}
@@ -115,7 +125,10 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := c.Tariff
-	held := p.MaxInput*max(p.Cached, p.CacheWrite, p.Input) + maxOutput*p.Output
+	if p.Unpriced() {
+		p.Input, p.Output, p.CacheWrite, p.Cached = 0, 0, 0, 0
+	}
+	held := state.Usage{Tokens: p.MaxInput + maxOutput, NUSD: p.MaxInput*max(p.Cached, p.CacheWrite, p.Input) + maxOutput*p.Output}
 	pause := sync.OnceFunc(h.Pause)
 	if e = h.Store.Reserve(h.Task, held); e != nil {
 		if errors.Is(e, state.ErrBudget) {
@@ -131,11 +144,10 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// On ambiguous upstream disconnect, the reserved charge remains conservative.
 	actual := held
 	basis := "no_complete_receipt"
-	var reported int64
-	var booked int64
+	var reported, booked state.Usage
 	defer func() {
 		if held != booked || actual != booked || basis != "" {
-			if e := h.Store.FinishCharge(h.Task, held-booked, actual-booked, basis, reported); e != nil {
+			if e := h.Store.FinishCharge(h.Task, held.Sub(booked), actual.Sub(booked), basis, reported); e != nil {
 				panic(e)
 			}
 		}
@@ -143,7 +155,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if e != nil {
 			panic(e)
 		}
-		if t.Spent >= t.Budget {
+		if t.Exhausted() {
 			pause()
 		}
 	}()
@@ -169,7 +181,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		if res.StatusCode >= 400 && res.StatusCode < 500 {
 			basis = ""
-			actual = 0
+			actual = state.Usage{}
 		}
 		if res.StatusCode == 429 {
 			pause()
@@ -181,6 +193,15 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Cache-Control", "no-store")
 	m := meter{messages: r.URL.Path == "/v1/messages"}
+	receipt := func() (state.Usage, bool) {
+		usage := state.Usage{Tokens: m.tokens, NUSD: m.cost}
+		if usage.Tokens > held.Tokens || usage.NUSD > held.NUSD {
+			reported, basis = usage, "receipt_above_reservation"
+			pause()
+			return usage, false
+		}
+		return usage, true
+	}
 	if in.Stream {
 		if !strings.HasPrefix(ct, "text/event-stream") {
 			reject(w, 502, "model did not return SSE")
@@ -194,28 +215,25 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if err := m.observe(data, p, true); err != nil {
 				return err
 			}
-			if m.cost > held {
-				// The configured ceiling and the provider's accounting disagree.
-				// Preserve the report separately from the funded ledger.
-				reported = m.cost
-				basis = "receipt_above_reservation"
-				pause()
+			usage, funded := receipt()
+			if !funded {
 				return state.ErrBudget
 			}
-			if delta := m.cost - booked; delta > 0 {
-				if err := h.Store.Settle(h.Task, delta, delta); err != nil {
+			if delta := usage.Sub(booked); delta != (state.Usage{}) {
+				if err := h.Store.FinishCharge(h.Task, delta, delta, "", state.Usage{}); err != nil {
 					panic(err)
 				}
-				booked = m.cost
-				if booked == held {
+				booked = usage
+				if booked.Tokens == held.Tokens || (held.NUSD > 0 && booked.NUSD == held.NUSD) {
 					balance, err := h.Store.Get(h.Task)
 					if err != nil {
 						panic(err)
 					}
-					if balance.Spent >= balance.Budget {
+					if balance.Exhausted() {
 						pause()
 						if m.final {
 							basis = ""
+							actual = usage
 						}
 						return state.ErrBudget
 					}
@@ -223,7 +241,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			if m.final && m.terminal {
 				basis = ""
-				actual = m.cost
+				actual = usage
 			}
 			return nil
 		}
@@ -265,15 +283,13 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			reject(w, 502, "invalid model response")
 			return
 		}
-		if m.cost > held {
-			reported = m.cost
-			basis = "receipt_above_reservation"
-			pause()
+		usage, funded := receipt()
+		if !funded {
 			reject(w, 429, state.ErrBudget.Error())
 			return
 		}
 		basis = ""
-		actual = m.cost
+		actual = usage
 		if _, e = w.Write(b); e != nil {
 			return
 		}

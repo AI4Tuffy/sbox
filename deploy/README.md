@@ -4,6 +4,8 @@ Use a dedicated Linux x86-64 host with cgroups v2, user and network namespaces, 
 
 L1 and the Agent Box require crun, read-only root filesystems and libseccomp support. L2 requires hardware KVM, Cloud Hypervisor, and Rust virtiofsd 1.15 or a compatible release with namespace and UID translation support. L3 requires KVM, QEMU and `/dev/vhost-vsock`. Use a guest kernel containing the built-in options in `kernel.config`. Cloud Hypervisor uses the kernel's `vmlinux`, while QEMU uses `arch/x86/boot/bzImage`. The base image boots `/sbin/sbox-guest` as PID 1 and mounts the writable workspace over virtio-fs. The optional EROFS runtime image mounts at `/opt/runtimes` over a separate pmem device.
 
+The qualified x86-64 guest profile is `guest-x86_64.defconfig` for Ubuntu Linux source 6.8.12. Copy it to `.config` in that kernel tree, run `make olddefconfig`, then `make -j7 CFLAGS_security.o=-Wno-error=missing-prototypes CFLAGS_cpufreq.o=-Wno-error=address bzImage`. The resulting `vmlinux` and `arch/x86/boot/bzImage` are the L2 and L3 assets. The exception flags apply to two compiler warnings in the distribution sources.
+
 ## Prepare the images and host
 
 Operator-supplied rootfs trees must include a shell and the intended toolchain. Place Pi and Claude executables and their dependencies inside the Agent Box rootfs at the paths used by the drivers. The guest receives dedicated UID 1000 and maps only its privileged daemon identity and that task identity onto the host. Reserve host UID and GID 166000 for SBOX.
@@ -29,6 +31,7 @@ Asset and tool paths can be supplied as environment variables in `/etc/sbox/runt
 
 ```bash
 sudo env SBOX_HARDWARE_DIR=/var/lib/sbox SBOX_NETWORK_ENABLED=1 \
+  SBOX_HARDWARE_DAX_IMAGE=/opt/sbox/runtimes.erofs \
   SBOX_HARDWARE_DAX_FILE=/opt/runtimes/benchmark-1g.bin deploy/verify-physical.sh
 ```
 
@@ -42,6 +45,8 @@ Upstream references
 - [virtiofsd namespace and UID mapping options](https://gitlab.com/virtio-fs/virtiofsd)
 
 ## Network and failure measurements
+
+On a dedicated host, set `SBOX_QUALIFY_TASK_WORKLOADS=1` when running `scripts/verify_acceptance.sh --all` to provision two disposable L1 nodes, a real Pi session and a local TLS model fixture. The check requires systemd, OpenSSL and iperf 2. It measures REST interrupt latency, CPU and packet load, PID-limit isolation, and target OOM recovery. It reports the actual packet rate observed at the bridge. The DAX image override above applies only to the five-reader test.
 
 Use `SBOX_NETWORK_ENABLED=1` for the network physical tests. The guest qualification image needs Python 3, curl, ping, dd, fallocate, sh and the usual filesystem utilities. A canary test supplies a throwaway model key to the host environment, sends its digest to the guest auditors and scans readable regular files, process environments and command lines. Mounted virtual kernel state and live device nodes are excluded. Capture matches return failure without echoing file contents or the key.
 

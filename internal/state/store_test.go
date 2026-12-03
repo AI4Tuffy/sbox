@@ -17,7 +17,7 @@ func TestReservationSurvivesCrashAndSerializesConcurrentRequests(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	task := Task{ID: "one", State: "RUNNING", Budget: 0.05}
+	task := Task{ID: "one", State: "RUNNING", Budget: 0.05, TokenLimit: 500}
 	if e = s.Create(task); e != nil {
 		t.Fatal(e)
 	}
@@ -27,7 +27,7 @@ func TestReservationSurvivesCrashAndSerializesConcurrentRequests(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			e := s.Reserve("one", 10_000_000)
+			e := s.Reserve("one", Usage{Tokens: 100, NUSD: 10_000_000})
 			if e == nil {
 				successes.Add(1)
 			} else if !errors.Is(e, ErrBudget) {
@@ -60,8 +60,52 @@ func TestReservationSurvivesCrashAndSerializesConcurrentRequests(t *testing.T) {
 		t.Fatal(e)
 	}
 	v, e := s.Get("one")
-	if e != nil || v.Held != 0 || v.Spent != .05 || v.State != "FAILED" {
+	if e != nil || v.Held != 0 || v.Spent != .05 || v.HeldTokens != 0 || v.UsedTokens != 0 || v.EstimatedTokens != 500 || v.State != "FAILED" {
 		t.Fatalf("%+v %v", v, e)
+	}
+}
+
+func TestLegacyTaskTokenMigrationAndConcurrentUnpricedLimit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.db.Exec(`INSERT INTO tasks VALUES('old', '{"id":"old","state":"RUNNING","budget_usd":2,"spent_usd":0.25}')`); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	task, err := s.Get("old")
+	if err != nil || task.TokenLimit != DefaultTokenLimit || task.Spent != .25 || task.UsedTokens != 0 {
+		t.Fatal(task, err)
+	}
+	if err := s.Create(Task{ID: "new", State: "RUNNING", TokenLimit: 100}); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	var accepted atomic.Int32
+	for range 32 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := s.Reserve("new", Usage{Tokens: 25}); err == nil {
+				accepted.Add(1)
+			} else if !errors.Is(err, ErrBudget) {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	task, err = s.Get("new")
+	if err != nil || accepted.Load() != 4 || task.HeldTokens != 100 || task.Spent != 0 {
+		t.Fatal(accepted.Load(), task, err)
 	}
 }
 

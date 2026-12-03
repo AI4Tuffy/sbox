@@ -4,6 +4,7 @@ package state
 import (
 	"crypto/rand"
 	"database/sql"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -23,16 +24,20 @@ type Node struct {
 	PSS            *int64 `json:"pss_bytes,omitempty"`
 }
 type Task struct {
-	ID      string  `json:"id"`
-	Name    string  `json:"name"`
-	State   string  `json:"state"`
-	Engine  string  `json:"engine"`
-	Network string  `json:"network"`
-	Budget  float64 `json:"budget_usd"`
-	Spent   float64 `json:"spent_usd"`
-	Held    float64 `json:"reserved_usd,omitempty"`
-	Nodes   []Node  `json:"nodes"`
-	Branch  string  `json:"snapshot_id,omitempty"`
+	ID              string  `json:"id"`
+	Name            string  `json:"name"`
+	State           string  `json:"state"`
+	Engine          string  `json:"engine"`
+	Network         string  `json:"network"`
+	Budget          float64 `json:"budget_usd,omitempty"`
+	Spent           float64 `json:"spent_usd,omitempty"`
+	Held            float64 `json:"reserved_usd,omitempty"`
+	TokenLimit      int64   `json:"token_limit"`
+	UsedTokens      int64   `json:"used_tokens"`
+	HeldTokens      int64   `json:"reserved_tokens,omitempty"`
+	EstimatedTokens int64   `json:"estimated_tokens,omitempty"`
+	Nodes           []Node  `json:"nodes"`
+	Branch          string  `json:"snapshot_id,omitempty"`
 }
 type PendingEvent struct {
 	Kind string
@@ -68,6 +73,17 @@ func dollars(v int64) float64 { return float64(v) / 1e9 }
 var ErrTaskInactive = errors.New("task is not running")
 var ErrBudget = errors.New("SBOX_BUDGET_EXCEEDED")
 
+const DefaultTokenLimit int64 = 1_000_000
+const MaxTokenLimit int64 = 1_000_000_000_000
+
+func (t Task) AccountedTokens() int64 { return t.UsedTokens + t.EstimatedTokens }
+func (t Task) Exhausted() bool {
+	return (t.TokenLimit > 0 && t.AccountedTokens() >= t.TokenLimit) || (t.Budget > 0 && units(t.Spent) >= units(t.Budget))
+}
+
+//go:embed migrations/001-task-token-limit.sql
+var migrateTokenLimit string
+
 type Store struct {
 	sessions browserSessions
 	db       *sql.DB
@@ -93,6 +109,10 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	store := &Store{db: db, wake: map[string]chan struct{}{}}
+	if _, err = db.Exec(migrateTokenLimit, DefaultTokenLimit); err != nil {
+		db.Close()
+		return nil, err
+	}
 	if err = store.sessions.load(db); err != nil {
 		db.Close()
 		return nil, err
@@ -147,6 +167,9 @@ func save(tx *sql.Tx, t Task) error {
 	return e
 }
 func (s *Store) Create(t Task) error {
+	if t.TokenLimit == 0 {
+		t.TokenLimit = DefaultTokenLimit
+	}
 	return s.transaction(t.ID, func(tx *sql.Tx) error {
 		b, e := json.Marshal(t)
 		if e != nil {
@@ -271,38 +294,49 @@ func (s *Store) EventPage(id string, after int64) ([]Event, bool, error) {
 	}
 	return items, false, rows.Err()
 }
-func (s *Store) Reserve(id string, worst int64) error {
+
+type Usage struct{ Tokens, NUSD int64 }
+
+func (a Usage) Sub(b Usage) Usage { return Usage{Tokens: a.Tokens - b.Tokens, NUSD: a.NUSD - b.NUSD} }
+
+func (s *Store) Reserve(id string, worst Usage) error {
 	return s.Update(id, "task.updated", func(t *Task) error {
-		if worst <= 0 {
+		if worst.NUSD < 0 || worst.Tokens < 0 {
 			return errors.New("invalid reservation")
 		}
 		if t.State != "RUNNING" {
 			return ErrTaskInactive
 		}
-		if units(t.Budget)-units(t.Spent)-units(t.Held) < worst {
+		if t.TokenLimit > 0 && t.TokenLimit-t.AccountedTokens()-t.HeldTokens < worst.Tokens ||
+			t.Budget > 0 && units(t.Budget)-units(t.Spent)-units(t.Held) < worst.NUSD {
 			return ErrBudget
 		}
-		t.Held = dollars(units(t.Held) + worst)
+		t.Held = dollars(units(t.Held) + worst.NUSD)
+		t.HeldTokens += worst.Tokens
 		return nil
 	})
-}
-func (s *Store) Settle(id string, held, actual int64) error {
-	return s.FinishCharge(id, held, actual, "", 0)
 }
 
 // A missing or contradictory receipt is recorded beside the conservative
 // charge. Operators can reconcile it against the provider's invoice.
-func (s *Store) FinishCharge(id string, held, actual int64, basis string, reported int64) error {
+func (s *Store) FinishCharge(id string, held, actual Usage, basis string, reported Usage) error {
 	return s.transaction(id, func(tx *sql.Tx) error {
 		t, err := get(tx, id)
 		if err != nil {
 			return err
 		}
-		if held < 0 || actual < 0 || units(t.Held) < held || actual > math.MaxInt64-units(t.Spent) {
+		if held.NUSD < 0 || actual.NUSD < 0 || units(t.Held) < held.NUSD || actual.NUSD > math.MaxInt64-units(t.Spent) ||
+			held.Tokens < 0 || actual.Tokens < 0 || t.HeldTokens < held.Tokens || actual.Tokens > math.MaxInt64-t.AccountedTokens() {
 			return errors.New("invalid budget settlement")
 		}
-		t.Held = dollars(units(t.Held) - held)
-		t.Spent = dollars(units(t.Spent) + actual)
+		t.Held = dollars(units(t.Held) - held.NUSD)
+		t.Spent = dollars(units(t.Spent) + actual.NUSD)
+		t.HeldTokens -= held.Tokens
+		if basis == "" {
+			t.UsedTokens += actual.Tokens
+		} else {
+			t.EstimatedTokens += actual.Tokens
+		}
 		if err = save(tx, t); err != nil {
 			return err
 		}
@@ -310,7 +344,7 @@ func (s *Store) FinishCharge(id string, held, actual int64, basis string, report
 			return err
 		}
 		if basis != "" {
-			return emit(tx, id, "billing.estimated", map[string]any{"reason": basis, "reported_nusd": reported, "reserved_remainder_nusd": held})
+			return emit(tx, id, "billing.estimated", map[string]any{"reason": basis, "reported_nusd": reported.NUSD, "reserved_remainder_nusd": held.NUSD, "reported_tokens": reported.Tokens, "estimated_tokens": actual.Tokens})
 		}
 		return nil
 	})
@@ -365,7 +399,7 @@ func (s *Store) Recover() error {
 		return e
 	}
 	for _, t := range ts {
-		dirty := t.State == "RUNNING" || t.State == "INTERRUPTING" || t.Held > 0
+		dirty := t.State == "RUNNING" || t.State == "INTERRUPTING" || t.Held > 0 || t.HeldTokens > 0
 		for _, n := range t.Nodes {
 			dirty = dirty || n.State == "READY"
 		}
@@ -375,6 +409,8 @@ func (s *Store) Recover() error {
 		if e = s.Update(t.ID, "task.state", func(v *Task) error {
 			v.Spent = dollars(units(v.Spent) + units(v.Held))
 			v.Held = 0
+			v.EstimatedTokens += v.HeldTokens
+			v.HeldTokens = 0
 			v.State = "FAILED"
 			for i := range v.Nodes {
 				v.Nodes[i].State = "STOPPED"

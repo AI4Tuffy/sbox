@@ -381,7 +381,14 @@ func TestPhysical(t *testing.T) {
 	m, stage := requirePhysical(t)
 	t.Run("L1", func(t *testing.T) { exercisePhysicalL1(t, m, stage) })
 	t.Run("L2", func(t *testing.T) { exercisePhysicalL2(t, m, stage) })
-	t.Run("DAX", func(t *testing.T) { exerciseSharedMemory(t, m, stage) })
+	t.Run("DAX", func(t *testing.T) {
+		daxManager, daxStage := m, stage
+		if image := os.Getenv("SBOX_HARDWARE_DAX_IMAGE"); image != "" {
+			t.Setenv("SBOX_RUNTIMES_IMAGE", image)
+			daxManager, daxStage = requirePhysical(t)
+		}
+		exerciseSharedMemory(t, daxManager, daxStage)
+	})
 }
 
 func TestPhysicalNetworkBoundaries(t *testing.T) {
@@ -395,23 +402,43 @@ func TestPhysicalNetworkBoundaries(t *testing.T) {
 	a, _ := startPhysical(t, m, spec)
 	spec.Name = "peer-b"
 	b, _ := startPhysical(t, m, spec)
-	ping := func(n *Node, tag, addr string) bool {
-		r := execPhysical(t, n, tag, "ping", "-c", "1", "-w", "1", addr)
-		if r.ExitCode == 127 {
-			t.Fatal("physical network fixture requires ping in rootfs")
+	conntrackCount := func() string {
+		raw, err := outputCommand(t.Context(), "ip", "netns", "exec", a.network.task.ns, "cat", "/proc/sys/net/netfilter/nf_conntrack_count")
+		if err != nil {
+			t.Fatal(err)
 		}
-		return r.ExitCode == 0
+		return strings.TrimSpace(string(raw))
 	}
-	// Some images restrict unprivileged echo sockets. TCP on an explicit peer
-	// listener is an alternative for such deployments.
-	if !ping(a, "mesh-connect", b.network.addr) {
-		t.Fatal("same-task mesh peer unreachable")
+	before := conntrackCount()
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		_, _ = b.Exec(t.Context(), "peer-http", []string{"python3", "-m", "http.server", "18081", "--bind", b.network.addr, "--directory", "/workspace/out"}, 20*time.Second)
+	}()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = b.Cancel(ctx, "peer-http")
+		select {
+		case <-serverDone:
+		case <-ctx.Done():
+			t.Error("peer HTTP fixture did not stop")
+		}
+	})
+	peerURL := "http://" + b.network.addr + ":18081/"
+	get := []string{"curl", "--noproxy", "*", "--silent", "--show-error", "--fail", "--max-time", "2", "-o", "/dev/null"}
+	if r := execPhysical(t, a, "mesh-connect", append(get, "--retry", "2", "--retry-connrefused", peerURL)...); r.ExitCode != 0 {
+		t.Fatalf("mesh peer HTTP request: %+v", r)
 	}
+	if after := conntrackCount(); after != before {
+		t.Fatalf("mesh conntrack count changed from %s to %s", before, after)
+	}
+	t.Logf("mesh peer HTTP succeeded; conntrack count %s -> %s", before, before)
 	if e := b.SetNetwork(t.Context(), "offline"); e != nil {
 		t.Fatal(e)
 	}
-	if ping(a, "offline-peer", b.network.addr) {
-		t.Fatal("offline peer accepted mesh traffic")
+	if r := execPhysical(t, a, "offline-peer", append(get, peerURL)...); r.ExitCode != 7 && r.ExitCode != 28 {
+		t.Fatalf("offline peer expected refused or timed-out TCP connection: %+v", r)
 	}
 	if r := execPhysical(t, a, "src-lock", "sh", "-c", "touch /workspace/src/rejected"); r.ExitCode == 0 {
 		t.Fatal("source mount accepted write")
@@ -428,6 +455,36 @@ func TestPhysicalNetworkBoundaries(t *testing.T) {
 		if r.ExitCode != 0 || r.Head != "403" {
 			t.Fatalf("pull policy %s: %+v", method, r)
 		}
+	}
+}
+
+func TestPhysicalVirtiofsWorkspace(t *testing.T) {
+	m, stage := requirePhysical(t)
+	for _, level := range []string{"L2", "L3"} {
+		t.Run(level, func(t *testing.T) {
+			spec := physicalSpec(t, stage, level, "paths")
+			private := filepath.Join(filepath.Dir(spec.Workspace), "host-only")
+			if err := os.WriteFile(private, []byte("host marker"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(spec.Workspace, "public"), []byte("exported marker"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			for name, target := range map[string]string{"local": "public", "relative": "../host-only", "absolute": private} {
+				if err := os.Symlink(target, filepath.Join(spec.Workspace, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			n, _ := startPhysical(t, m, spec)
+			if got := execPhysical(t, n, "local-link", "cat", "local"); got.ExitCode != 0 || got.Head != "exported marker" {
+				t.Fatalf("exported relative symlink: %+v", got)
+			}
+			for _, name := range []string{"relative", "absolute"} {
+				if got := execPhysical(t, n, name, "cat", name); got.ExitCode != 1 || strings.Contains(got.Head, "host marker") {
+					t.Fatalf("host sentinel through %s: %+v", name, got)
+				}
+			}
+		})
 	}
 }
 

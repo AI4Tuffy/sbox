@@ -23,7 +23,7 @@ type meter struct {
 	messages                     bool
 	input, output, cached, write int64
 	start, final, terminal       bool
-	cost                         int64
+	cost, tokens                 int64
 }
 
 func count(v *int64) int64 {
@@ -99,18 +99,19 @@ func (m *meter) observe(data []byte, p Tariff, streaming bool) error {
 		m.output = *u.Completion
 		m.start, m.final = true, true
 	}
-	var cost int64
+	var cost, tokens int64
 	for _, line := range [4][2]int64{{m.input, p.Input}, {m.output, p.Output}, {m.cached, p.Cached}, {m.write, p.CacheWrite}} {
 		q, price := line[0], line[1]
-		if q < 0 || q > (math.MaxInt64-cost)/price {
+		if q < 0 || q > math.MaxInt64-tokens || (price > 0 && q > (math.MaxInt64-cost)/price) {
 			return errReceipt
 		}
+		tokens += q
 		cost += q * price
 	}
-	if cost < m.cost {
+	if cost < m.cost || tokens < m.tokens {
 		return errReceipt
 	}
-	m.cost = cost
+	m.cost, m.tokens = cost, tokens
 	return nil
 }
 

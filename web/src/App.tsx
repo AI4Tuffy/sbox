@@ -297,12 +297,12 @@ function TaskView({ task, view, linkedSnapshot, navigate, dialog, close, complet
     settings.current = { interrupt, send }
     return () => { settings.current = {} }
   })
-  const config = (body: Partial<Pick<Task, 'network' | 'engine' | 'budget_usd'>>) => {
+  const config = (body: Partial<Pick<Task, 'network' | 'engine' | 'budget_usd' | 'token_limit'>>) => {
     void action('configuration', async () => {
       const response = await write(taskPath(taskId), body, 'PATCH')
       const updated = response.status === 204 ? await json<Task>(taskPath(taskId)) : await response.json() as Task
       onUpdate(updated)
-      if (body.budget_usd !== undefined && updated.budget_usd > updated.spent_usd) feed.setState({ budgetHit: false, spent: updated.spent_usd, state: updated.state })
+      if ((body.budget_usd !== undefined || body.token_limit !== undefined) && updated.state !== 'PAUSED') feed.setState({ budgetHit: false, spent: updated.spent_usd ?? 0, state: updated.state })
       if (mounted.current) notify('Configuration updated')
     })
   }
@@ -314,7 +314,8 @@ function TaskView({ task, view, linkedSnapshot, navigate, dialog, close, complet
       notify(`Restored ${snapshot.tag}`)
     })
   }
-  const reached = budgetHit || state === 'PAUSED' || (spend ?? task.spent_usd) >= task.budget_usd
+  const costReached = !!task.budget_usd && (spend ?? task.spent_usd ?? 0) >= task.budget_usd
+  const reached = budgetHit || state === 'PAUSED' || costReached || (!!task.token_limit && (task.used_tokens ?? 0) + (task.estimated_tokens ?? 0) >= task.token_limit)
   return <>
     <div className="view-area">
       <div className={`view-layer ${view === 'Session' ? 'active' : ''}`} role="tabpanel" aria-labelledby="tab-Session" id="view-Session" inert={view !== 'Session'}>
@@ -332,7 +333,7 @@ function TaskView({ task, view, linkedSnapshot, navigate, dialog, close, complet
       <div className="input-shell">
         <textarea ref={composer} aria-label="Message agent" placeholder="Message agent…" rows={1} value={draft} onChange={(event) => setDraft(event.target.value)} />
         <button className="icon-button send" aria-label="Send message" title="Send message (Ctrl+Enter)" type="submit" disabled={!draft.trim() || !!pending}><ArrowUp size={16} /></button>
-        {reached && <button type="button" className="button replenish numeric" disabled={!!pending} onClick={() => config({ budget_usd: Math.round((task.budget_usd + 1) * 100) / 100 })}>+$1.00</button>}
+        {reached && <button type="button" className="button replenish numeric" disabled={!!pending} onClick={() => costReached || !task.token_limit ? config({ budget_usd: Math.round(((task.budget_usd ?? 0) + 1) * 100) / 100 }) : config({ token_limit: task.token_limit + 100000 })}>{costReached || !task.token_limit ? '+$1.00' : '+100,000 tokens'}</button>}
         <button type="button" className="button danger interrupt" disabled={state !== 'RUNNING' || pending === 'interrupt'} onClick={interrupt}><Square size={11} /> {pending === 'interrupt' || state === 'INTERRUPTING' ? 'Interrupting…' : 'Interrupt'} <Shortcut>Esc</Shortcut></button>
       </div>
     </form>
