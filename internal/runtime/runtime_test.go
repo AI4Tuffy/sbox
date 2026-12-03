@@ -108,3 +108,21 @@ func TestSerialBoundedReplay(t *testing.T) {
 		t.Fatal("serial stream did not end")
 	}
 }
+
+func TestSerialPanicBeyondReplayLimit(t *testing.T) {
+	var l lines
+	l.Write([]byte(strings.Repeat("x", 65536) + "Ker"))
+	l.Write([]byte("nel pan"))
+	l.Write([]byte("ic - not syncing"))
+	if !l.panicked {
+		t.Fatal("split panic after a truncated line went unreported")
+	}
+	l.Write([]byte("\r\n"))
+	first := l.list()
+	for range 201 {
+		l.Write([]byte("ok\n"))
+	}
+	if len(first) != 1 || len(first[0]) != 4096 || !l.panicked {
+		t.Fatal("captured diagnostics changed during ring reuse")
+	}
+}

@@ -17,6 +17,7 @@
 - [x] 原生 Pi 会话树按父 ID 和游标分页浏览。Pi 成功结束后在全 L2 拓扑空闲时自动保存恢复点。恢复后原生 clone 获得独立身份。真实 Pi 验证归档叶、暂存分叉和重新打开。
 - [ ] 没有保存 guest RAM 的历史条目仍可浏览，无法回到该条历史状态。
 - [x] 恢复日志与暂存目录不挂载给来宾。实际 SIGKILL 覆盖移动旧文件、部分新文件安装、回滚和 SQLite 提交前后，并对每个状态重放两次。等额 XFS 项目回退保留工作区根和原始文件 inode。托管 XFS 实测验证额度受限、两项目换入，以及 Pi 项目重标途中 SIGKILL 后回退。
+- [x] 真实 Pi 重启后打开 SQLite 提交的分支，即使弃用会话的修改时间更新。SIGKILL 恢复测试同步核对选中的会话文件、工作区和使用量。
 - [ ] 物理端到端 Pi 恢复门槛。`SBOX_HARDWARE_DIR` 指向已准备的 XFS 卷时，`python3 scripts/verify-pi-checkpoints.py` 以真实 Pi 和 L2 来宾测 20 次完整 REST 热恢复，再单独验证守护进程重启后的冷恢复。
 
 - [x] 真实 Pi、受控 TLS 上游、REST、Supervisor、SQLite 与命名空间 Guest 联调。覆盖用户 Interrupt 和预算 429 两条回收路径。

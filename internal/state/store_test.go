@@ -288,3 +288,34 @@ func TestTaskIndexReflectsCommittedLimitsAndSurvivesReplay(t *testing.T) {
 		t.Fatal("published index changed in place")
 	}
 }
+
+func TestNodeFailureCommitsDiagnosticsAndStateTogether(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	task := Task{ID: "failure", State: "RUNNING", Nodes: []Node{{Name: "worker", State: "READY"}, {Name: "peer", State: "READY"}}}
+	if err := s.Create(task); err != nil {
+		t.Fatal(err)
+	}
+	// A serialization error occurs after saving the failed node in the tx.
+	if err := s.RecordNodeFailure(task.ID, "worker", true, make(chan int)); err == nil {
+		t.Fatal("invalid diagnostic committed")
+	}
+	before, err := s.Get(task.ID)
+	if err != nil || before.Nodes[0].State != "READY" {
+		t.Fatal(before, err)
+	}
+	if err := s.RecordNodeFailure(task.ID, "worker", true, "oom"); err != nil {
+		t.Fatal(err)
+	}
+	after, err := s.Get(task.ID)
+	if err != nil || after.Nodes[0].State != "FAILED" || after.Nodes[1].State != "READY" || after.State != "RUNNING" {
+		t.Fatal(after, err)
+	}
+	events, err := s.Events(task.ID, 0)
+	if err != nil || len(events) != 3 || events[1].Kind != "runtime.error" || events[2].Kind != "task.state" {
+		t.Fatal(events, err)
+	}
+}
