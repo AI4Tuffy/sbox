@@ -27,71 +27,81 @@ func restorePhase(ctx context.Context, phase string) {
 
 // The saved guest still sees the same PCI devices, MAC and vsock CID. Each
 // local VMM needs its own host sockets and TAP while its predecessor is parked.
-func stageCHV(source, stage, socket, tap string) error {
+func stageCHV(source, stage, socket, tap, ramDir string) (ram string, err error) {
 	if err := os.Mkdir(stage, 0700); err != nil {
-		return err
+		return "", err
 	}
 	entries, err := os.ReadDir(source)
 	if err != nil {
-		return err
+		return "", err
 	}
 	for _, entry := range entries {
 		if !entry.Type().IsRegular() {
-			return fmt.Errorf("unexpected CHV snapshot entry %q", entry.Name())
+			return "", fmt.Errorf("unexpected CHV snapshot entry %q", entry.Name())
 		}
-		if entry.Name() != "config.json" {
+		if entry.Name() != "config.json" && entry.Name() != ramArchive {
 			if err := os.Link(filepath.Join(source, entry.Name()), filepath.Join(stage, entry.Name())); err != nil {
-				return err
+				return "", err
 			}
 		}
 	}
 	raw, err := os.ReadFile(filepath.Join(source, "config.json"))
 	if err != nil {
-		return err
+		return "", err
 	}
 	var config map[string]json.RawMessage
 	if err = json.Unmarshal(raw, &config); err != nil {
-		return err
+		return "", err
 	}
 	var vsock map[string]json.RawMessage
 	if err = json.Unmarshal(config["vsock"], &vsock); err != nil || vsock == nil {
-		return errors.New("missing snapshot vsock configuration")
+		return "", errors.New("missing snapshot vsock configuration")
 	}
 	vsock["socket"], err = json.Marshal(socket)
 	if err != nil {
-		return err
+		return "", err
 	}
 	config["vsock"], err = json.Marshal(vsock)
 	if err != nil {
-		return err
+		return "", err
 	}
 	var nets []map[string]json.RawMessage
 	if netData := config["net"]; len(netData) > 0 {
 		if err = json.Unmarshal(netData, &nets); err != nil {
-			return err
+			return "", err
 		}
 	}
 	if (tap == "" && len(nets) != 0) || (tap != "" && len(nets) != 1) {
-		return errors.New("saved VM network topology differs from current node")
+		return "", errors.New("saved VM network topology differs from current node")
 	}
 	if tap != "" {
 		if len(nets[0]["tap"]) == 0 {
-			return errors.New("saved VM has no managed TAP")
+			return "", errors.New("saved VM has no managed TAP")
 		}
 		nets[0]["tap"], err = json.Marshal(tap)
 		if err != nil {
-			return err
+			return "", err
 		}
 		config["net"], err = json.Marshal(nets)
 		if err != nil {
-			return err
+			return "", err
 		}
 	}
+	ram, err = stageGuestMemory(config, source, ramDir)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, retireRAM(ram))
+			ram = ""
+		}
+	}()
 	raw, err = json.Marshal(config)
 	if err != nil {
-		return err
+		return ram, err
 	}
-	return os.WriteFile(filepath.Join(stage, "config.json"), raw, 0600)
+	return ram, os.WriteFile(filepath.Join(stage, "config.json"), raw, 0600)
 }
 
 // While a replacement is tentative, keep its console and failure signals
@@ -201,9 +211,11 @@ func newSwitch(n *Node) *chvSwitch {
 }
 
 func (s *chvSwitch) prepare(ctx context.Context, m *Manager, source, stage string) error {
-	if err := stageCHV(source, stage, s.next.vsock, s.nextTap); err != nil {
+	ram, err := stageCHV(source, stage, s.next.vsock, s.nextTap, s.node.ramDir)
+	if err != nil {
 		return err
 	}
+	s.next.ramFile = ram
 	var cmd *exec.Cmd
 	args := []string{"--api-socket", "path=" + s.next.socket}
 	if l := s.node.network; l != nil {
@@ -391,7 +403,7 @@ func (s *chvSwitch) endCandidate(ctx context.Context) error {
 	if s.scopeCreated {
 		err = errors.Join(err, killGroup(ctx, s.next.group))
 	}
-	return err
+	return errors.Join(err, retireRAM(s.next.ramFile))
 }
 
 func (s *chvSwitch) resumeOld(ctx context.Context) error {
@@ -435,6 +447,9 @@ func (s *chvSwitch) retireOld(ctx context.Context) error {
 		return err
 	}
 	if err := killGroup(ctx, s.old.group); err != nil {
+		return err
+	}
+	if err := retireRAM(s.old.ramFile); err != nil {
 		return err
 	}
 	if err := os.WriteFile(filepath.Join(s.next.group, "memory.max"), []byte("max"), 0); err != nil {
@@ -523,7 +538,7 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 				clean = runParallel(len(switches), func(i int) error { return switches[i].endCandidate(recovery) })
 			}
 			if clean == nil {
-				clean = journal.rollback()
+				clean = journal.rollback(recovery)
 			}
 			if clean == nil {
 				clean = runParallel(len(switches), func(i int) error { return switches[i].resumeOld(recovery) })
@@ -553,6 +568,9 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 			return err
 		}
 		s.scopeCreated = true
+		if err := retireRAM(s.old.ramFile); err != nil {
+			return err
+		}
 		if err := os.WriteFile(filepath.Join(s.next.group, "memory.max"), []byte(strconv.FormatInt(headroom, 10)), 0); err != nil {
 			return err
 		}
@@ -562,7 +580,7 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 	}
 	err = runParallel(1+3*len(nodes), func(i int) error {
 		if i == 0 {
-			e := cloneWorkspace(ctx, filepath.Join(source, "workspace"), files.next)
+			e := m.prepareRestoreTree(ctx, task, filepath.Join(source, "workspace"), journal)
 			restorePhase(ctx, "XFS reflink ready")
 			return e
 		}
@@ -592,7 +610,7 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 	// Read-only exports bind the selected src inode only after that swap.
 	if err = runParallel(1+len(nodes), func(i int) error {
 		if i == 0 {
-			e := journal.place()
+			e := journal.place(ctx)
 			restorePhase(ctx, "durable workspace placed")
 			return e
 		}

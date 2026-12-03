@@ -1,0 +1,152 @@
+//go:build linux
+
+package runtime
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"syscall"
+)
+
+const (
+	guestRAMBytes = 128 << 20
+	ramArchive    = "sbox-ram.xfs"
+	ramZone       = "sbox_ram"
+)
+
+// A linked shared CHV memory zone is natively persisted by its backing file.
+// The guest and vhost-user share only one live generation. The archive and
+// every replacement get independent XFS inodes; the VMM never opens an archive.
+func (m *Manager) prepareRAM(ctx context.Context, n *Node) (string, error) {
+	parent := filepath.Join(filepath.Dir(n.spec.Workspace), ".sbox-live-ram")
+	dir := filepath.Join(parent, n.id)
+	for _, path := range []string{parent, dir} {
+		if err := os.Mkdir(path, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return "", err
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return "", err
+		}
+		if !info.IsDir() || info.Mode().Perm() != 0700 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+			return "", errors.New("guest RAM requires a private host directory")
+		}
+	}
+	root, err := openDirectory(dir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	// Parked and candidate VMMs each need one RAM file. The guest has no
+	// path to this directory, and this cap is independent of workspace limits.
+	if err := m.configureQuota(ctx, n.spec.TaskID+"/ram/"+n.id, dir, root, 2*guestRAMBytes+(16<<20), 64); err != nil {
+		return "", err
+	}
+	n.ramDir = dir
+	return newGuestRAM(dir, "")
+}
+
+func newGuestRAM(dir, archive string) (string, error) {
+	f, err := os.CreateTemp(dir, "live-*")
+	if err != nil {
+		return "", err
+	}
+	if archive == "" {
+		err = f.Truncate(guestRAMBytes)
+	} else {
+		err = cloneGuestRAM(archive, f)
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return "", errors.Join(err, os.Remove(f.Name()))
+	}
+	return f.Name(), nil
+}
+
+func cloneGuestRAM(src string, dest *os.File) error {
+	f, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() != guestRAMBytes {
+		return errors.New("invalid CHV RAM extent")
+	}
+	const ficlone = 0x40049409
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, dest.Fd(), ficlone, f.Fd())
+	if errno != 0 {
+		return fmt.Errorf("reflink guest RAM: %w", errno)
+	}
+	return nil
+}
+
+func captureRAM(path, dir string) error {
+	if path == "" {
+		return nil // Historical memfd snapshots are captured by CHV.
+	}
+	dest, err := os.OpenFile(filepath.Join(dir, ramArchive), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	err = cloneGuestRAM(path, dest)
+	if err == nil {
+		err = dest.Sync()
+	}
+	return errors.Join(err, dest.Close())
+}
+
+func retireRAM(name string) error {
+	if name == "" {
+		return nil
+	}
+	if err := os.Remove(name); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func stageGuestMemory(config map[string]json.RawMessage, source, dir string) (string, error) {
+	var memory map[string]json.RawMessage
+	if err := json.Unmarshal(config["memory"], &memory); err != nil {
+		return "", err
+	}
+	var zones []map[string]json.RawMessage
+	if raw := memory["zones"]; raw != nil {
+		if err := json.Unmarshal(raw, &zones); err != nil {
+			return "", err
+		}
+	}
+	archive := filepath.Join(source, ramArchive)
+	if len(zones) == 0 {
+		_, err := os.Lstat(archive)
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil // Stock CHV snapshots from previous releases.
+		}
+		return "", errors.New("unexpected RAM file for anonymous guest memory")
+	}
+	if len(zones) != 1 || string(zones[0]["id"]) != `"sbox_ram"` || string(zones[0]["shared"]) != "true" {
+		return "", errors.New("unrecognized guest memory zone")
+	}
+	path, err := newGuestRAM(dir, archive)
+	if err != nil {
+		return "", err
+	}
+	zones[0]["file"], err = json.Marshal(path)
+	if err == nil {
+		memory["zones"], err = json.Marshal(zones)
+	}
+	if err == nil {
+		config["memory"], err = json.Marshal(memory)
+	}
+	if err != nil {
+		return "", errors.Join(err, retireRAM(path))
+	}
+	return path, nil
+}

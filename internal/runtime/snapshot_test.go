@@ -44,11 +44,11 @@ func TestRestoreStagingIsOutsideWorkspace(t *testing.T) {
 	name := filepath.Base(journal.files.stage)
 	writeFixture(t, filepath.Join(workspace, name), "original user file")
 	writeFixture(t, filepath.Join(journal.files.next, name), "snapshot user file")
-	if err := journal.place(); err != nil {
+	if err := journal.place(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	assertRestoreContent(t, filepath.Join(workspace, name), "snapshot user file")
-	if err := journal.rollback(); err != nil {
+	if err := journal.rollback(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	assertRestoreContent(t, filepath.Join(workspace, name), "original user file")
@@ -141,7 +141,7 @@ func TestRestoreRollbackQuiescesEveryModifiedVMBeforeWorkspaceSwap(t *testing.T)
 	makeFixtureDir(t, journal.files.next)
 	writeFixture(t, filepath.Join(workspace, "marker"), "original")
 	writeFixture(t, filepath.Join(journal.files.next, "marker"), "target")
-	if err := journal.place(); err != nil {
+	if err := journal.place(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 
