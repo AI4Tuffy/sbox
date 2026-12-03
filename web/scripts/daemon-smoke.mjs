@@ -164,7 +164,7 @@ async function restorePiCheckpoint(page, point) {
     && response.request().method() === 'POST', { timeout: 25000 })
   await restore.click()
   const response = await restored
-  assert.equal(response.status(), 204, await response.text())
+  if (response.status() !== 204) assert.fail(`Restore returned HTTP ${response.status()}: ${await response.text()}`)
   await expect(page.getByText(`Restored ${point.tag}`, { exact: true })).toBeVisible()
   const output = await page.request.get(resource + '/artifacts/out/qualification.txt')
   assert.equal(await output.text(), 'original')
@@ -186,12 +186,16 @@ try {
     await coldTask(page)
     if (process.env.SBOX_TIMELINE_FIXTURE) await persistedHistory(page, process.env.SBOX_TIMELINE_FIXTURE)
   }
+  const session = (await page.context().cookies()).find(({ name }) => name === 'sbox_session')
+  assert.ok(session?.httpOnly)
   await page.getByRole('button', { name: 'Sign out' }).click()
   await expect(page.getByRole('heading', { name: 'Connect to SBOX' })).toBeVisible()
   await page.reload()
   await expect(page.getByRole('heading', { name: 'Connect to SBOX' })).toBeVisible()
+  const revoked = await page.request.get('/api/v1/tasks', { headers: { Cookie: `${session.name}=${session.value}` } })
+  assert.equal(revoked.status(), 401)
   assert.equal(failures.length, 0, failures.join('\n'))
-  console.log('PASS embedded workbench, HttpOnly login/logout, task creation, persisted selection, live replay, and fail-closed terminal')
+  console.log('PASS embedded workbench HttpOnly login, durable cookie revocation and sign-in screen after reload')
 } finally {
   await browser.close()
 }
