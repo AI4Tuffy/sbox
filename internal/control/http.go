@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -324,7 +325,15 @@ func (c *Core) task(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		} else if path, ok := strings.CutPrefix(rest, "snapshots/"); ok && r.Method == "POST" && strings.HasSuffix(path, "/restore") {
-			e = c.checkpoint(r.Context(), id, "", strings.TrimSuffix(path, "/restore"))
+			ctx := r.Context()
+			if r.Header.Get("X-Sbox-Restore-Profile") == "1" && os.Getenv("SBOX_QUALIFY_RESTORE_PROFILE") == "1" {
+				start := time.Now()
+				ctx = rt.WithRestoreObserver(ctx, func(phase string) {
+					log.Printf("SBOX REST restore phase +%s %s", time.Since(start), phase)
+				})
+				defer rt.ObserveRestorePhase(ctx, "HTTP response written")
+			}
+			e = c.checkpoint(ctx, id, "", strings.TrimSuffix(path, "/restore"))
 		} else {
 			jsonOut(w, 404, map[string]string{"error": "unknown task operation"})
 			return

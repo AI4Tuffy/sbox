@@ -541,6 +541,17 @@ func (s *Store) FinishCharge(id string, held, actual Usage, basis string, report
 		return nil
 	})
 }
+
+// Snapshot resolves an immutable checkpoint by its primary key while enforcing task ownership.
+func (s *Store) Snapshot(task, id string) (sn Snapshot, err error) {
+	var body []byte
+	if err := s.db.QueryRow("SELECT body FROM snapshots WHERE id=? AND task=?", id, task).Scan(&body); err != nil {
+		return sn, err
+	}
+	err = json.Unmarshal(body, &sn)
+	return sn, err
+}
+
 func (s *Store) Snapshots(id string) ([]Snapshot, error) {
 	rows, e := s.db.Query("SELECT body FROM snapshots WHERE task=? ORDER BY rowid", id)
 	if e != nil {

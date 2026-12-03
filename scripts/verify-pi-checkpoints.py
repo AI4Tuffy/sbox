@@ -124,6 +124,7 @@ def daemon(data, work, env, crash_at_exit=False):
         proc = subprocess.Popen(["systemd-run", "--scope", "--quiet", "--slice=" + slice_name, "--unit", unit,
                                  binary, "-listen", "127.0.0.1:0", "-data", data], env=env, stdout=log, stderr=log, umask=0o077)
         completed = False
+        profile_requested = False
         try:
             deadline = time.monotonic() + 30
             while True:
@@ -136,9 +137,14 @@ def daemon(data, work, env, crash_at_exit=False):
                 time.sleep(.02)
             base = ready[1]
 
-            def request(route, body=None, raw=False):
+            def request(route, body=None, raw=False, profile=False):
+                nonlocal profile_requested
+                headers = {"Authorization": "Bearer " + token, "Content-Type": "application/json"}
+                if profile:
+                    profile_requested = True
+                    headers["X-Sbox-Restore-Profile"] = "1"
                 req = urllib.request.Request(base + "/api/v1/tasks" + route,
-                                             headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+                                             headers=headers,
                                              data=None if body is None else json.dumps(body).encode())
                 try:
                     with urllib.request.urlopen(req, timeout=180) as response:
@@ -149,6 +155,19 @@ def daemon(data, work, env, crash_at_exit=False):
                 return payload if raw else json.loads(payload) if payload else None
 
             yield request
+            transcript = os.pread(log.fileno(), 65536, 0).decode(errors="replace")
+            trace = [line for line in transcript.splitlines() if "SBOX REST restore phase " in line]
+            for line in trace:
+                print(line, flush=True)
+            if profile_requested:
+                required = ("agent frozen", "XFS reflink ready", "durable workspace placed", "workspace remounted",
+                            "Pi canonical fork published and synced", "Pi canonical fork reopened", "SQLite restore committed",
+                            "Pi restore journal finalized", "HTTP response written")
+                phases = [line.split("SBOX REST restore phase ", 1)[1].split(" ", 1)[1] for line in trace]
+                resumed = any("vCPUs resumed" in phase for phase in phases)
+                retired = any(phase.startswith(("previous VM removed", "previous VM retired")) for phase in phases)
+                if any(phase not in phases for phase in required) or not resumed or not retired or phases.count("HTTP response written") != 1:
+                    raise RuntimeError(f"expected one complete REST restore profile, got {phases}")
             completed = True
         except BaseException:
             transcript = os.pread(log.fileno(), 65536, 0).decode(errors="replace")
@@ -220,9 +239,9 @@ def expect_file(api, route, expected):
         raise RuntimeError(f"expected workspace witness {expected}, got {result!r}")
 
 
-def restore(api, route, point):
+def restore(api, route, point, profile=False):
     start = time.perf_counter_ns()
-    api(route + "/snapshots/" + urllib.parse.quote(point["id"], safe="") + "/restore", {})
+    api(route + "/snapshots/" + urllib.parse.quote(point["id"], safe="") + "/restore", {}, profile=profile)
     elapsed = (time.perf_counter_ns() - start) / 1e6
     task = api(route)
     if task["state"] != "IDLE" or task.get("snapshot_id") != point["id"]:
@@ -254,7 +273,8 @@ def exercise(data, work, server):
                SBOX_QUOTA_REGISTRY=str(data / "quota"), SBOX_MODEL_ORIGIN=f"https://127.0.0.1:{server.server_port}",
                SBOX_MODEL_KEY=MODEL_KEY, SBOX_MODEL="checkpoint-fixture", SBOX_MODEL_API="anthropic-messages",
                SBOX_MODEL_INPUT_LIMIT="32768", SSL_CERT_FILE=str(work / "cert.pem"),
-               SBOX_INPUT_NUSD="0", SBOX_CACHED_NUSD="0", SBOX_CACHE_WRITE_NUSD="0", SBOX_OUTPUT_NUSD="0")
+               SBOX_INPUT_NUSD="0", SBOX_CACHED_NUSD="0", SBOX_CACHE_WRITE_NUSD="0", SBOX_OUTPUT_NUSD="0",
+               SBOX_QUALIFY_RESTORE_PROFILE="1")
     with daemon(data, work, env, crash_at_exit=True) as api:
         task = api("", {"name": "Pi L2 checkpoint qualification", "nodes": [{"name": "worker", "level": "L2"}]})
         route = "/" + task["id"]
@@ -275,6 +295,11 @@ def exercise(data, work, server):
         p95 = sorted(warm)[math.ceil(.95 * SAMPLES) - 1]
         print("MEASURE real Pi + L2 full REST warm restore samples (ms): " + ", ".join(f"{ms:.3f}" for ms in warm), flush=True)
         print(f"MEASURE real Pi + L2 full REST warm restore n={SAMPLES} P95={p95:.3f} ms (gate <=80 ms)", flush=True)
+        run_turn(api, route, server, MUTATION_TURN)
+        profile_ms = restore(api, route, original, profile=True)
+        expect_file(api, route, "original")
+        run_turn(api, route, server, PROBE_TURN)
+        print(f"MEASURE separate profiled REST restore: {profile_ms:.3f} ms", flush=True)
         run_turn(api, route, server, MUTATION_TURN)
         expect_file(api, route, "changed")
         before = api(route)["used_tokens"]

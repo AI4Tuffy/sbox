@@ -25,39 +25,39 @@ const (
 // A linked shared CHV memory zone is natively persisted by its backing file.
 // The guest and vhost-user share only one live generation. The archive and
 // every replacement get independent XFS inodes; the VMM never opens an archive.
-func (m *Manager) prepareRAM(ctx context.Context, n *Node) (string, error) {
+func (m *Manager) prepareRAMDirectory(ctx context.Context, n *Node) error {
 	parent := filepath.Join(filepath.Dir(n.spec.Workspace), ".sbox-live-ram")
 	dir := filepath.Join(parent, n.id)
 	for _, path := range []string{parent, dir} {
 		if err := os.Mkdir(path, 0700); err != nil && !errors.Is(err, os.ErrExist) {
-			return "", err
+			return err
 		}
 		info, err := os.Lstat(path)
 		if err != nil {
-			return "", err
+			return err
 		}
 		if !info.IsDir() || info.Mode().Perm() != 0700 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
-			return "", errors.New("guest RAM requires a private host directory")
+			return errors.New("guest RAM requires a private host directory")
 		}
 	}
 	root, err := openDirectory(dir)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer root.Close()
 	// Parked and candidate VMMs each need one RAM file. The guest has no
 	// path to this directory, and this cap is independent of workspace limits.
 	if err := m.configureQuota(ctx, n.spec.TaskID+"/ram/"+n.id, dir, root, 2*guestRAMBytes+(16<<20), 64); err != nil {
-		return "", err
+		return err
 	}
 	n.ramDir = dir
-	if m.cfg.AnonymousRAM {
-		return "", nil
-	}
-	return newGuestRAM(dir, "")
+	return nil
 }
 
 func newGuestRAM(dir, archive string) (string, error) {
+	if !filepath.IsAbs(dir) {
+		return "", errors.New("guest RAM requires a quota-controlled directory")
+	}
 	f, err := os.CreateTemp(dir, "live-*")
 	if err != nil {
 		return "", err

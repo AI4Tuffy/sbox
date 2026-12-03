@@ -368,6 +368,21 @@ run_hosted_gate() {
     esac
 }
 
+prepare_iperf3() {
+    local work=$1 source="$1/iperf-3.22.1"
+    verified_download 'https://downloads.es.net/pub/iperf/iperf-3.22.1.tar.gz' \
+        "$work/iperf3.tar.gz" de018b5252e2a7068c89fac8b35a295d83334f2b7814aa9532a2a8107b04a4a9 || return 1
+    tar -xzf "$work/iperf3.tar.gz" -C "$work" || return 1
+    # Upstream's 65507-byte maximum batches >1000 of our 64-byte
+    # datagrams. Limit one system call to 64 segments for Linux UDP_SEGMENT.
+    grep -qx '#define GSO_BF_MAX_SIZE MAX_UDP_BLOCKSIZE' "$source/src/iperf.h" || return 1
+    sed -i 's/^#define GSO_BF_MAX_SIZE MAX_UDP_BLOCKSIZE$/#define GSO_BF_MAX_SIZE 4096/' "$source/src/iperf.h" || return 1
+    (cd -- "$source" && ./configure --disable-shared --without-openssl && make -j"$(nproc)") || return 1
+    install -m 0755 "$source/src/iperf3" "$work/bin/iperf3" || return 1
+    "$work/bin/iperf3" --version || return 1
+    rm -rf -- "$source" "$work/iperf3.tar.gz"
+}
+
 prepare_iperf() {
     local work=$1 source="$1/iperf-2.2.2"
     verified_download 'https://downloads.sourceforge.net/project/iperf2/iperf-2.2.2.tar.gz' \
@@ -383,7 +398,7 @@ prepare_iperf() {
 }
 
 run_workloads() {
-    local label traffic_tool=iperf
+    local label traffic_tool=iperf gsro=0
     if ! make build |& tee "$evidence/sboxd-build.log"; then
         record_status 'Hosted sboxd build' FAIL
         failed=true
@@ -410,14 +425,17 @@ run_workloads() {
             unavailable=true
         else
             if [[ $label == loaded-api ]]; then
-                if prepare_iperf "$stage" |& tee "$evidence/iperf-build.log"; then
+                if prepare_iperf3 "$stage" |& tee "$evidence/iperf3-build.log"; then
+                    traffic_tool="$stage/bin/iperf3"
+                    gsro=1
+                elif prepare_iperf "$stage" |& tee "$evidence/iperf-build.log"; then
                     traffic_tool="$stage/bin/iperf"
                 else
                     printf 'Using distribution iperf2 after the pinned mmsg build was unavailable\n'
                 fi
             fi
             run_hosted_gate "$label" sudo -n env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 \
-                "${runtime[@]}" "SBOX_QUALIFY_CONTROL_SLICE=$agent_slice" "SBOX_QUALIFY_IPERF=$traffic_tool" \
+                "${runtime[@]}" "SBOX_QUALIFY_CONTROL_SLICE=$agent_slice" "SBOX_QUALIFY_IPERF=$traffic_tool" "SBOX_QUALIFY_GSRO=$gsro" \
                 timeout --signal=INT --kill-after=30s 8m python3 "$repo/scripts/verify-task-workloads.py" --gate "$label"
         fi
     done
@@ -468,7 +486,7 @@ full() {
     local terminal_ret=0
     target_slice="sboxqualification${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}targets.slice"
     agent_slice="sboxqualification${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}agent.slice"
-    local runtime=() packages=(crun debootstrap erofs-utils xfsprogs iproute2 nftables tcpdump socat openssl iperf)
+    local runtime=() packages=(crun debootstrap erofs-utils xfsprogs iproute2 nftables tcpdump socat openssl ethtool iperf)
     stage=$(mktemp -d --tmpdir="$runner_temp" sbox-physical.XXXXXXXX)
     trap cleanup_full EXIT
     trap 'exit 143' TERM
@@ -534,7 +552,7 @@ full() {
     printf 'Hosted CPU assignments: control=%s, compute=%s\n' "${cpus%% *}" "${cpus#* }"
     make_slice "$agent_slice" "${cpus%% *}"
     make_slice "$target_slice" "${cpus#* }"
-    runtime=(SBOX_CHV_DEMAND_PAGING=1 "SBOX_HARDWARE_DIR=$mounts/data" "SBOX_ROOTFS=$mounts/root" "SBOX_AGENT_ROOTFS=$mounts/agent"
+    runtime=(SBOX_HARDWARE_COMPARE_PAGING=1 "SBOX_HARDWARE_DIR=$mounts/data" "SBOX_ROOTFS=$mounts/root" "SBOX_AGENT_ROOTFS=$mounts/agent"
         "SBOX_GUEST=$guest" "SBOX_SBX=$sbx" "SBOX_BASE_IMAGE=$stage/base.erofs"
         "SBOX_TARGETS_CGROUP=/sys/fs/cgroup/$target_slice" "SBOX_AGENT_CGROUP=/sys/fs/cgroup/$agent_slice"
         "SBOX_CLOUD_HYPERVISOR=$stage/bin/cloud-hypervisor" "SBOX_VIRTIOFSD=$stage/bin/virtiofsd"

@@ -94,13 +94,16 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 	// It can enter its private namespaces while the host provisions the TAP.
 	var ram string
 	startupJobs := 2
-	if n.spec.Level == "L2" {
+	if n.spec.Level == "L2" && !m.cfg.AnonymousRAM {
 		startupJobs++
 	}
 	if err := runParallel(startupJobs, func(i int) error {
 		if i == 2 {
+			if err := m.prepareRAMDirectory(ctx, n); err != nil {
+				return err
+			}
 			var err error
-			ram, err = m.prepareRAM(ctx, n)
+			ram, err = newGuestRAM(n.ramDir, "")
 			n.bootPhase("guest RAM ready")
 			return err
 		}

@@ -455,6 +455,23 @@ func (m *Manager) restoreWithJournal(ctx context.Context, nodes []*Node, source,
 	if err := validateRestoreSource(source, expect); err != nil {
 		return err
 	}
+	// Anonymous VMs need no RAM project. A node opened from a historical
+	// file-backed snapshot acquires its private quota before staging any bytes.
+	for _, n := range nodes {
+		if n.ramDir != "" {
+			continue
+		}
+		err := requireSnapshotEntry(filepath.Join(source, n.id, ramArchive), 0)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if err := m.prepareRAMDirectory(ctx, n); err != nil {
+			return err
+		}
+	}
 	park := !m.cfg.DiskRollback && nodes[0].vm.current.Load() != nil
 	if park {
 		for _, n := range nodes {
@@ -481,6 +498,7 @@ func (m *Manager) restoreWithJournal(ctx context.Context, nodes []*Node, source,
 	if err != nil {
 		return err
 	}
+	restorePhase(ctx, "agent frozen")
 	defer func() {
 		if thaw != nil {
 			err = errors.Join(err, thaw())
@@ -490,6 +508,7 @@ func (m *Manager) restoreWithJournal(ctx context.Context, nodes []*Node, source,
 	if err != nil {
 		return err
 	}
+	restorePhase(ctx, "durable journal created")
 	files := &journal.files
 	rollback := filepath.Join(filepath.Dir(source), ".rollback-"+journal.ID)
 	if err = os.Mkdir(rollback, 0700); err != nil {
@@ -522,6 +541,7 @@ func (m *Manager) restoreWithJournal(ctx context.Context, nodes []*Node, source,
 			}
 		}
 		err = errors.Join(err, os.RemoveAll(rollback), journal.cleanup())
+		restorePhase(ctx, "disk rollback images and journal removed")
 	}()
 	for _, n := range nodes {
 		if err := m.detachFilesystem(ctx, n.vm); err != nil {
@@ -532,14 +552,17 @@ func (m *Manager) restoreWithJournal(ctx context.Context, nodes []*Node, source,
 	if err := m.prepareRestoreTree(ctx, expect.TaskID, filepath.Join(source, "workspace"), journal); err != nil {
 		return err
 	}
+	restorePhase(ctx, "XFS reflink ready")
 	if err := whilePaused(ctx, nodes, func() error {
 		return runParallel(len(nodes), func(i int) error { n := nodes[i]; return captureVM(ctx, n, filepath.Join(rollback, n.id)) })
 	}); err != nil {
 		return err
 	}
+	restorePhase(ctx, "previous VM captured for rollback")
 	if err := journal.place(ctx); err != nil {
 		return err
 	}
+	restorePhase(ctx, "durable workspace placed")
 	for _, n := range nodes {
 		image := filepath.Join(source, n.id)
 		modified = append(modified, n)
@@ -550,11 +573,13 @@ func (m *Manager) restoreWithJournal(ctx context.Context, nodes []*Node, source,
 			return err
 		}
 	}
+	restorePhase(ctx, "previous VM removed and selected vCPUs resumed")
 	for _, n := range nodes {
 		if err := m.attachFilesystem(ctx, n.vm); err != nil {
 			return err
 		}
 	}
+	restorePhase(ctx, "workspace remounted")
 	if commitSession != nil {
 		err := thaw()
 		thaw = nil
@@ -569,6 +594,7 @@ func (m *Manager) restoreWithJournal(ctx context.Context, nodes []*Node, source,
 		return err
 	}
 	committed = true
+	restorePhase(ctx, "durable commit accepted")
 	return nil
 }
 

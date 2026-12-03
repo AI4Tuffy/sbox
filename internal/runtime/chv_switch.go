@@ -18,6 +18,12 @@ import (
 
 type restoreTraceKey struct{}
 
+func WithRestoreObserver(ctx context.Context, observe func(string)) context.Context {
+	return context.WithValue(ctx, restoreTraceKey{}, observe)
+}
+
+func ObserveRestorePhase(ctx context.Context, phase string) { restorePhase(ctx, phase) }
+
 // Qualification supplies a timeline on a separate, untimed restore.
 func restorePhase(ctx context.Context, phase string) {
 	if observe, ok := ctx.Value(restoreTraceKey{}).(func(string)); ok {
@@ -655,50 +661,51 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 			return err
 		}
 	}
-	err = runParallel(1+3*len(nodes), func(i int) error {
+	// Moving an export requires every old guest to be parked. It does not
+	// require the independent replacement VMMs to finish restoring RAM.
+	// Candidates stay paused until both sides have completed successfully.
+	err = runParallel(1+len(switches), func(i int) error {
 		if i == 0 {
-			e := m.prepareRestoreTree(ctx, task, filepath.Join(source, "workspace"), journal)
-			restorePhase(ctx, "XFS reflink ready")
-			return e
+			err := runParallel(1+len(switches), func(j int) error {
+				if j == 0 {
+					err := m.prepareRestoreTree(ctx, task, filepath.Join(source, "workspace"), journal)
+					restorePhase(ctx, "XFS reflink ready")
+					return err
+				}
+				err := switches[j-1].park(ctx)
+				restorePhase(ctx, "previous VM parked")
+				return err
+			})
+			if err != nil {
+				return err
+			}
+			err = journal.place(ctx)
+			restorePhase(ctx, "durable workspace placed")
+			return err
 		}
-		s := switches[(i-1)/3]
-		switch (i - 1) % 3 {
-		case 0:
+		s := switches[i-1]
+		prepareVM := func() error {
 			return s.prepare(ctx, m, filepath.Join(source, s.node.id), filepath.Join(metadata, s.node.id))
-		case 1:
-			// A private read-only bind pins the src inode. Install the target
-			// workspace first, then bind its src for these nodes.
-			if s.node.spec.SourceReadOnly {
-				return nil
+		}
+		// A read-only export pins the selected src inode, so its filesystem
+		// server must start after placement at the canonical path.
+		if s.node.spec.SourceReadOnly {
+			return prepareVM()
+		}
+		if err := runParallel(2, func(j int) error {
+			if j == 0 {
+				return prepareVM()
 			}
 			s.fsStarted = true
 			return m.startFilesystem(ctx, s.nextFS, true)
-		default:
-			e := s.park(ctx)
-			restorePhase(ctx, "previous VM parked")
-			return e
+		}); err != nil {
+			return err
 		}
+		err := addFilesystem(ctx, s.nextFS)
+		restorePhase(ctx, "virtiofs PCI device added")
+		return err
 	})
 	if err != nil {
-		return err
-	}
-	// Paused guests cannot access files or process the ACPI hotplug until
-	// resume. Install the PCI device while XFS swaps and syncs the workspace.
-	// Read-only exports bind the selected src inode only after that swap.
-	if err = runParallel(1+len(nodes), func(i int) error {
-		if i == 0 {
-			e := journal.place(ctx)
-			restorePhase(ctx, "durable workspace placed")
-			return e
-		}
-		s := switches[i-1]
-		if s.node.spec.SourceReadOnly {
-			return nil
-		}
-		e := addFilesystem(ctx, s.nextFS)
-		restorePhase(ctx, "virtiofs PCI device added")
-		return e
-	}); err != nil {
 		return err
 	}
 	if err = runParallel(len(nodes), func(i int) error {

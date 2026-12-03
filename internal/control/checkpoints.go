@@ -2,7 +2,6 @@ package control
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -188,15 +187,10 @@ func (c *Core) checkpoint(ctx context.Context, id, tag, snapID string) error {
 	if !cold && (s == nil || len(nodes) != len(t.Nodes) || t.State != "IDLE") {
 		return conflict("restore requires an idle task or a stopped Pi task")
 	}
-	ss, e := c.Store.Snapshots(id)
+	sn, e := c.Store.Snapshot(id, snapID)
 	if e != nil {
 		return e
 	}
-	i := slices.IndexFunc(ss, func(sn state.Snapshot) bool { return sn.ID == snapID })
-	if i < 0 {
-		return sql.ErrNoRows
-	}
-	sn := ss[i]
 	checkpoint := filepath.Join(root, sn.ID)
 	b.workspace.Lock()
 	defer b.workspace.Unlock()
@@ -234,6 +228,7 @@ func (c *Core) restoreCheckpoint(ctx context.Context, id string, b *live, s *age
 	if err != nil {
 		return err
 	}
+	rt.ObserveRestorePhase(ctx, "Pi previous session checked")
 	operation := state.ID()
 	stage, final := rt.RestoredSessionPaths(operation)
 	workspace := c.workspace(id)
@@ -244,27 +239,40 @@ func (c *Core) restoreCheckpoint(ctx context.Context, id string, b *live, s *age
 			return err
 		}
 		defer dir.Close()
-		archive, err := stageSession(dir, stage, checkpoint, sn.Session)
+		published, err := persistPiFork(ctx, dir, checkpoint, sn.Session, sn.Leaf, final)
 		if err != nil {
 			return err
 		}
+		if !published {
+			archive, err := stageSession(dir, stage, checkpoint, sn.Session)
+			if err != nil {
+				return err
+			}
+			rt.ObserveRestorePhase(ctx, "Pi legacy archive staged")
+			switchAttempted = true
+			if err := s.Switch(ctx, sessionPrefix+archive); err != nil {
+				return err
+			}
+			rt.ObserveRestorePhase(ctx, "Pi legacy archive opened")
+			if err := s.Clone(ctx); err != nil {
+				return err
+			}
+			rt.ObserveRestorePhase(ctx, "Pi native legacy clone completed")
+			path, err := s.SessionPath(ctx)
+			if err != nil {
+				return err
+			}
+			rt.ObserveRestorePhase(ctx, "Pi legacy clone path confirmed")
+			if err := publishSession(dir, stage, path, final); err != nil {
+				return err
+			}
+		}
+		rt.ObserveRestorePhase(ctx, "Pi canonical fork published and synced")
 		switchAttempted = true
-		if err := s.Switch(ctx, sessionPrefix+archive); err != nil {
-			return err
-		}
-		if err := s.Clone(ctx); err != nil {
-			return err
-		}
-		path, err := s.SessionPath(ctx)
-		if err != nil {
-			return err
-		}
-		if err := publishSession(dir, stage, path, final); err != nil {
-			return err
-		}
 		if err := s.Switch(ctx, sessionPrefix+final); err != nil {
 			return err
 		}
+		rt.ObserveRestorePhase(ctx, "Pi canonical fork reopened")
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		if err = ctx.Err(); err != nil {
@@ -282,6 +290,7 @@ func (c *Core) restoreCheckpoint(ctx context.Context, id string, b *live, s *age
 				return err
 			}
 		}
+		rt.ObserveRestorePhase(ctx, "SQLite restore committed")
 		return nil
 	})
 	if errors.Is(err, rt.ErrRestoreCommitUnknown) {
@@ -301,6 +310,7 @@ func (c *Core) restoreCheckpoint(ctx context.Context, id string, b *live, s *age
 			err = errors.Join(err, c.release(id, b, true), c.set(id, "FAILED"))
 		}
 	}
+	rt.ObserveRestorePhase(ctx, "Pi restore journal finalized")
 	if rt.RestoreCommitted(err) {
 		c.event(id, "runtime.error", textData("restore committed with a cleanup error: "+err.Error()))
 	}

@@ -1,7 +1,9 @@
 package control
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -140,6 +142,8 @@ func TestRealPiCompletedTurnMatchesArchivedLeaf(t *testing.T) {
 		t.Skip("SBOX_PI_BIN is required for the real Pi protocol check")
 	}
 	const originalPrompt = "Return a short confirmation."
+	const abandonedPrompt = "This turn belongs only to the abandoned branch."
+	const fastPrompt = "Continue the restored branch with a new turn."
 	const restartPrompt = "Confirm the restored conversation."
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/messages" || r.Header.Get("x-api-key") != "test-task-token" {
@@ -148,8 +152,11 @@ func TestRealPiCompletedTurnMatchesArchivedLeaf(t *testing.T) {
 			return
 		}
 		body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-		if err != nil || strings.Contains(string(body), restartPrompt) && !strings.Contains(string(body), originalPrompt) {
-			t.Error("restarted Pi did not send the archived conversation in its provider request")
+		transcript := string(body)
+		restoring := strings.Contains(transcript, fastPrompt) || strings.Contains(transcript, restartPrompt)
+		if err != nil || restoring && (!strings.Contains(transcript, originalPrompt) || strings.Contains(transcript, abandonedPrompt)) ||
+			strings.Contains(transcript, restartPrompt) && !strings.Contains(transcript, fastPrompt) {
+			t.Error("real Pi did not send the expected independent branch in its provider request")
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -206,6 +213,28 @@ func TestRealPiCompletedTurnMatchesArchivedLeaf(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Logf("real Pi turn %d matches persisted entry %s", event.CheckpointTimestamp, archive)
+			originalBytes, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkpoint := t.TempDir()
+			archivedDir := filepath.Join(checkpoint, "sessions")
+			if err := os.Mkdir(archivedDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			originalName := filepath.Base(path)
+			archiveFile := filepath.Join(archivedDir, originalName)
+			if err := os.WriteFile(archiveFile, originalBytes, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Prompt(abandonedPrompt); err != nil {
+				t.Fatal(err)
+			}
+			awaitPiFixtureTurn(t, ctx, s)
+			abandonedBytes, err := os.ReadFile(path)
+			if err != nil || !bytes.Contains(abandonedBytes, []byte(abandonedPrompt)) {
+				t.Fatalf("original native session did not record its abandoned turn: %v", err)
+			}
 			stage, final := rt.RestoredSessionPaths("abcdef1234567890abcdef12")
 			dir, err := os.OpenRoot(sessions)
 			if err != nil {
@@ -213,7 +242,7 @@ func TestRealPiCompletedTurnMatchesArchivedLeaf(t *testing.T) {
 			}
 			defer dir.Close()
 			segment := time.Now()
-			staged, err := stageSession(dir, stage, root, sessionPrefix+filepath.Base(path))
+			staged, err := stageSession(dir, stage, checkpoint, sessionPrefix+originalName)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -254,11 +283,53 @@ func TestRealPiCompletedTurnMatchesArchivedLeaf(t *testing.T) {
 			if err := dir.RemoveAll(stage); err != nil {
 				t.Fatal(err)
 			}
+			if err := s.Switch(ctx, path); err != nil {
+				t.Fatal(err)
+			}
+			const rejected = "restored-rejected.jsonl"
+			ready, err := persistPiFork(ctx, dir, checkpoint, sessionPrefix+originalName, archive, rejected)
+			if err != nil || !ready {
+				t.Fatalf("could not stage the rejected Pi fork: %v", err)
+			}
+			if err := s.Switch(ctx, filepath.Join(sessions, rejected)); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Switch(ctx, path); err != nil {
+				t.Fatal(err)
+			}
+			if actual, err := s.SessionPath(ctx); err != nil || actual != path {
+				t.Fatalf("Pi could not resume the live branch after rejecting a staged fork: %q %v", actual, err)
+			}
+			if err := dir.Remove(rejected); err != nil {
+				t.Fatal(err)
+			}
+			const fast = "restored-fast.jsonl"
+			segment = time.Now()
+			published, err := persistPiFork(ctx, dir, checkpoint, sessionPrefix+originalName, archive, fast)
+			if err != nil || !published {
+				t.Fatalf("could not directly publish a compatible Pi fork: %t %v", published, err)
+			}
+			fastPublish := time.Since(segment)
+			assertPiForkEquivalent(t, dir, final, fast, sessionPrefix+originalName)
+			canonical := filepath.Join(sessions, fast)
+			segment = time.Now()
+			if err := s.Switch(ctx, canonical); err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("Pi direct native restore segments: publish=%s switch=%s", fastPublish, time.Since(segment))
+			if err := s.Prompt(fastPrompt); err != nil {
+				t.Fatal(err)
+			}
+			awaitPiFixtureTurn(t, ctx, s)
+			for file, want := range map[string][]byte{path: abandonedBytes, archiveFile: originalBytes} {
+				if actual, err := os.ReadFile(file); err != nil || !bytes.Equal(actual, want) {
+					t.Fatalf("new Pi turn changed its original or immutable archive %s: %v", file, err)
+				}
+			}
 			later := time.Now().Add(time.Minute)
 			if err := os.Chtimes(path, later, later); err != nil {
 				t.Fatal(err)
 			}
-			canonical := filepath.Join(sessions, final)
 			args := agent.Argv("pi", "fixture", canonical)
 			restart, stop := context.WithCancel(ctx)
 			relaunch := exec.CommandContext(restart, pi, append(args[1:], "--no-tools", "--session-dir", sessions)...)
@@ -279,22 +350,51 @@ func TestRealPiCompletedTurnMatchesArchivedLeaf(t *testing.T) {
 			if err := reopened.Prompt(restartPrompt); err != nil {
 				t.Fatal(err)
 			}
-			for {
-				select {
-				case restarted, ok := <-reopened.Events():
-					if !ok || restarted.TurnFailed {
-						t.Fatalf("restarted Pi did not complete its real provider request: %s", restarted.Data)
-					}
-					if restarted.TurnEnded {
-						t.Log("real restarted Pi resumed the committed transcript after temporary archive cleanup and despite the abandoned session's newer modification time")
-						return
-					}
-				case <-ctx.Done():
-					t.Fatal(ctx.Err())
-				}
+			awaitPiFixtureTurn(t, ctx, reopened)
+			t.Log("real reopened Pi preserved the committed branch and later turns despite the abandoned session's newer modification time")
+			return
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+}
+
+func awaitPiFixtureTurn(t *testing.T, ctx context.Context, s *agent.Session) {
+	t.Helper()
+	for {
+		select {
+		case event, ok := <-s.Events():
+			if !ok || event.TurnFailed {
+				t.Fatalf("Pi did not complete its real provider request: %s", event.Data)
+			}
+			if event.TurnEnded {
+				return
 			}
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		}
+	}
+}
+
+func assertPiForkEquivalent(t *testing.T, root *os.Root, native, direct, source string) {
+	t.Helper()
+	headers := make(map[string]piForkHeader, 2)
+	bodies := make(map[string][]byte, 2)
+	for _, name := range []string{native, direct} {
+		raw, err := root.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		header, body, ok := bytes.Cut(raw, []byte{'\n'})
+		var parsed piForkHeader
+		if err := json.Unmarshal(header, &parsed); !ok || err != nil {
+			t.Fatalf("invalid native header for %s: %v", name, err)
+		}
+		headers[name], bodies[name] = parsed, body
+	}
+	newHeader, oldHeader := headers[direct], headers[native]
+	if newHeader.ID == oldHeader.ID || len(newHeader.ID) != 36 || newHeader.ID[14] != '7' || newHeader.Type != oldHeader.Type ||
+		newHeader.Version != oldHeader.Version || newHeader.Cwd != oldHeader.Cwd || newHeader.ParentSession != source || !bytes.Equal(bodies[direct], bodies[native]) {
+		t.Fatalf("direct fork differs from native Pi lineage or entries: direct=%+v native=%+v", newHeader, oldHeader)
 	}
 }
