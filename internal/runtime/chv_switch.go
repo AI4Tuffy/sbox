@@ -798,7 +798,7 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 			}
 			return s.restoreRAM(ctx, stage, m.cfg.demandPaging)
 		}
-		if native || s.node.spec.SourceReadOnly {
+		if s.node.spec.SourceReadOnly {
 			return prepareVM()
 		}
 		if err := runParallel(2, func(j int) error {
@@ -810,6 +810,11 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 		}); err != nil {
 			return err
 		}
+		// The exported root inode is stable throughout a writable restore.
+		// Only the device-state import needs the fully placed replacement tree.
+		if native {
+			return nil
+		}
 		err := addFilesystem(ctx, s.nextFS)
 		restorePhase(ctx, "virtiofs PCI device added")
 		return err
@@ -820,16 +825,19 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 	if err = withSessionPreparation(prepare, func() error {
 		return runParallel(len(nodes), func(i int) error {
 			s := switches[i]
-			if native || s.node.spec.SourceReadOnly {
+			if s.node.spec.SourceReadOnly {
 				s.fsStarted = true
 				if err := m.startFilesystem(ctx, s.nextFS, true); err != nil {
 					return err
 				}
-				if native {
-					if err := s.restoreRAM(ctx, filepath.Join(metadata, s.node.id), m.cfg.demandPaging); err != nil {
+				if !native {
+					if err := addFilesystem(ctx, s.nextFS); err != nil {
 						return err
 					}
-				} else if err := addFilesystem(ctx, s.nextFS); err != nil {
+				}
+			}
+			if native {
+				if err := s.restoreRAM(ctx, filepath.Join(metadata, s.node.id), m.cfg.demandPaging); err != nil {
 					return err
 				}
 			}

@@ -168,7 +168,7 @@ func TestRestoreRollbackQuiescesEveryModifiedVMBeforeWorkspaceSwap(t *testing.T)
 		}
 		nodes = append(nodes, n)
 	}
-	if err := New(Config{}).rollbackRestore(t.Context(), nodes, nodes, journal, root); err == nil {
+	if err := New(Config{}).rollbackRestore(t.Context(), nodes, nodes, journal, root, false); err == nil {
 		t.Fatal("expected an error reloading the rollback checkpoint")
 	}
 	want := []string{"first:vm.delete:target", "second:vm.delete:target", "first:vm.restore:original", "second:vm.restore:original"}

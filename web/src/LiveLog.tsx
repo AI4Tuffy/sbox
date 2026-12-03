@@ -83,11 +83,11 @@ export function LiveLog({ task, execution, enabled, render }: {
           if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) { channel.close(); return }
           if (buffer.next !== offset) {
             buffer.position = buffer.length = 0
-            renderFrame()
           }
           anchored = true
           buffer.next = offset
           delay = 250
+          renderFrame()
         } else if (anchored && buffer.next !== undefined && data instanceof ArrayBuffer && data.byteLength <= frameBytes) {
           append(buffer, new Uint8Array(data))
           buffer.next += data.byteLength
