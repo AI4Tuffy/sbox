@@ -85,10 +85,13 @@ The hosted qualification used disposable Ubuntu runners with a working KVM devic
 | `98dfddc` | 360.763 ms | 326.452 ms | 44,477,440 / 46,599,168 bytes | [Hosted job](https://github.com/AI4Tuffy/sbox/actions/runs/47188383241/job/144546683248) |
 | `204b917` | 299.076 ms | 273.968 ms | 44,476,416 / 46,656,512 bytes | [Hosted job](https://github.com/AI4Tuffy/sbox/actions/runs/47190802572/job/144555449895) |
 | `dc288bc` | 363.100 ms | 336.511 ms | 44,465,152 / 46,582,784 bytes | [Hosted job](https://github.com/AI4Tuffy/sbox/actions/runs/47191825585/job/144559111094) |
+| `02737390` | 348.967 ms | 319.831 ms | 44,533,760 / 46,585,856 bytes | [Hosted job](https://github.com/AI4Tuffy/sbox/actions/runs/47198316596/job/144582569490) |
 
 In `204b917`, ordinary guest execution reported KASLR enabled on both compressed kernels and disabled on the legacy PVH ELF. The default gzip image measured 236.356 ms P95 outside the paired comparison. The guest reported `Vulnerable: Safe RET, no microcode` on this runner. Safe RET was active, and the guest reported that IBPB-extending microcode was missing. [Hosted job](https://github.com/AI4Tuffy/sbox/actions/runs/47190802572/job/144555449895)
 
 The early Rust trace failed with PID 1 SIGSEGV after the EROFS mount. The `dc288bc` runner completed the kernel-initcall-only diagnostic and isolated the failure to the Guest diagnostic path. The boot report now runs a separate collector process on a host request after an ordinary Guest heartbeat. The current x86-64 guest passed the local static ELF and inherited-socket checks at 619,304 bytes. [Hosted diagnostic split](https://github.com/AI4Tuffy/sbox/actions/runs/47191825585/job/144559111094)
+
+In `02737390`, the post-heartbeat reports completed on real KVM for the protected gzip and LZ4 images and the legacy ELF. Each combined report returned eight named initcalls and the actual KASLR state. The separately sampled steady PSS after 2.5 s was 44,431,360 bytes for gzip and 46,630,912 bytes for LZ4. The ordinary default gzip image reached 273.386 ms cold P95. [Hosted diagnostic and idle-memory measurements](https://github.com/AI4Tuffy/sbox/actions/runs/47198316596/job/144582569490)
 
 ## Restore failure and cleanup regression checks
 

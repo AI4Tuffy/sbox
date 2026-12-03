@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -521,7 +522,7 @@ func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
 	if pss := n.PSS(); pss == nil {
 		t.Error("post-restore cgroup PSS unavailable")
 	} else {
-		t.Logf("L2 post-restore PSS including empty standby and filesystem=%d bytes", *pss)
+		t.Logf("L2 post-restore cgroup PSS=%d bytes", *pss)
 		if *pss > 45_000_000 {
 			t.Error("L2 post-restore idle PSS threshold exceeded")
 		}
@@ -544,6 +545,14 @@ type physicalRAMBranch struct {
 	ram  map[string][sha256.Size]byte
 }
 
+var physicalProbeSequence atomic.Uint64
+
+func physicalProbeID(prefix string) string {
+	// Logs are exclusive workspace files shared by all nodes, and archived
+	// generations can already contain earlier probe logs.
+	return prefix + "-" + strconv.FormatUint(physicalProbeSequence.Add(1), 36)
+}
+
 func seedPhysicalRAMBranch(t *testing.T, nodes []*Node, name string) physicalRAMBranch {
 	t.Helper()
 	workspace := nodes[0].spec.Workspace
@@ -561,7 +570,7 @@ func seedPhysicalRAMBranch(t *testing.T, nodes []*Node, name string) physicalRAM
 		if err := os.WriteFile(seedFile, seed, 0644); err != nil {
 			t.Fatal(err)
 		}
-		if r := execPhysical(t, n, "seed-"+name, "cp", "/workspace/out/ram-input", "/tmp/checkpoint-pages"); r.ExitCode != 0 {
+		if r := execPhysical(t, n, physicalProbeID("seed-"+name), "cp", "/workspace/out/ram-input", "/tmp/checkpoint-pages"); r.ExitCode != 0 {
 			t.Fatal(r)
 		}
 		// The saved workspace has no copy of the expected RAM data.
@@ -584,7 +593,7 @@ func verifyPhysicalRAMBranch(t *testing.T, nodes []*Node, branch physicalRAMBran
 		if err := os.WriteFile(hostFile, []byte(n.spec.Name), 0644); err != nil {
 			t.Fatal(err)
 		}
-		result := execPhysical(t, n, "branch-probe", "/bin/sh", "-ec", `
+		result := execPhysical(t, n, physicalProbeID("branch-probe"), "/bin/sh", "-ec", `
 test "$(cat checkpoint-format)" = "$1"
 test "$(cat out/host-probe)" = "$2"
 printf '%s' "$2" > out/guest-probe
@@ -665,7 +674,7 @@ func testPhysicalRAMFormats(t *testing.T) {
 		return m.RestoreWithSession(ctx, nodes, path, commit)
 	}
 	if err := restore(paths[0], nil); err != nil {
-		t.Fatal(err)
+		t.Fatalf("prepare the initial legacy generation: %v", err)
 	}
 	for _, next := range []int{1, 0} {
 		previous := 1 - next
@@ -678,7 +687,7 @@ func testPhysicalRAMFormats(t *testing.T) {
 			if err != nil || string(body) != branches[next].name {
 				return fmt.Errorf("mixed-format callback workspace=%q: %v", body, err)
 			}
-			probe, err := node.request(t.Context(), request{Op: "exec", ID: "candidate-workspace", TimeoutMS: 3000,
+			probe, err := node.request(t.Context(), request{Op: "exec", ID: physicalProbeID("candidate-workspace"), TimeoutMS: 3000,
 				Argv: []string{"cat", "/workspace/checkpoint-format"}})
 			if err != nil || probe.ExitCode != 0 || probe.Head != branches[next].name {
 				return fmt.Errorf("mixed-format callback guest workspace=%+v: %v", probe, err)
@@ -690,17 +699,18 @@ func testPhysicalRAMFormats(t *testing.T) {
 		}
 		verifyPhysicalRAMBranch(t, nodes, branches[previous])
 		if err := restore(paths[next], nil); err != nil {
-			t.Fatal(err)
+			t.Fatalf("restore %s from %s: %v", branches[next].name, branches[previous].name, err)
 		}
 		verifyPhysicalRAMBranch(t, nodes, branches[next])
+		t.Logf("%s to %s: rejected commit preserved the original RAM and workspace; successful restore writes both ways", branches[previous].name, branches[next].name)
 		m.cfg.LegacyFSSnapshots = next == 0
 		repeated := filepath.Join(stage, "repeat-"+branches[next].name)
 		savePhysicalRAMFormat(t, m, nodes, repeated, next == 0)
 		if err := restore(repeated, nil); err != nil {
-			t.Fatal(err)
+			t.Fatalf("restore the renewed %s checkpoint: %v", branches[next].name, err)
 		}
 		verifyPhysicalRAMBranch(t, nodes, branches[next])
-		t.Logf("%s to %s: rejected commit preserved original RAM and workspace; successful restore writes both ways and checkpoints again", branches[previous].name, branches[next].name)
+		t.Logf("renewed %s checkpoint restored with identical RAM and workspace", branches[next].name)
 	}
 }
 
@@ -723,7 +733,7 @@ func testPhysicalNativeParkedGroup(t *testing.T) {
 	}
 	verifySource := func(ctx context.Context, branch string) error {
 		for _, n := range nodes {
-			result, err := n.request(ctx, request{Op: "exec", ID: "parked-source", TimeoutMS: 3000,
+			result, err := n.request(ctx, request{Op: "exec", ID: physicalProbeID("parked-source"), TimeoutMS: 3000,
 				Argv: []string{"/bin/sh", "-ec", `
 test "$(cat src/branch)" = "$1"
 if touch src/write-probe 2>/dev/null; then

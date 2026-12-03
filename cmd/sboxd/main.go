@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net"
@@ -19,9 +20,52 @@ import (
 	"sbox/internal/state"
 	"sbox/web"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
+
+// systemd credentials can be passed by a host-only socket or inherited from
+// the unit manager. A legacy environment credential is consumed before any
+// task runtime, helper, or agent process is launched.
+func modelKey() (string, error) {
+	fallback := os.Getenv("SBOX_MODEL_KEY")
+	if err := os.Unsetenv("SBOX_MODEL_KEY"); err != nil {
+		return "", err
+	}
+	dir := os.Getenv("CREDENTIALS_DIRECTORY")
+	if dir == "" {
+		return fallback, nil
+	}
+	key, err := os.OpenFile(filepath.Join(dir, "sbox-model-key"), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return fallback, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	defer key.Close()
+	info, err := key.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", errors.New("model credential must be a regular file")
+	}
+	const limit = 16 << 10
+	raw, err := io.ReadAll(io.LimitReader(key, limit+1))
+	if err != nil {
+		return "", err
+	}
+	if len(raw) > limit {
+		return "", errors.New("model credential exceeds 16 KiB")
+	}
+	value := strings.TrimSuffix(strings.TrimSuffix(string(raw), "\n"), "\r")
+	if value == "" || strings.ContainsAny(value, "\r\n\x00") {
+		return "", errors.New("model credential is empty or contains a line break or NUL")
+	}
+	return value, nil
+}
 
 func price(key string) int64 {
 	s := os.Getenv("SBOX_" + key)
@@ -91,7 +135,11 @@ func run() error {
 		return e
 	}
 	defer db.Close()
-	cfg := proxy.Config{Origin: os.Getenv("SBOX_MODEL_ORIGIN"), Key: os.Getenv("SBOX_MODEL_KEY"), Tariff: proxy.Tariff{Model: os.Getenv("SBOX_MODEL"), MaxInput: price("MODEL_INPUT_LIMIT"), Input: price("INPUT_NUSD"), Cached: price("CACHED_NUSD"), CacheWrite: price("CACHE_WRITE_NUSD"), Output: price("OUTPUT_NUSD")}}
+	key, e := modelKey()
+	if e != nil {
+		return e
+	}
+	cfg := proxy.Config{Origin: os.Getenv("SBOX_MODEL_ORIGIN"), Key: key, Tariff: proxy.Tariff{Model: os.Getenv("SBOX_MODEL"), MaxInput: price("MODEL_INPUT_LIMIT"), Input: price("INPUT_NUSD"), Cached: price("CACHED_NUSD"), CacheWrite: price("CACHE_WRITE_NUSD"), Output: price("OUTPUT_NUSD")}}
 	if cfg.Key != "" {
 		if e = cfg.Check(); e != nil {
 			return e

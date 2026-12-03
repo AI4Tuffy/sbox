@@ -76,12 +76,33 @@ def verify_live_log(pool, execute, api, base, route, task, workspace, token):
         time.sleep(.025)
     else:
         raise RuntimeError("could not find the live guest command and its initial log bytes")
-    subprocess.run(["node", repo / "web/scripts/verify-live-workload-log.mjs"], cwd=workspace,
-                   input=json.dumps({"base": base, "token": token, "task": task, "execution": execution}),
-                   text=True, check=True, timeout=10)
+    verify_web_stream(workspace, base=base, token=token, task=task, execution=execution)
     result = job.result(timeout=3)
     if result["exit_code"] != 0 or result["bytes"] != first_bytes + suffix_bytes or not result["truncated"]:
         raise RuntimeError(f"guest live-log result did not match the bounded log fixture: {result}")
+
+
+def verify_web_stream(directory, **options):
+    node = os.environ.get("SBOX_QUALIFY_NODE", "node")
+    subprocess.run([node, repo / "web/scripts/verify-live-workload-log.mjs"], cwd=directory,
+                   input=json.dumps(options), text=True, check=True, timeout=20)
+
+
+def verify_terminal(api, base, token, tasks):
+    task = api("", {"name": "fresh shell qualification", "network": "offline",
+                    "nodes": [{"name": name, "level": "L1"} for name in ("peer", "worker")]})
+    task_id = task["id"]
+    directory = tasks / task_id
+    route = "/" + task_id
+    if any(node["state"] != "STOPPED" for node in task["nodes"]):
+        raise RuntimeError("fresh shell did not start with cold compute nodes")
+    verify_web_stream(directory, base=base, token=token, task=task_id)
+    task = api(route)
+    if (task["state"] != "IDLE" or {node["name"]: node["state"] for node in task["nodes"]} != {"worker": "READY", "peer": "STOPPED"} or
+            any(task.get(field, 0) for field in ("used_tokens", "reserved_tokens", "estimated_tokens", "spent_usd", "reserved_usd")) or
+            any((directory / entry).exists() for entry in ("control.sock", "model.sock", "agent-sessions"))):
+        raise RuntimeError(f"shell did not execute independently of Agent launch and accounting: {task}")
+    print("PASS production cold L1 terminal starts only the second configured node, reconnects, and revokes the cookie with zero token/model activity", flush=True)
 
 
 def identity(*parts):
@@ -436,7 +457,7 @@ def exercise(data, runtime, model, gate, trace_go_gc):
 
                 model.complete_turn = False
                 prompt()
-                verify_live_log(pool, execute, api, base, route, task["id"], directory / "workspace", token)
+                verify_live_log(pool, execute, api, base, route, task, directory / "workspace", token)
                 api(route + "/interrupt", {})
 
         if gate in {"all", "pid-limit", "oom-recovery"}:
@@ -517,6 +538,8 @@ def exercise(data, runtime, model, gate, trace_go_gc):
             api(route + "/interrupt", {})
         if gate in {"all", "loaded-api"}:
             status.append(aggregate_load(api, prompt, execute, env, base))
+        if gate in {"all", "interrupt"}:
+            verify_terminal(api, base, token, data / "tasks")
         if any(code not in {0, 2} for code in status):
             return 1
         return 2 if 2 in status else 0

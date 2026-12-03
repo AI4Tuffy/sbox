@@ -614,42 +614,38 @@ func (c *Core) stream(w http.ResponseWriter, r *http.Request, id string, after i
 	}
 }
 func (c *Core) terminal(w http.ResponseWriter, r *http.Request, id string) {
-	b := c.box(id)
 	name, mode := r.URL.Query().Get("node"), r.URL.Query().Get("mode")
 	if mode != "shell" && mode != "serial" {
 		fail(w, invalid("invalid terminal mode"))
 		return
 	}
-	b.mu.Lock()
-	n := b.nodes[name]
-	if n == nil || b.stopping != nil || b.checkpointing {
+	b := c.box(id)
+	if !websocket.IsWebSocketUpgrade(r) {
+		// Browsers only expose a generic connection failure for a rejected upgrade.
+		// Their subsequent diagnostic GET must never launch another node.
+		b.mu.Lock()
+		err := b.nodeStartErrors[name]
 		b.mu.Unlock()
-		fail(w, conflict("node is unavailable"))
+		if err == nil {
+			err = invalid("terminal requires a WebSocket connection")
+		}
+		fail(w, err)
 		return
 	}
 	ctx, end := context.WithCancel(r.Context())
 	endOnShutdown := context.AfterFunc(c.ctx, end)
 	defer endOnShutdown()
 	defer end()
-	jid := state.ID()
+	n, jid, shell, err := c.admitTerminal(ctx, id, name, b, mode == "shell")
+	if err != nil {
+		fail(w, err)
+		return
+	}
 	var ch <-chan []byte
 	var conn io.ReadWriteCloser
 	var e error
 	if mode == "shell" {
-		t, err := c.Store.Get(id)
-		if err != nil || (t.State != "RUNNING" && t.State != "IDLE") {
-			b.mu.Unlock()
-			if err == nil {
-				err = conflict("interactive shell requires a running or idle task")
-			}
-			fail(w, err)
-			return
-		}
-		// Register before the guest handshake so Interrupt can revoke a pending PTY.
-		j := &job{node: n, done: make(chan struct{})}
-		b.jobs[jid] = j
-		b.mu.Unlock()
-		defer c.finishJob(id, b, jid, j)
+		defer c.finishJob(id, b, jid, shell)
 		conn, e = n.Terminal(ctx, jid)
 		if e != nil {
 			fail(w, e)
@@ -657,7 +653,6 @@ func (c *Core) terminal(w http.ResponseWriter, r *http.Request, id string) {
 		}
 		defer conn.Close()
 	} else {
-		b.mu.Unlock()
 		ch = n.Serial(ctx)
 	}
 	ws, e := upgrade.Upgrade(w, r, nil)

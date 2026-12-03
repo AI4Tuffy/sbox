@@ -39,6 +39,8 @@ Set `SBOX_RUNTIMES_DIR=/opt/sbox/runtimes` to bind the host's read-only mount in
 
 Asset and tool paths can be supplied as environment variables in `/etc/sbox/runtime.env`. `SBOX_ROOTFS`, `SBOX_AGENT_ROOTFS`, `SBOX_GUEST`, `SBOX_SBX`, `SBOX_BASE_IMAGE`, `SBOX_KERNEL`, `SBOX_L3_KERNEL`, `SBOX_RUNTIMES_DIR`, and `SBOX_RUNTIMES_IMAGE` select filesystem and kernel assets. `SBOX_CRUN`, `SBOX_CLOUD_HYPERVISOR`, `SBOX_QEMU`, `SBOX_VIRTIOFSD`, and `SBOX_XFS_QUOTA` select locally installed tools. `SBOX_L3_GDB=1` enables a QEMU GDB Unix socket in the privileged node state directory. The L3 QMP socket follows the same restriction.
 
+For a volatile provider key, add `LoadCredential=sbox-model-key:/run/sbox-secrets/provider-key` to the service's `[Service]` drop-in. Provision the source from an owner-only tmpfs file or a trusted Unix stream socket under `/run`. systemd hands the credential to the service on startup and again after restart. The daemon prefers this credential and still accepts `SBOX_MODEL_KEY` from existing process managers. Put asset paths and model names in `runtime.env`. Keep the provider key with the volatile credential source. [systemd credentials](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#Credentials)
+
 `prepare-host.sh` assigns SBOX control and compute slices disjoint CPU sets. The control slice also gives the daemon and Agent Boxes separate memory scheduling from compute. Other host services may still use those CPUs. On a dedicated benchmark system, account for any unrelated service activity in the measurements.
 
 ## Verification
