@@ -469,8 +469,11 @@ func createGroup(parent, id string, agent bool) (string, error) {
 	if agent {
 		memory = "805306368"
 	}
+	// Keep the same one-core ceiling. A shorter CFS period prevents a VMM
+	// and its I/O threads from spending a 100 ms allowance on several
+	// cores and then stalling guest control until the next period.
 	for _, limit := range []struct{ name, value string }{
-		{"cpu.max", "100000 100000"}, {"memory.max", memory}, {"memory.swap.max", "0"}, {"pids.max", "256"}, {"memory.oom.group", "1"},
+		{"cpu.max", "10000 10000"}, {"memory.max", memory}, {"memory.swap.max", "0"}, {"pids.max", "256"}, {"memory.oom.group", "1"},
 	} {
 		if err := os.WriteFile(filepath.Join(path, limit.name), []byte(limit.value), 0); err != nil {
 			return "", errors.Join(unavailable("cannot configure %s: %v", limit.name, err), os.Remove(path))

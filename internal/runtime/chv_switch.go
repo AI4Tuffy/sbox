@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -162,6 +163,11 @@ func (n *Node) initVMMemoryDomain() error {
 	return os.WriteFile(filepath.Join(n.group, "vm-a", "memory.oom.group"), []byte("1"), 0)
 }
 
+const (
+	restoreSafetyMargin = 32 << 20
+	minimumParkedBudget = guestRAMBytes + restoreSafetyMargin
+)
+
 func restoreHeadroom(n *Node) (int64, error) {
 	read := func(name string) (int64, error) {
 		b, e := os.ReadFile(filepath.Join(n.group, name))
@@ -178,9 +184,62 @@ func restoreHeadroom(n *Node) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	// Leave headroom for existing kernel objects, the original VMM, and
-	// in-flight writeback. Below 160 MiB prefer the single-VMM disk protocol.
-	return min(int64(256<<20), limit-used-(32<<20)), nil
+	return min(int64(256<<20), limit-used-restoreSafetyMargin), nil
+}
+
+// CHV writes immutable snapshots from inside the node. Cold file pages can
+// remain charged after their writer exits. Reclaim only inside this node and
+// re-read the hard accounting before authorizing a second VM. The original
+// VM has swap disabled, and retains its full rollback state throughout.
+func (n *Node) stageBudget(ctx context.Context) (int64, error) {
+	space, err := restoreHeadroom(n)
+	if err != nil || space >= minimumParkedBudget {
+		return space, err
+	}
+	stats, err := os.ReadFile(filepath.Join(n.group, "memory.stat"))
+	if err != nil {
+		return 0, err
+	}
+	var inactive, dirty, writeback int64
+	for line := range strings.Lines(string(stats)) {
+		key, value, ok := strings.Cut(strings.TrimSpace(line), " ")
+		if !ok {
+			continue
+		}
+		var to *int64
+		switch key {
+		case "inactive_file":
+			to = &inactive
+		case "file_dirty":
+			to = &dirty
+		case "file_writeback":
+			to = &writeback
+		default:
+			continue
+		}
+		*to, err = strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return 0, err
+		}
+	}
+	required := int64(minimumParkedBudget) - space
+	if inactive-dirty-writeback < required {
+		return space, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	// EAGAIN means the kernel could reclaim only part of the request.
+	// Older hosts without memory.reclaim retain the disk rollback path.
+	err = os.WriteFile(filepath.Join(n.group, "memory.reclaim"), []byte(strconv.FormatInt(required+(8<<20), 10)), 0)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.EOPNOTSUPP) {
+		return space, nil
+	}
+	if err != nil && !errors.Is(err, syscall.EAGAIN) {
+		return 0, err
+	}
+	restorePhase(ctx, "inactive node file cache reclaimed")
+	return restoreHeadroom(n)
 }
 
 type chvSwitch struct {
@@ -564,7 +623,7 @@ func runParallel(count int, op func(int) error) error {
 // Keep the original live VMM and RAM paused until the durable session commit.
 // Preparing a target reads only immutable snapshot files and can overlap the
 // old guest's unmount. All candidates are stopped before the old tree returns.
-func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, operation string, commit func() error) (err error) {
+func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, operation string, prepare, commit func() error) (err error) {
 	task := nodes[0].spec.TaskID
 	committed := false
 	defer func() {
@@ -656,7 +715,7 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 		if e != nil {
 			return e
 		}
-		if headroom < 160<<20 {
+		if headroom < minimumParkedBudget {
 			return errors.New("insufficient memory to stage a second VMM")
 		}
 		if !s.scopeCreated {
@@ -719,18 +778,20 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 	if err != nil {
 		return err
 	}
-	if err = runParallel(len(nodes), func(i int) error {
-		s := switches[i]
-		if s.node.spec.SourceReadOnly {
-			s.fsStarted = true
-			if err := m.startFilesystem(ctx, s.nextFS, true); err != nil {
-				return err
+	if err = withSessionPreparation(prepare, func() error {
+		return runParallel(len(nodes), func(i int) error {
+			s := switches[i]
+			if s.node.spec.SourceReadOnly {
+				s.fsStarted = true
+				if err := m.startFilesystem(ctx, s.nextFS, true); err != nil {
+					return err
+				}
+				if err := addFilesystem(ctx, s.nextFS); err != nil {
+					return err
+				}
 			}
-			if err := addFilesystem(ctx, s.nextFS); err != nil {
-				return err
-			}
-		}
-		return s.activate(ctx)
+			return s.activate(ctx)
+		})
 	}); err != nil {
 		return err
 	}

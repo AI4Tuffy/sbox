@@ -161,13 +161,16 @@ def daemon(data, work, env, crash_at_exit=False):
                 print(line, flush=True)
             if profile_requested:
                 required = ("agent frozen", "XFS reflink ready", "durable workspace placed", "workspace remounted",
-                            "Pi canonical fork published and synced", "Pi canonical fork reopened", "SQLite restore committed",
+                            "Pi archive branch indexed", "Pi canonical file synced", "Pi canonical fork published and synced",
+                            "Pi commit callback entered", "Pi canonical fork reopened", "SQLite restore committed",
                             "Pi restore journal finalized", "HTTP response written")
                 phases = [line.split("SBOX REST restore phase ", 1)[1].split(" ", 1)[1] for line in trace]
                 resumed = any("vCPUs resumed" in phase for phase in phases)
                 retired = any(phase.startswith(("previous VM removed", "previous VM retired")) for phase in phases)
                 if any(phase not in phases for phase in required) or not resumed or not retired or phases.count("HTTP response written") != 1:
                     raise RuntimeError(f"expected one complete REST restore profile, got {phases}")
+                if phases.index("Pi canonical fork published and synced") >= phases.index("Pi commit callback entered"):
+                    raise RuntimeError(f"Pi commit started before its durable fork was prepared: {phases}")
             completed = True
         except BaseException:
             transcript = os.pread(log.fileno(), 65536, 0).decode(errors="replace")

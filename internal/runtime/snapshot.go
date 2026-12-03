@@ -455,19 +455,26 @@ func (m *Manager) Restore(ctx context.Context, nodes []*Node, source string) err
 // The callback returns nil only after the agent session and its metadata commit.
 // A later cleanup error carries the committed result via RestoreCommitted.
 func (m *Manager) RestoreWithSession(ctx context.Context, nodes []*Node, source string, commitSession func() error) error {
-	return m.restoreWithJournal(ctx, nodes, source, "", commitSession)
+	return m.restoreWithJournal(ctx, nodes, source, "", nil, commitSession)
 }
 
 // RestoreWithJournal uses the supplied operation ID as the durable SQLite
 // commit identity. The caller finishes Pi recovery before retiring the journal.
 func (m *Manager) RestoreWithJournal(ctx context.Context, nodes []*Node, source, operation string, commitSession func() error) error {
+	return m.RestoreWithPreparation(ctx, nodes, source, operation, nil, commitSession)
+}
+
+// RestoreWithPreparation prepares private session files only after the selected
+// workspace project is in place. It joins preparation before unfreezing the
+// agent, invoking the commit callback, or rolling the project back.
+func (m *Manager) RestoreWithPreparation(ctx context.Context, nodes []*Node, source, operation string, prepare, commitSession func() error) error {
 	if !validRestoreID(operation) || commitSession == nil {
 		return errors.New("invalid managed restore transaction")
 	}
-	return m.restoreWithJournal(ctx, nodes, source, operation, commitSession)
+	return m.restoreWithJournal(ctx, nodes, source, operation, prepare, commitSession)
 }
 
-func (m *Manager) restoreWithJournal(ctx context.Context, nodes []*Node, source, operation string, commitSession func() error) (err error) {
+func (m *Manager) restoreWithJournal(ctx context.Context, nodes []*Node, source, operation string, prepare, commitSession func() error) (err error) {
 	if err := m.checkDemandPaging(); err != nil {
 		return err
 	}
@@ -502,18 +509,21 @@ func (m *Manager) restoreWithJournal(ctx context.Context, nodes []*Node, source,
 	park := !m.cfg.DiskRollback && nodes[0].vm.current.Load() != nil
 	if park {
 		for _, n := range nodes {
-			space, e := restoreHeadroom(n)
+			space, e := n.stageBudget(ctx)
 			if e != nil {
 				return e
 			}
-			if space < 160<<20 {
+			if _, tracing := ctx.Value(restoreTraceKey{}).(func(string)); tracing {
+				restorePhase(ctx, fmt.Sprintf("candidate memory budget %s %d bytes", n.spec.Name, space))
+			}
+			if space < minimumParkedBudget {
 				park = false
 				break
 			}
 		}
 	}
 	if park {
-		return m.restoreParked(ctx, nodes, source, operation, commitSession)
+		return m.restoreParked(ctx, nodes, source, operation, prepare, commitSession)
 	}
 	committed := false
 	defer func() {
@@ -570,12 +580,21 @@ func (m *Manager) restoreWithJournal(ctx context.Context, nodes []*Node, source,
 		err = errors.Join(err, os.RemoveAll(rollback), journal.cleanup())
 		restorePhase(ctx, "disk rollback images and journal removed")
 	}()
-	for _, n := range nodes {
-		if err := m.detachFilesystem(ctx, n.vm); err != nil {
-			return err
+	taken := make([]bool, len(nodes))
+	err = runParallel(len(nodes), func(i int) error {
+		e := m.detachFilesystem(ctx, nodes[i].vm)
+		taken[i] = e == nil
+		return e
+	})
+	for i, ok := range taken {
+		if ok {
+			detached = append(detached, nodes[i])
 		}
-		detached = append(detached, n)
 	}
+	if err != nil {
+		return err
+	}
+	restorePhase(ctx, "previous filesystems unmounted and detached")
 	if err := m.prepareRestoreTree(ctx, expect.TaskID, filepath.Join(source, "workspace"), journal); err != nil {
 		return err
 	}
@@ -590,23 +609,28 @@ func (m *Manager) restoreWithJournal(ctx context.Context, nodes []*Node, source,
 		return err
 	}
 	restorePhase(ctx, "durable workspace placed")
-	for _, n := range nodes {
-		image := filepath.Join(source, n.id)
-		modified = append(modified, n)
-		if err := n.vm.delete(ctx); err != nil {
+	modified = append(modified, nodes...)
+	install := func() error {
+		err := runParallel(len(nodes), func(i int) error {
+			n := nodes[i]
+			if err := n.vm.delete(ctx); err != nil {
+				return err
+			}
+			return loadCheckpoint(ctx, n, filepath.Join(source, n.id), filepath.Join(rollback, "target-"+n.id), m.cfg.demandPaging)
+		})
+		if err != nil {
 			return err
 		}
-		if err := loadCheckpoint(ctx, n, image, filepath.Join(rollback, "target-"+n.id), m.cfg.demandPaging); err != nil {
-			return err
+		restorePhase(ctx, "previous VM removed and selected vCPUs resumed")
+		err = runParallel(len(nodes), func(i int) error { return m.attachFilesystem(ctx, nodes[i].vm) })
+		if err == nil {
+			restorePhase(ctx, "workspace remounted")
 		}
+		return err
 	}
-	restorePhase(ctx, "previous VM removed and selected vCPUs resumed")
-	for _, n := range nodes {
-		if err := m.attachFilesystem(ctx, n.vm); err != nil {
-			return err
-		}
+	if err := withSessionPreparation(prepare, install); err != nil {
+		return err
 	}
-	restorePhase(ctx, "workspace remounted")
 	if commitSession != nil {
 		err := thaw()
 		thaw = nil
@@ -623,6 +647,19 @@ func (m *Manager) restoreWithJournal(ctx context.Context, nodes []*Node, source,
 	committed = true
 	restorePhase(ctx, "durable commit accepted")
 	return nil
+}
+
+// Neither callback may outlive rollback or the thaw that precedes Pi RPC.
+func withSessionPreparation(prepare, activate func() error) error {
+	if prepare == nil {
+		return activate()
+	}
+	return runParallel(2, func(i int) error {
+		if i == 0 {
+			return prepare()
+		}
+		return activate()
+	})
 }
 
 func validateRestoreSource(source string, expected snapshotManifest) error {
