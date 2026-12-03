@@ -24,8 +24,9 @@ import (
 // A task has its own network namespace, bridge, ARP domain and no uplink.
 // A trusted Unix socket is the only interface between its proxy and the host.
 type taskNetwork struct {
-	ns    string
-	links map[string]*link
+	ns      string
+	links   map[string]*link
+	bridged bool
 }
 type link struct {
 	manager                *Manager
@@ -36,6 +37,7 @@ type link struct {
 	gateway                *gateway
 	hasDev, hasPeer        bool
 	retiring               bool
+	attached               bool
 }
 
 func (l *link) port() string { return strconv.Itoa(8100 + l.slot) }
@@ -186,16 +188,6 @@ func (m *Manager) attachNetwork(ctx context.Context, n *Node) error {
 		if e := ip(ctx, "netns", "add", t.ns); e != nil {
 			return e
 		}
-		if e := ipBatch(ctx, t.ns, "link add br-lab type bridge\naddr add 10.82.0.1/24 dev br-lab\nlink set br-lab up\nlink set lo up\n"); e != nil {
-			return e
-		}
-		if e := t.nft(ctx, "add table bridge sbox\n"+t.rules()+`table inet sboxraw {
- chain raw { type filter hook prerouting priority raw; iifname "br-lab" notrack; }
- chain out { type filter hook output priority raw; oifname "br-lab" notrack; }
-}
-`); e != nil {
-			return e
-		}
 	}
 	if n.spec.Level == "L1" {
 		l.peerNS = peerNS
@@ -216,22 +208,52 @@ func (m *Manager) attachNetwork(ctx context.Context, n *Node) error {
 			return e
 		}
 	}
-	if e := t.in(ctx, "link", "set", l.dev, "master", "br-lab"); e != nil {
+	if n.spec.Level == "L1" && p == "offline" {
+		// The guest keeps its private address and a disconnected veth until a policy permits traffic.
+		return nil
+	}
+	if e := l.preparePort(ctx); e != nil {
 		return e
 	}
-	if !fresh {
-		if e := t.nft(ctx, t.rules()); e != nil {
-			return e
-		}
-	}
-	// Bound packets sent toward a node, including proxy download traffic.
-	if e := ip(ctx, "netns", "exec", t.ns, "tc", "qdisc", "replace", "dev", l.dev, "root", "tbf", "rate", "16mbit", "burst", "32kb", "latency", "40ms"); e != nil {
+	if e := t.nft(ctx, t.rules()); e != nil {
 		return e
 	}
 	if e := t.in(ctx, "link", "set", l.dev, "up"); e != nil {
 		return e
 	}
 	return l.ensureGateway(ctx, n, p)
+}
+
+func (l *link) preparePort(ctx context.Context) error {
+	if l.attached {
+		return nil
+	}
+	t := l.task
+	if !t.bridged {
+		err := ipBatch(ctx, t.ns, "link add br-lab type bridge\naddr add 10.82.0.1/24 dev br-lab\nlink set br-lab up\nlink set lo up\n")
+		if err == nil {
+			err = t.nft(ctx, `add table bridge sbox
+table inet sboxraw {
+ chain raw { type filter hook prerouting priority raw; iifname "br-lab" notrack; }
+ chain out { type filter hook output priority raw; oifname "br-lab" notrack; }
+}
+`)
+		}
+		if err != nil {
+			cleanup, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			return errors.Join(err, t.removeLink(cleanup, "br-lab"))
+		}
+		t.bridged = true
+	}
+	if err := t.in(ctx, "link", "set", l.dev, "master", "br-lab"); err != nil {
+		return err
+	}
+	if err := ip(ctx, "netns", "exec", t.ns, "tc", "qdisc", "replace", "dev", l.dev, "root", "tbf", "rate", "16mbit", "burst", "32kb", "latency", "40ms"); err != nil {
+		return err
+	}
+	l.attached = true
+	return nil
 }
 
 func (l *link) ensureGateway(ctx context.Context, n *Node, policy string) error {
@@ -309,8 +331,10 @@ func (l *link) close(ctx context.Context, taskID string) error {
 			}
 			l.hasDev = false
 		}
-		if err := l.task.nft(ctx, l.task.rules()); err != nil {
-			return err
+		if l.task.bridged {
+			if err := l.task.nft(ctx, l.task.rules()); err != nil {
+				return err
+			}
 		}
 	}
 	delete(l.task.links, l.dev)
@@ -387,6 +411,9 @@ func (n *Node) SetNetwork(ctx context.Context, p string) error {
 	l.policy.Store("offline")
 	if l.gateway != nil {
 		l.gateway.reset()
+	}
+	if e := l.preparePort(ctx); e != nil {
+		return e
 	}
 	if e := l.ensureGateway(ctx, n, p); e != nil {
 		return e

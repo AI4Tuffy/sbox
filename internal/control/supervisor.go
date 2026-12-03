@@ -45,6 +45,7 @@ type live struct {
 	cancel        context.CancelFunc
 	opCancel      context.CancelFunc
 	running       bool
+	turnDone      chan struct{}
 	stopping      *interruption
 	checkpointing bool
 	servers       []*http.Server
@@ -60,6 +61,13 @@ type Core struct {
 	lives   map[string]*live
 	ctx     context.Context
 	cancel  context.CancelFunc
+}
+
+func (b *live) finishTurn() {
+	if b.turnDone != nil {
+		close(b.turnDone)
+		b.turnDone = nil
+	}
 }
 
 func New(store *state.Store, m *rt.Manager, data, token string, p proxy.Config) *Core {
@@ -175,6 +183,7 @@ func (c *Core) release(id string, b *live, stopNodes bool) error {
 	b.mu.Lock()
 	s, cancel, servers := b.agent, b.cancel, b.servers
 	b.agent = nil
+	b.finishTurn()
 	b.cancel = nil
 	b.servers = nil
 	b.running = false
@@ -454,6 +463,9 @@ func (c *Core) consume(id string, b *live, s *agent.Session) {
 		clear(batch)
 		if ev.TurnFailed {
 			b.mu.Lock()
+			if b.agent == s {
+				b.finishTurn()
+			}
 			if b.agent == s && b.stopping == nil {
 				b.running = false
 				c.event(id, "runtime.error", textData("agent rejected or failed the turn"))
@@ -483,6 +495,7 @@ func (c *Core) consume(id string, b *live, s *agent.Session) {
 				}
 			}
 			b.running = false
+			b.finishTurn()
 			t, e := c.Store.Get(id)
 			if e != nil {
 				panic(e)
@@ -501,6 +514,7 @@ func (c *Core) consume(id string, b *live, s *agent.Session) {
 		return
 	}
 	b.running = false
+	b.finishTurn()
 	if b.stopping == nil {
 		msg := "agent process exited"
 		if e := s.Err(); e != nil {
@@ -602,6 +616,9 @@ func (c *Core) message(ctx context.Context, id, kind, msg string) error {
 		case "follow-up":
 			e = s.FollowUp(msg)
 		}
+		if e == nil && b.turnDone == nil {
+			b.turnDone = make(chan struct{})
+		}
 		b.mu.Unlock()
 	}
 	if e != nil {
@@ -679,6 +696,7 @@ func (c *Core) stopActive(ctx context.Context, id string, b *live) error {
 	var e error
 	b.mu.Lock()
 	s := b.agent
+	turn := b.turnDone
 	jobs := make(map[string]*job, len(b.jobs))
 	for k, j := range b.jobs {
 		jobs[k] = j
@@ -716,6 +734,14 @@ func (c *Core) stopActive(ctx context.Context, id string, b *live) error {
 	// Keep a quiescent Pi process, including its current branch, warm.
 	check, endCheck := context.WithTimeout(ctx, 80*time.Millisecond)
 	keep := e == nil && s != nil && s.Quiescent(check)
+	if keep && turn != nil {
+		// Pi can acknowledge abort before the supervisor consumes its terminal event.
+		select {
+		case <-turn:
+		case <-check.Done():
+			keep = false
+		}
+	}
 	endCheck()
 	if !keep {
 		e = errors.Join(e, c.release(id, b, e != nil))

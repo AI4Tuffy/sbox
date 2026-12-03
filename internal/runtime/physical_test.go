@@ -389,6 +389,21 @@ func TestPhysical(t *testing.T) {
 		}
 		exerciseSharedMemory(t, daxManager, daxStage)
 	})
+	if image, file := os.Getenv("SBOX_HARDWARE_DAX_IMAGE"), os.Getenv("SBOX_HARDWARE_DAX_FILE"); image != "" && file != "" {
+		t.Run("L3RuntimeImage", func(t *testing.T) {
+			t.Setenv("SBOX_RUNTIMES_IMAGE", image)
+			manager, dir := requirePhysical(t)
+			spec := physicalSpec(t, dir, "L3", "pmem")
+			for i := 0; i < 20; i++ {
+				node, _ := startPhysical(t, manager, spec)
+				if got := execPhysical(t, node, fmt.Sprintf("runtime-image-%d", i), "stat", "-c", "%s", file); got.ExitCode != 0 || strings.TrimSpace(got.Head) != "1073741824" {
+					t.Fatalf("L3 runtime image boot %d: %+v", i+1, got)
+				}
+				stopPhysical(t, node)
+			}
+			t.Log("20 L3 cold boots with the 1 GiB runtime image reached Guest exec")
+		})
+	}
 }
 
 func TestPhysicalNetworkBoundaries(t *testing.T) {
@@ -397,10 +412,16 @@ func TestPhysicalNetworkBoundaries(t *testing.T) {
 		t.Skipf("UNAVAILABLE: %v", e)
 	}
 	spec := physicalSpec(t, stage, "L1", "peer-a")
-	spec.Network = "lab-mesh"
 	spec.SourceReadOnly = true
 	a, _ := startPhysical(t, m, spec)
+	if a.network.task.bridged || a.network.attached {
+		t.Fatal("offline L1 already attached to a bridge")
+	}
+	if err := a.SetNetwork(t.Context(), "lab-mesh"); err != nil {
+		t.Fatal(err)
+	}
 	spec.Name = "peer-b"
+	spec.Network = "lab-mesh"
 	b, _ := startPhysical(t, m, spec)
 	conntrackCount := func() string {
 		raw, err := outputCommand(t.Context(), "ip", "netns", "exec", a.network.task.ns, "cat", "/proc/sys/net/netfilter/nf_conntrack_count")

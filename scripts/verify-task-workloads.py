@@ -2,6 +2,7 @@
 """Exercise the production task path inside a disposable, disconnected two-node lab."""
 import concurrent.futures
 import contextlib
+import errno
 import hashlib
 import http.client
 import http.server
@@ -218,8 +219,11 @@ def exercise(data, runtime, model):
                     with contextlib.suppress(RuntimeError, OSError, http.client.HTTPException):
                         execute(["python3", "-c", "bytearray(64 * 1024**2)"], 5)
                 finally:
-                    with contextlib.suppress(FileNotFoundError):
+                    try:
                         limit.write_text(original)
+                    except OSError as error:
+                        if error.errno not in (errno.ENOENT, errno.ENODEV):
+                            raise
                 print(ready + observer.communicate(timeout=18)[0], end="", flush=True)
                 failed |= observer.returncode != 0
             state = api(route)
