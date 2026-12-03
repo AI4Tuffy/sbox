@@ -38,7 +38,19 @@ const tokenKinds = ['token', 'assistant_delta', 'message_delta', 'text_delta', '
 const knownStates = ['IDLE', 'RUNNING', 'INTERRUPTING', 'PAUSED', 'FAILED']
 const textValue = (value: unknown) => typeof value === 'string' ? value : undefined
 const numeric = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value : undefined
-const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' ? value as Record<string, unknown> : {}
+const emptyObject: Record<string, unknown> = Object.freeze({})
+const object = (value: unknown): Record<string, unknown> => value && typeof value === 'object' ? value as Record<string, unknown> : emptyObject
+
+// Native Pi and Claude repeat a small vocabulary on every token. Keep the
+// cache bounded even when an external provider invents a different event name.
+const eventNames = new Map<string, string>()
+function eventName(value: string) {
+  const known = eventNames.get(value)
+  if (known !== undefined) return known
+  const normalized = value.toLowerCase().replaceAll(/[.\-]/g, '_')
+  if (eventNames.size < 96 && value.length <= 64) eventNames.set(value, normalized)
+  return normalized
+}
 
 function utf8Bytes(text: string) {
   let size = text.length
@@ -143,9 +155,12 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
       const outer = object(event.data)
       const native = object(outer.event)
       const deltaPart = object(native.delta ?? outer.delta)
-      const data = { ...outer, ...object(outer.message), ...native, ...object(outer.assistantMessageEvent) }
-      const kind = event.kind.toLowerCase().replaceAll(/[.\-]/g, '_')
-      const type = (textValue(deltaPart.type) ?? textValue(data.type))?.toLowerCase().replaceAll(/[.\-]/g, '_') || kind
+      const envelope = object(outer.message)
+      const assistant = object(outer.assistantMessageEvent)
+      const data = native === emptyObject && envelope === emptyObject && assistant === emptyObject
+        ? outer : { ...outer, ...envelope, ...native, ...assistant }
+      const kind = eventName(event.kind)
+      const type = eventName(textValue(deltaPart.type) ?? textValue(data.type) ?? '') || kind
       if (kind === 'telemetry') {
         stageTelemetry(data)
         continue

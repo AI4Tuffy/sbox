@@ -203,7 +203,9 @@ save_vm_cache() {
 
 build_qualification_image() {
     local kind=$1 work=$2 source=$3 image=$4 log="$2/$1-erofs.log" size digest
-    if ! sudo -n env TMPDIR="$work/tmp" "$repo/deploy/build-image.sh" "$kind" "$source" "$image" "$repo/bin/sbox-guest" |& tee "$log" >/dev/null; then
+    local args=("$kind" "$source" "$image")
+    if [[ $kind != runtimes ]]; then args+=("$repo/bin/sbox-guest"); fi
+    if ! sudo -n env TMPDIR="$work/tmp" "$repo/deploy/build-image.sh" "${args[@]}" |& tee "$log" >/dev/null; then
         tail -c 16384 "$log" | tr '\r' '\n' | tail -n 24 >&2
         return 1
     fi
@@ -309,11 +311,7 @@ build_dax_fixture() {
     fi
     mkdir "$work/runtime-source" || return 1
     dd if=/dev/urandom of="$work/runtime-source/benchmark-1g.bin" bs=1M count=1024 status=progress || return 1
-    mkfs.erofs "$work/runtimes.erofs" "$work/runtime-source" || return 1
-    local size
-    size=$(stat -c %s "$work/runtimes.erofs") || return 1
-    truncate -s "$(( (size + 2097151) / 2097152 * 2097152 ))" "$work/runtimes.erofs" || return 1
-    chmod 0444 "$work/runtimes.erofs" || return 1
+    build_qualification_image runtimes "$work" "$work/runtime-source" "$work/runtimes.erofs" || return 1
     rm -rf -- "$work/runtime-source"
 }
 
@@ -399,9 +397,16 @@ run_workloads() {
     run_hosted_gate daemon-api python3 "$repo/scripts/verify-daemon.py" --api-only
     if [[ $selected == full ]]; then
         if [[ $vm_ready == true && $pi_status == 0 ]]; then
-            run_hosted_gate pi-checkpoints sudo -n env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 \
-                "${runtime[@]}" "SBOX_QUALIFY_CONTROL_SLICE=$agent_slice" \
-                timeout --signal=INT --kill-after=30s 8m python3 "$repo/scripts/verify-pi-checkpoints.py"
+            # Separate tasks and daemons on the same runner. Include identical
+            # REST, RAM, filesystem, Pi, rejection and crash checks in each run.
+            local mode
+            for mode in anonymous xfs; do
+                if [[ $mode == xfs ]]; then label=pi-checkpoints-xfs; else label=pi-checkpoints; fi
+                printf 'Measuring full Pi restore with %s guest RAM\n' "$mode"
+                run_hosted_gate "$label" sudo -n env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 \
+                    "${runtime[@]}" "SBOX_QUALIFY_CONTROL_SLICE=$agent_slice" "SBOX_CHV_FILE_RAM=$([[ $mode == xfs ]] && echo 1 || echo 0)" \
+                    timeout --signal=INT --kill-after=30s 8m python3 "$repo/scripts/verify-pi-checkpoints.py"
+            done
         else
             record_status pi-checkpoints 'UNAVAILABLE (requires both L2 and Pi image provisioning)'
             unavailable=true

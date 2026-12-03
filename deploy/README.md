@@ -27,6 +27,16 @@ sudo systemctl start sboxd.service
 
 Make both image mounts persistent for service restarts. Keep the static guest file installed in `/opt/sbox/bin` synchronized with the embedded guest in the base image. The service uses `/var/lib/sbox` by default. Set the corresponding `-data` flag and mount dependency in a systemd override when relocating it. Rootfs assets and runtime binaries are trusted deployment inputs.
 
+To share a versioned runtime tree, arrange its files relative to `/opt/runtimes`, then build and mount its uncompressed EROFS image.
+
+```bash
+sudo install -d /opt/sbox/runtimes
+sudo deploy/build-image.sh runtimes /path/to/runtimes /opt/sbox/runtimes.erofs
+sudo mount -t erofs -o ro,loop /opt/sbox/runtimes.erofs /opt/sbox/runtimes
+```
+
+Set `SBOX_RUNTIMES_DIR=/opt/sbox/runtimes` to bind the host's read-only mount into L1. Set `SBOX_RUNTIMES_IMAGE=/opt/sbox/runtimes.erofs` to attach the same bytes as read-only `virtio-pmem` storage to L2 and L3.
+
 Asset and tool paths can be supplied as environment variables in `/etc/sbox/runtime.env`. `SBOX_ROOTFS`, `SBOX_AGENT_ROOTFS`, `SBOX_GUEST`, `SBOX_SBX`, `SBOX_BASE_IMAGE`, `SBOX_KERNEL`, `SBOX_L3_KERNEL`, `SBOX_RUNTIMES_DIR`, and `SBOX_RUNTIMES_IMAGE` select filesystem and kernel assets. `SBOX_CRUN`, `SBOX_CLOUD_HYPERVISOR`, `SBOX_QEMU`, `SBOX_VIRTIOFSD`, and `SBOX_XFS_QUOTA` select locally installed tools. `SBOX_L3_GDB=1` enables a QEMU GDB Unix socket in the privileged node state directory. The L3 QMP socket follows the same restriction.
 
 `prepare-host.sh` assigns SBOX control and compute slices disjoint CPU sets. The control slice also gives the daemon and Agent Boxes separate memory scheduling from compute. Other host services may still use those CPUs. On a dedicated benchmark system, account for any unrelated service activity in the measurements.
