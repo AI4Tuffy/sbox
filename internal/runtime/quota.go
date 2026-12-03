@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -278,6 +279,21 @@ func (m *Manager) configureQuota(ctx context.Context, taskID, path string, file 
 }
 
 func (m *Manager) assignProject(ctx context.Context, dir *os.File, id uint32) error {
+	// A new host-private directory has no descendant inode to retag.
+	// Existing or tenant-writable workspaces still require recursive setup.
+	info, err := dir.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Mode().Perm()&0077 == 0 && info.Sys().(*syscall.Stat_t).Uid == uint32(os.Geteuid()) {
+		_, err := dir.Readdirnames(1)
+		if errors.Is(err, io.EOF) {
+			return setRestoreProject(dir, id)
+		}
+		if err != nil {
+			return err
+		}
+	}
 	project := fmt.Sprintf("project -s -p %s %d", dir.Name(), id)
 	output, err := outputCommand(ctx, m.cfg.XFSQuota, "-x", "-D", "/dev/null", "-P", "/dev/null", "-c", project)
 	if err != nil {

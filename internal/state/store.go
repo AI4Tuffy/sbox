@@ -93,14 +93,15 @@ type taskIndex struct {
 }
 
 type Store struct {
-	sessions   browserSessions
-	indexMu    sync.Mutex
-	generation atomic.Uint64
-	index      atomic.Pointer[taskIndex]
-	inserts    [3]*sql.Stmt
-	db         *sql.DB
-	mu         sync.Mutex
-	wake       map[string]chan struct{}
+	sessions     browserSessions
+	indexMu      sync.Mutex
+	generation   atomic.Uint64
+	index        atomic.Pointer[taskIndex]
+	inserts      [3]*sql.Stmt
+	streamInsert *sql.Stmt
+	db           *sql.DB
+	mu           sync.Mutex
+	wake         map[string]chan struct{}
 }
 
 func Open(path string) (*Store, error) {
@@ -137,6 +138,21 @@ func Open(path string) (*Store, error) {
 			db.Close()
 			return nil, err
 		}
+	}
+	// The agent reader drains at most 64 frames. Token bursts normally
+	// share one event type; bind it once across the whole sqlite3_step.
+	var streamSQL strings.Builder
+	streamSQL.WriteString("INSERT INTO events(task,kind,at,data) VALUES")
+	for row := range 64 {
+		if row != 0 {
+			streamSQL.WriteByte(',')
+		}
+		fmt.Fprintf(&streamSQL, "(?1,?3,?2,?%d)", row+4)
+	}
+	store.streamInsert, err = db.Prepare(streamSQL.String())
+	if err != nil {
+		db.Close()
+		return nil, err
 	}
 	if _, err = db.Exec(migrateTokenLimit, DefaultTokenLimit); err != nil {
 		db.Close()
@@ -321,6 +337,27 @@ func (s *Store) AppendBatch(id string, batch []PendingEvent) error {
 		return nil
 	}
 	at := Now()
+	if len(batch) == 64 {
+		same := true
+		for _, ev := range batch[1:] {
+			if ev.Kind != batch[0].Kind {
+				same = false
+				break
+			}
+		}
+		if same {
+			args := make([]any, 3+len(batch))
+			args[0], args[1], args[2] = id, at, batch[0].Kind
+			for i := range batch {
+				args[i+3] = []byte(batch[i].Data)
+			}
+			_, err := s.streamInsert.Exec(args...)
+			if err == nil {
+				s.signal(id)
+			}
+			return err
+		}
+	}
 	sizes := [...]int{64, 8, 1}
 	for i, size := range sizes {
 		if len(batch) == size {

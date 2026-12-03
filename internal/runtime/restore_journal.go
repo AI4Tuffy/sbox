@@ -453,8 +453,10 @@ func recoverWorkspaceRestores(ctx context.Context, data string, committed func(t
 			continue
 		}
 		// Every stale VMM has been reaped before opening task storage.
-		if err := os.RemoveAll(filepath.Join(tasks, entry.Name(), ".sbox-live-ram")); err != nil {
-			return err
+		if os.Geteuid() == 0 {
+			if err := os.RemoveAll(filepath.Join(tasks, entry.Name(), ".sbox-live-ram")); err != nil {
+				return err
+			}
 		}
 		workspace := filepath.Join(tasks, entry.Name(), "workspace")
 		j, err := loadRestoreJournal(workspace)

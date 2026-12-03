@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -81,6 +82,57 @@ def finish_traffic(processes):
         process.wait(timeout=3)
 
 
+@contextlib.contextmanager
+def observe_mesh_uplinks(bridge):
+    def tracked():
+        raw = subprocess.check_output(["ip", "netns", "exec", bridge, "cat", "/proc/sys/net/netfilter/nf_conntrack_count"], text=True)
+        return int(raw.strip())
+
+    interfaces = set()
+    for family in ("-4", "-6"):
+        routes = json.loads(subprocess.check_output(["ip", "-j", family, "route", "show", "default"]))
+        interfaces.update(route["dev"] for route in routes if "dev" in route)
+        for route in routes:
+            interfaces.update(hop["dev"] for hop in route.get("nexthops", []) if "dev" in hop)
+    if not interfaces:
+        raise RuntimeError("no default host uplink for the mesh capture")
+    with contextlib.ExitStack() as stack:
+        captures = []
+        for dev in sorted(interfaces):
+            process = subprocess.Popen(["tcpdump", "-i", dev, "-p", "-Q", "out", "-n", "-s", "64", "-c", "1",
+                                        "udp", "and", "port", QUALIFICATION_PORT, "and", "net", "10.82.0.0/24"],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                                       env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
+            def stop(p):
+                if p.poll() is None:
+                    p.send_signal(signal.SIGINT)
+                try:
+                    p.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+                p.stderr.close()
+            stack.callback(stop, process)
+            ready, _, _ = select.select([process.stderr], [], [], 5)
+            if not ready or "listening on" not in process.stderr.readline():
+                raise RuntimeError(f"default uplink capture did not arm on {dev}")
+            captures.append((dev, process))
+        initial = tracked()
+        yield
+        final = tracked()
+        print(f"MEASURE loaded br-lab conntrack entries {initial} -> {final}", flush=True)
+        for dev, process in captures:
+            if process.poll() is None:
+                process.send_signal(signal.SIGINT)
+            _, summary = process.communicate(timeout=5)
+            print(f"MEASURE default host uplink {dev} outgoing mesh packets: {summary.strip()}", flush=True)
+            if process.returncode != 0 or not all(re.search(r"(?m)^0 packets? " + item, summary)
+                                                   for item in ("captured", "received by filter", "dropped by kernel")):
+                raise RuntimeError(f"mesh containment failed on {dev}")
+        if final != initial:
+            raise RuntimeError("conntrack changed during the isolated mesh load")
+
+
 def aggregate_load(api, prompt, execute, env, base):
     iperf = shutil.which(os.environ.get("SBOX_QUALIFY_IPERF", "iperf"))
     if not iperf:
@@ -119,7 +171,7 @@ def aggregate_load(api, prompt, execute, env, base):
             return process
 
         parallel = min(len(names), math.ceil(capacity(targets)))
-        with tempfile.TemporaryFile(mode="w+t") as log, concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as pool:
+        with observe_mesh_uplinks(identity(task, "network")), tempfile.TemporaryFile(mode="w+t") as log, concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as pool:
             for name in receivers:
                 _, address = endpoints[name]
                 launch(name, log, "-s", "-u", "-B", address, "-p", QUALIFICATION_PORT, *receiver_batch)
@@ -307,11 +359,26 @@ def exercise(data, runtime, model, gate, trace_go_gc):
             observer_env = dict(env, SBOX_OBSERVE_TARGET=str(group), SBOX_OBSERVE_AGENT=str(agent),
                                 SBOX_OBSERVE_CONTROL="/sys/fs/cgroup" + control)
             observer_args = [sys.executable, repo / "scripts/verify-isolation-window.py"]
+
+            def reference_window(command, timeout):
+                with subprocess.Popen([*observer_args, "--reference"], env=observer_env,
+                                      stdout=subprocess.PIPE, text=True) as observer:
+                    ready = observer.stdout.readline()
+                    if "observing" not in ready:
+                        raise RuntimeError("reference observer failed to arm: " + ready)
+                    try:
+                        result = execute(command, timeout)
+                    finally:
+                        print(ready + observer.communicate(timeout=18)[0], end="", flush=True)
+                    if result["exit_code"] != 0:
+                        raise RuntimeError("the matched guest command failed without an induced limit")
+                    status.append(observer.returncode)
+
             print(f"MEASURE warming the live Pi and daemon for {ISOLATION_WARMUP_SECONDS} s before isolation windows", flush=True)
             time.sleep(ISOLATION_WARMUP_SECONDS)
             if gate in {"all", "pid-limit"}:
-                reference = subprocess.run([*observer_args, "--reference"], env=observer_env, timeout=18)
-                status.append(reference.returncode)
+                command = ["true"]
+                reference_window(command, 3)
                 with subprocess.Popen(observer_args, env=observer_env,
                                       stdout=subprocess.PIPE, text=True) as observer:
                     ready = observer.stdout.readline()
@@ -322,7 +389,7 @@ def exercise(data, runtime, model, gate, trace_go_gc):
                     try:
                         limit.write_text((group / "pids.current").read_text())
                         with contextlib.suppress(RuntimeError):
-                            execute(["true"], 3)
+                            execute(command, 3)
                     finally:
                         limit.write_text(initial)
                     print(ready + observer.communicate(timeout=18)[0], end="", flush=True)
@@ -330,8 +397,8 @@ def exercise(data, runtime, model, gate, trace_go_gc):
             if gate in {"all", "oom-recovery"}:
                 # The supervisor removes a dead node's cgroup. Its parent retains the OOM counter.
                 observer_env.update(SBOX_OBSERVE_TARGET=str(group.parent), SBOX_OBSERVE_EVENT="oom_kill")
-                reference = subprocess.run([*observer_args, "--reference"], env=observer_env, timeout=18)
-                status.append(reference.returncode)
+                command = ["python3", "-c", "bytearray(64 * 1024**2)"]
+                reference_window(command, 5)
                 with subprocess.Popen(observer_args, env=observer_env,
                                       stdout=subprocess.PIPE, text=True) as observer:
                     ready = observer.stdout.readline()
@@ -343,7 +410,7 @@ def exercise(data, runtime, model, gate, trace_go_gc):
                     try:
                         limit.write_text(str(current + 32 * 1024**2))
                         with contextlib.suppress(RuntimeError, OSError, http.client.HTTPException):
-                            execute(["python3", "-c", "bytearray(64 * 1024**2)"], 5)
+                            execute(command, 5)
                     finally:
                         try:
                             limit.write_text(original)

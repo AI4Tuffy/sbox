@@ -83,7 +83,18 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 	n.diagnostics.onPanic = func() { n.fail(errors.New("guest kernel panicked")) }
 	// The filesystem server only needs the prepared workspace and cgroup.
 	// It can enter its private namespaces while the host provisions the TAP.
-	if err := runParallel(2, func(i int) error {
+	var ram string
+	startupJobs := 2
+	if n.spec.Level == "L2" {
+		startupJobs++
+	}
+	if err := runParallel(startupJobs, func(i int) error {
+		if i == 2 {
+			var err error
+			ram, err = m.prepareRAM(ctx, n)
+			n.bootPhase("guest RAM ready")
+			return err
+		}
 		if i == 0 {
 			err := m.attachNetwork(ctx, n)
 			n.bootPhase("network ready")
@@ -115,17 +126,18 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 	var cmd *exec.Cmd
 	if n.spec.Level == "L2" {
 		vhost := filepath.Join(n.dir, "vsock.sock")
-		ram, err := m.prepareRAM(ctx, n)
-		if err != nil {
-			return err
-		}
 		vm.client = chvClient(vm.socket)
 		vm.current.Store(&chvInstance{group: primaryGroup, socket: vm.socket, vsock: vhost, client: vm.client, ramFile: ram})
 		n.transport = func(ctx context.Context) (net.Conn, error) { return dialCHV(vm.current.Load().vsock)(ctx) }
 		args := []string{"--api-socket", "path=" + vm.socket, "--kernel", c.Kernel, "--cmdline", cmdline,
-			"--cpus", "boot=1", "--memory", "size=0,shared=on,thp=off", "--memory-zone", "id=" + ramZone + ",size=128M,shared=on,file=" + ram, "--serial", "tty", "--console", "off",
+			"--cpus", "boot=1", "--serial", "tty", "--console", "off",
 			"--pmem", "file=" + c.BaseImage + ",discard_writes=on,id=base", "--vsock", fmt.Sprintf("cid=%d,socket=%s", cid, vhost),
 			"--fs", "tag=workspace,id=workspace,socket=" + vm.fsSocket + ",num_queues=1,queue_size=128"}
+		if ram == "" {
+			args = append(args, "--memory", "size=128M,shared=on,thp=off")
+		} else {
+			args = append(args, "--memory", "size=0,shared=on,thp=off", "--memory-zone", "id="+ramZone+",size=128M,shared=on,file="+ram)
+		}
 		if c.RuntimesImage != "" {
 			args = append(args, "--pmem", "file="+c.RuntimesImage+",discard_writes=on,id=runtimes")
 		}
