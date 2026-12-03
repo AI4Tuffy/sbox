@@ -14,8 +14,9 @@ import (
 )
 
 type snapshotManifest struct {
-	TaskID string   `json:"task_id"`
-	Nodes  []string `json:"nodes"`
+	QuiescedFS bool     `json:"quiesced_fs,omitempty"`
+	TaskID     string   `json:"task_id"`
+	Nodes      []string `json:"nodes"`
 }
 
 func snapshotLock(nodes []*Node) ([]*Node, snapshotManifest, error) {
@@ -97,7 +98,7 @@ func (m *Manager) freezeAgent(ctx context.Context, task string) (func() error, e
 
 func fileURL(path string) string { return (&url.URL{Scheme: "file", Path: path}).String() }
 
-func (m *Manager) detachFilesystem(ctx context.Context, v *virtualMachine) error {
+func unmountFilesystem(ctx context.Context, v *virtualMachine) error {
 	if _, err := v.node.request(ctx, request{Op: "unmount"}); err != nil {
 		var reply guestFailure
 		if errors.As(err, &reply) {
@@ -105,6 +106,13 @@ func (m *Manager) detachFilesystem(ctx context.Context, v *virtualMachine) error
 		}
 		// A lost acknowledgement does not tell us whether the guest unmounted.
 		return errors.Join(err, v.remountAfterFailure())
+	}
+	return nil
+}
+
+func (m *Manager) detachFilesystem(ctx context.Context, v *virtualMachine) error {
+	if err := unmountFilesystem(ctx, v); err != nil {
+		return err
 	}
 	if !v.expectFilesystemExit(true) {
 		err := errors.New("filesystem server disappeared during detach")
@@ -276,6 +284,20 @@ func (m *Manager) snapshot(ctx context.Context, nodes []*Node, destination, sess
 		return err
 	}
 	defer unlockSnapshot(nodes)
+	manifest.QuiescedFS = !m.cfg.LegacyFSSnapshots && nodes[0].vm.current.Load() != nil && m.canTransferFS()
+	reattachSnapshot := func(ctx context.Context, targets []*Node) error {
+		if !manifest.QuiescedFS {
+			return m.reattach(ctx, targets)
+		}
+		return runParallel(len(targets), func(i int) error {
+			n := targets[i]
+			if err := remountFilesystem(ctx, n.vm, false); err != nil {
+				n.fail(err)
+				return err
+			}
+			return nil
+		})
+	}
 	thaw, err := m.freezeAgent(ctx, manifest.TaskID)
 	if err != nil {
 		return err
@@ -297,11 +319,16 @@ func (m *Manager) snapshot(ctx context.Context, nodes []*Node, destination, sess
 		}
 		recovery, end := context.WithTimeout(context.Background(), 5*time.Second)
 		defer end()
-		err = errors.Join(err, m.reattach(recovery, detached))
+		err = errors.Join(err, reattachSnapshot(recovery, detached))
 	}()
 	taken := make([]bool, len(nodes))
 	err = runParallel(len(nodes), func(i int) error {
-		e := m.detachFilesystem(ctx, nodes[i].vm)
+		var e error
+		if manifest.QuiescedFS {
+			e = unmountFilesystem(ctx, nodes[i].vm)
+		} else {
+			e = m.detachFilesystem(ctx, nodes[i].vm)
+		}
 		taken[i] = e == nil
 		return e
 	})
@@ -354,7 +381,7 @@ func (m *Manager) snapshot(ctx context.Context, nodes []*Node, destination, sess
 	// after the last capture acknowledgement.
 	recovery, end := context.WithTimeout(context.Background(), 5*time.Second)
 	defer end()
-	reattachErr := m.reattach(recovery, detached)
+	reattachErr := reattachSnapshot(recovery, detached)
 	detached = nil
 	if err := errors.Join(ctx.Err(), reattachErr); err != nil {
 		return err
@@ -378,7 +405,7 @@ func (m *Manager) snapshot(ctx context.Context, nodes []*Node, destination, sess
 	return nil
 }
 
-func loadCheckpoint(ctx context.Context, n *Node, source, stage string, demand bool) error {
+func loadCheckpoint(ctx context.Context, n *Node, source, stage string, demand, native bool) error {
 	var ram string
 	if cur := n.vm.current.Load(); cur != nil {
 		tap := ""
@@ -390,7 +417,11 @@ func loadCheckpoint(ctx context.Context, n *Node, source, stage string, demand b
 		}
 		cur.ramFile = ""
 		var err error
-		ram, err = stageCHV(source, stage, cur.vsock, tap, n.ramDir)
+		fsSocket := ""
+		if native {
+			fsSocket = n.vm.fsSocket
+		}
+		ram, err = stageCHV(source, stage, cur.vsock, tap, n.ramDir, fsSocket)
 		if err != nil {
 			return err
 		}
@@ -402,6 +433,9 @@ func loadCheckpoint(ctx context.Context, n *Node, source, stage string, demand b
 	}
 	if err := n.vm.api(ctx, "vm.resume", nil); err != nil {
 		return err
+	}
+	if native {
+		return nil
 	}
 	return n.awaitGuest(ctx)
 }
@@ -486,8 +520,11 @@ func (m *Manager) restoreWithJournal(ctx context.Context, nodes []*Node, source,
 		return err
 	}
 	defer unlockSnapshot(nodes)
-	if err := validateRestoreSource(source, expect); err != nil {
+	if err := validateRestoreSource(source, &expect); err != nil {
 		return err
+	}
+	if expect.QuiescedFS && !m.canTransferFS() {
+		return unavailable("checkpoint requires Cloud Hypervisor 55+ and virtiofsd device-state migration")
 	}
 	// Anonymous VMs need no RAM project. A node opened from a historical
 	// file-backed snapshot acquires its private quota before staging any bytes.
@@ -523,7 +560,7 @@ func (m *Manager) restoreWithJournal(ctx context.Context, nodes []*Node, source,
 		}
 	}
 	if park {
-		return m.restoreParked(ctx, nodes, source, operation, prepare, commitSession)
+		return m.restoreParked(ctx, nodes, source, operation, expect.QuiescedFS, prepare, commitSession)
 	}
 	committed := false
 	defer func() {
@@ -616,13 +653,23 @@ func (m *Manager) restoreWithJournal(ctx context.Context, nodes []*Node, source,
 			if err := n.vm.delete(ctx); err != nil {
 				return err
 			}
-			return loadCheckpoint(ctx, n, filepath.Join(source, n.id), filepath.Join(rollback, "target-"+n.id), m.cfg.demandPaging)
+			if expect.QuiescedFS {
+				if err := m.startFilesystem(ctx, n.vm, true); err != nil {
+					return err
+				}
+			}
+			return loadCheckpoint(ctx, n, filepath.Join(source, n.id), filepath.Join(rollback, "target-"+n.id), m.cfg.demandPaging, expect.QuiescedFS)
 		})
 		if err != nil {
 			return err
 		}
 		restorePhase(ctx, "previous VM removed and selected vCPUs resumed")
-		err = runParallel(len(nodes), func(i int) error { return m.attachFilesystem(ctx, nodes[i].vm) })
+		err = runParallel(len(nodes), func(i int) error {
+			if expect.QuiescedFS {
+				return remountFilesystem(ctx, nodes[i].vm, false)
+			}
+			return m.attachFilesystem(ctx, nodes[i].vm)
+		})
 		if err == nil {
 			restorePhase(ctx, "workspace remounted")
 		}
@@ -662,7 +709,7 @@ func withSessionPreparation(prepare, activate func() error) error {
 	})
 }
 
-func validateRestoreSource(source string, expected snapshotManifest) error {
+func validateRestoreSource(source string, expected *snapshotManifest) error {
 	if err := requireSnapshotEntry(source, os.ModeDir); err != nil {
 		return err
 	}
@@ -681,6 +728,7 @@ func validateRestoreSource(source string, expected snapshotManifest) error {
 	if saved.TaskID != expected.TaskID || !slices.Equal(saved.Nodes, expected.Nodes) {
 		return errors.New("snapshot belongs to a different task or node topology")
 	}
+	expected.QuiescedFS = saved.QuiescedFS
 	for _, name := range append([]string{"workspace"}, expected.Nodes...) {
 		if err := requireSnapshotEntry(filepath.Join(source, name), os.ModeDir); err != nil {
 			return err
@@ -727,7 +775,7 @@ func (m *Manager) rollbackRestore(ctx context.Context, detached, modified []*Nod
 	var reattach []*Node
 	for _, n := range detached {
 		if slices.Contains(modified, n) {
-			if err := loadCheckpoint(ctx, n, filepath.Join(checkpoint, n.id), filepath.Join(checkpoint, "undo-"+n.id), false); err != nil {
+			if err := loadCheckpoint(ctx, n, filepath.Join(checkpoint, n.id), filepath.Join(checkpoint, "undo-"+n.id), false, false); err != nil {
 				result = errors.Join(result, err)
 				continue
 			}

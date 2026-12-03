@@ -34,7 +34,7 @@ func restorePhase(ctx context.Context, phase string) {
 
 // The saved guest still sees the same PCI devices, MAC and vsock CID. Each
 // local VMM needs its own host sockets and TAP while its predecessor is parked.
-func stageCHV(source, stage, socket, tap, ramDir string) (ram string, err error) {
+func stageCHV(source, stage, socket, tap, ramDir, fsSocket string) (ram string, err error) {
 	if err := os.Mkdir(stage, 0700); err != nil {
 		return "", err
 	}
@@ -94,6 +94,9 @@ func stageCHV(source, stage, socket, tap, ramDir string) (ram string, err error)
 			return "", err
 		}
 	}
+	if err := stageFilesystem(config, fsSocket); err != nil {
+		return "", err
+	}
 	ram, err = stageGuestMemory(config, source, ramDir)
 	if err != nil {
 		return "", err
@@ -109,6 +112,33 @@ func stageCHV(source, stage, socket, tap, ramDir string) (ram string, err error)
 		return ram, err
 	}
 	return ram, os.WriteFile(filepath.Join(stage, "config.json"), raw, 0600)
+}
+
+// A detached snapshot cannot silently supply a host backend. A native one
+// gets exactly the current generation's private socket, never the saved path.
+func stageFilesystem(config map[string]json.RawMessage, socket string) error {
+	var fs []map[string]json.RawMessage
+	if raw := config["fs"]; raw != nil {
+		if err := json.Unmarshal(raw, &fs); err != nil {
+			return err
+		}
+	}
+	if socket == "" {
+		if len(fs) != 0 {
+			return errors.New("detached checkpoint unexpectedly contains a filesystem device")
+		}
+		return nil
+	}
+	if len(fs) != 1 || string(fs[0]["id"]) != `"workspace"` || string(fs[0]["tag"]) != `"workspace"` || !filepath.IsAbs(socket) {
+		return errors.New("invalid quiesced workspace device")
+	}
+	var err error
+	fs[0]["socket"], err = json.Marshal(socket)
+	if err != nil {
+		return err
+	}
+	config["fs"], err = json.Marshal(fs)
+	return err
 }
 
 // While a replacement is tentative, keep its console and failure signals
@@ -287,8 +317,8 @@ func newSwitch(n *Node) *chvSwitch {
 	return s
 }
 
-func (s *chvSwitch) prepare(ctx context.Context, m *Manager, source, stage string) error {
-	ram, err := stageCHV(source, stage, s.next.vsock, s.nextTap, s.node.ramDir)
+func (s *chvSwitch) prepare(ctx context.Context, m *Manager, source, stage, fsSocket string) error {
+	ram, err := stageCHV(source, stage, s.next.vsock, s.nextTap, s.node.ramDir, fsSocket)
 	if err != nil {
 		return err
 	}
@@ -322,7 +352,7 @@ func (s *chvSwitch) prepare(ctx context.Context, m *Manager, source, stage strin
 			s.next.client.CloseIdleConnections()
 		default:
 			restorePhase(ctx, "empty VMM reused")
-			return s.restoreRAM(ctx, stage, m.cfg.demandPaging)
+			return nil
 		}
 	}
 	for _, path := range []string{s.next.socket, s.next.vsock} {
@@ -340,7 +370,7 @@ func (s *chvSwitch) prepare(ctx context.Context, m *Manager, source, stage strin
 		return err
 	}
 	restorePhase(ctx, "replacement VMM listening")
-	return s.restoreRAM(ctx, stage, m.cfg.demandPaging)
+	return nil
 }
 
 func (s *chvSwitch) restoreRAM(ctx context.Context, stage string, demand bool) error {
@@ -623,7 +653,7 @@ func runParallel(count int, op func(int) error) error {
 // Keep the original live VMM and RAM paused until the durable session commit.
 // Preparing a target reads only immutable snapshot files and can overlap the
 // old guest's unmount. All candidates are stopped before the old tree returns.
-func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, operation string, prepare, commit func() error) (err error) {
+func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, operation string, native bool, prepare, commit func() error) (err error) {
 	task := nodes[0].spec.TaskID
 	committed := false
 	defer func() {
@@ -754,12 +784,21 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 			return err
 		}
 		s := switches[i-1]
+		stage := filepath.Join(metadata, s.node.id)
 		prepareVM := func() error {
-			return s.prepare(ctx, m, filepath.Join(source, s.node.id), filepath.Join(metadata, s.node.id))
+			fsSocket := ""
+			if native {
+				fsSocket = s.nextFS.fsSocket
+			}
+			if err := s.prepare(ctx, m, filepath.Join(source, s.node.id), stage, fsSocket); err != nil {
+				return err
+			}
+			if native {
+				return nil
+			}
+			return s.restoreRAM(ctx, stage, m.cfg.demandPaging)
 		}
-		// A read-only export pins the selected src inode, so its filesystem
-		// server must start after placement at the canonical path.
-		if s.node.spec.SourceReadOnly {
+		if native || s.node.spec.SourceReadOnly {
 			return prepareVM()
 		}
 		if err := runParallel(2, func(j int) error {
@@ -781,12 +820,16 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 	if err = withSessionPreparation(prepare, func() error {
 		return runParallel(len(nodes), func(i int) error {
 			s := switches[i]
-			if s.node.spec.SourceReadOnly {
+			if native || s.node.spec.SourceReadOnly {
 				s.fsStarted = true
 				if err := m.startFilesystem(ctx, s.nextFS, true); err != nil {
 					return err
 				}
-				if err := addFilesystem(ctx, s.nextFS); err != nil {
+				if native {
+					if err := s.restoreRAM(ctx, filepath.Join(metadata, s.node.id), m.cfg.demandPaging); err != nil {
+						return err
+					}
+				} else if err := addFilesystem(ctx, s.nextFS); err != nil {
 					return err
 				}
 			}

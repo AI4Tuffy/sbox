@@ -273,22 +273,34 @@ func physicalBootPhases(t *testing.T, m *Manager, spec NodeSpec, expectedKASLR s
 	spec.traceBoot = true
 	spec.traceInitcalls = traceInitcalls
 	node, _ := startPhysical(t, m, spec)
-	deadline := time.Now().Add(500 * time.Millisecond)
-	var lines []string
-	for {
-		lines = node.Diagnostics()
-		if slices.Contains(lines, "SBOX profile complete") || time.Now().After(deadline) {
-			break
+	for _, line := range node.Diagnostics() {
+		if strings.HasPrefix(line, "SBOX profile host ") {
+			t.Log(line)
 		}
-		time.Sleep(time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	result, err := node.request(ctx, request{Op: "boot-profile"})
+	if err != nil {
+		// The ordinary daemon must survive even a failed diagnostic child.
+		ping, pingCancel := context.WithTimeout(t.Context(), time.Second)
+		defer pingCancel()
+		if _, heartbeat := node.request(ping, request{Op: "ping"}); heartbeat != nil {
+			err = errors.Join(err, fmt.Errorf("subsequent guest heartbeat: %w", heartbeat))
+		}
+		t.Fatalf("guest boot profile request: %v", err)
 	}
 	var guest, initcall, complete bool
 	var kaslr string
-	for _, line := range lines {
-		if strings.Contains(line, "SBOX profile") {
+	for _, line := range strings.Split(result.Head, "\n") {
+		if strings.HasPrefix(line, "SBOX profile ") {
 			t.Log(line)
 		}
-		guest = guest || strings.HasPrefix(line, "SBOX profile guest PID1=")
+		if strings.HasPrefix(line, "SBOX profile guest PID1=") {
+			var pid1, ready uint64
+			_, err := fmt.Sscanf(line, "SBOX profile guest PID1=%d us, mounts/network/listener ready=%d us", &pid1, &ready)
+			guest = err == nil && pid1 != 0 && ready >= pid1
+		}
 		initcall = initcall || strings.HasPrefix(line, "SBOX profile initcall ")
 		complete = complete || line == "SBOX profile complete"
 		if value, ok := strings.CutPrefix(line, "SBOX profile kernel KASLR enabled="); ok {

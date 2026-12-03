@@ -29,6 +29,7 @@ var errInvalid = errors.New("invalid request")
 type job struct {
 	node *rt.Node
 	done chan struct{}
+	log  bool
 }
 type interruption struct {
 	done  chan struct{}
@@ -811,10 +812,10 @@ func (c *Core) exec(ctx context.Context, id, name string, argv []string, timeout
 		return rt.Result{}, errors.Join(conflict("node has no active execution lease"), e)
 	}
 	jid := state.ID()
-	j := &job{n, make(chan struct{})}
+	j := &job{node: n, done: make(chan struct{}), log: true}
 	b.jobs[jid] = j
 	b.mu.Unlock()
-	c.event(id, "exec.started", map[string]any{"exec_id": jid, "node": name, "argv": argv})
+	c.event(id, "exec.started", map[string]any{"exec_id": jid, "node": name, "argv": argv, "live_log": true})
 	defer c.finishJob(id, b, jid, j)
 	res, e := n.Exec(ctx, jid, argv, timeout)
 	if e != nil {

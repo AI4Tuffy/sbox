@@ -76,6 +76,20 @@ ELF inspection confirmed no `PT_INTERP` or `DT_NEEDED` entries. The interrupt sa
 
 The physical verifier includes real runtime entry points. Its missing-prerequisite exit code is 2. Restore also makes a temporary rollback checkpoint before swapping workspace state. A successful runtime timing does not include external session switching. Workspaces and staged rollback data require shared XFS capacity. See [host deployment](README.md) for the full command and assets.
 
+## Hosted KVM boot evidence
+
+The hosted qualification used disposable Ubuntu runners with a working KVM device, Cloud Hypervisor, an EROFS image containing the identical locally built Rust guest, and a temporary XFS filesystem. Each comparison alternated gzip and LZ4 on one runner, with 20 new VMs per compressor. The cold gate uses 200 ms P95 and the immediate idle-memory gate uses 45,000,000 bytes.
+
+| Run | Gzip cold P95 | LZ4 cold P95 | Peak immediate PSS, gzip / LZ4 | Evidence |
+|---|---:|---:|---:|---|
+| `98dfddc` | 360.763 ms | 326.452 ms | 44,477,440 / 46,599,168 bytes | [Hosted job](https://github.com/AI4Tuffy/sbox/actions/runs/47188383241/job/144546683248) |
+| `204b917` | 299.076 ms | 273.968 ms | 44,476,416 / 46,656,512 bytes | [Hosted job](https://github.com/AI4Tuffy/sbox/actions/runs/47190802572/job/144555449895) |
+| `dc288bc` | 363.100 ms | 336.511 ms | 44,465,152 / 46,582,784 bytes | [Hosted job](https://github.com/AI4Tuffy/sbox/actions/runs/47191825585/job/144559111094) |
+
+In `204b917`, ordinary guest execution reported KASLR enabled on both compressed kernels and disabled on the legacy PVH ELF. The default gzip image measured 236.356 ms P95 outside the paired comparison. The guest reported `Vulnerable: Safe RET, no microcode` on this runner. Safe RET was active, and the guest reported that IBPB-extending microcode was missing. [Hosted job](https://github.com/AI4Tuffy/sbox/actions/runs/47190802572/job/144555449895)
+
+The early Rust trace failed with PID 1 SIGSEGV after the EROFS mount. The `dc288bc` runner completed the kernel-initcall-only diagnostic and isolated the failure to the Guest diagnostic path. The boot report now runs a separate collector process on a host request after an ordinary Guest heartbeat. The current x86-64 guest passed the local static ELF and inherited-socket checks at 619,304 bytes. [Hosted diagnostic split](https://github.com/AI4Tuffy/sbox/actions/runs/47191825585/job/144559111094)
+
 ## Restore failure and cleanup regression checks
 
 `go test -race -v ./internal/runtime` exercised these failure cases without privileged host dependencies.

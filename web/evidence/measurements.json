@@ -8,53 +8,58 @@
     "logLines": 1420,
     "tokens": 568,
     "telemetry": 8,
-    "elapsedMs": 7004.080058
+    "elapsedMs": 7001.317996
   },
-  "frames": 422,
-  "fps": 60.00318686759705,
+  "frames": 420,
+  "fps": 59.85917806919721,
   "frameP95Ms": 16.700000000000728,
-  "maxFrameMs": 16.80000000000109,
-  "interruptedFrames": [],
+  "maxFrameMs": 33.399999999999636,
+  "interruptedFrames": [
+    {
+      "atMs": 3266.4620000000004,
+      "gapMs": 33.399999999999636
+    }
+  ],
   "interactions": [
     {
-      "atMs": 787.4939999994403,
+      "atMs": 736.7620000007455,
       "type": "click"
     },
     {
-      "atMs": 836.7940000001854,
+      "atMs": 786.8619999985103,
       "type": "wheel"
     },
     {
-      "atMs": 906.9939999994403,
+      "atMs": 871.2620000007455,
       "type": "click"
     },
     {
-      "atMs": 913.5939999999991,
+      "atMs": 875.2620000007455,
       "type": "keydown",
       "key": "Alt"
     },
     {
-      "atMs": 915.5939999999991,
+      "atMs": 875.7620000007455,
       "type": "keydown",
       "key": "2"
     },
     {
-      "atMs": 1283.0939999999991,
+      "atMs": 1235.8619999985103,
       "type": "keydown",
       "key": "Alt"
     },
     {
-      "atMs": 1283.8939999998129,
+      "atMs": 1236.6619999992554,
       "type": "keydown",
       "key": "3"
     },
     {
-      "atMs": 1644.7940000001854,
+      "atMs": 1596.4620000000004,
       "type": "keydown",
       "key": "Alt"
     },
     {
-      "atMs": 1645.8939999998129,
+      "atMs": 1596.9620000000004,
       "type": "keydown",
       "key": "1"
     }
@@ -63,14 +68,21 @@
   "maxLongTaskMs": 0,
   "cls": 0,
   "shiftSources": [],
-  "slowRendering": [],
+  "slowRendering": [
+    {
+      "atMs": 3251.5620000014906,
+      "duration": 60.29999999701977,
+      "blocking": 0,
+      "scripts": []
+    }
+  ],
   "observedRates": {
-    "logLinesPerSecond": 202.7389733185714,
-    "tokensPerSecond": 81.09558932742857,
-    "telemetryPerSecond": 1.1421913989778671
+    "logLinesPerSecond": 202.81895506121504,
+    "tokensPerSecond": 81.12758202448602,
+    "telemetryPerSecond": 1.1426420003448734
   },
   "gates": {
-    "fps": true,
+    "fps": false,
     "longTasks": true,
     "cls": true
   },

@@ -150,6 +150,7 @@ func (c *Core) HTTP(assets fs.FS) http.Handler {
 		jsonOut(w, 201, t)
 	})
 	mux.HandleFunc("/api/v1/tasks/{id}", c.task)
+	mux.HandleFunc("GET /api/v1/tasks/{id}/logs/{exec}/stream", c.liveLog)
 	mux.HandleFunc("/api/v1/tasks/{id}/{rest...}", c.task)
 	mux.Handle("/", http.FileServerFS(assets))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -315,7 +316,7 @@ func (c *Core) task(w http.ResponseWriter, r *http.Request) {
 		return
 	default:
 		if name, ok := strings.CutPrefix(rest, "logs/"); ok && r.Method == "GET" && safeName.MatchString(name) {
-			e = c.read(w, r, id, ".sbox/logs/"+name+".log")
+			e = c.readCommandLog(w, r, id, name)
 			if e == nil {
 				return
 			}
@@ -372,6 +373,17 @@ func (c *Core) read(w http.ResponseWriter, r *http.Request, id, name string) err
 	if !fs.ValidPath(name) || name == "." {
 		return invalid("invalid artifact path")
 	}
+	return c.readRange(w, r, id, func(workspace string) (*os.File, error) {
+		root, err := os.OpenRoot(workspace)
+		if err != nil {
+			return nil, err
+		}
+		defer root.Close()
+		return root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	})
+}
+
+func (c *Core) readRange(w http.ResponseWriter, r *http.Request, id string, open func(string) (*os.File, error)) error {
 	offset, e := integer(r, "offset", 0, 0, 1<<60)
 	if e != nil {
 		return e
@@ -385,16 +397,12 @@ func (c *Core) read(w http.ResponseWriter, r *http.Request, id, name string) err
 	if e != nil {
 		return e
 	}
-	f, e := func() (*os.File, error) {
-		defer unlock()
-		root, err := os.OpenRoot(workspace)
-		if err != nil {
-			return nil, err
-		}
-		defer root.Close()
-		return root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	}()
+	f, e := open(workspace)
+	unlock()
 	if e != nil {
+		if errors.Is(e, errInvalid) {
+			return e
+		}
 		return fmt.Errorf("%w: unavailable file", fs.ErrNotExist)
 	}
 	defer f.Close()
@@ -638,7 +646,7 @@ func (c *Core) terminal(w http.ResponseWriter, r *http.Request, id string) {
 			return
 		}
 		// Register before the guest handshake so Interrupt can revoke a pending PTY.
-		j := &job{n, make(chan struct{})}
+		j := &job{node: n, done: make(chan struct{})}
 		b.jobs[jid] = j
 		b.mu.Unlock()
 		defer c.finishJob(id, b, jid, j)

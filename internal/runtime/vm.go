@@ -132,17 +132,15 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 	if n.spec.traceInitcalls {
 		cmdline += " initcall_debug"
 	}
+	if n.spec.traceBoot {
+		cmdline += " sbox.boot-report=1"
+	}
 	if n.network != nil {
 		networkArgs, err := guestNetworkArgs(c.BaseImage, n.network.addr)
 		if err != nil {
 			return err
 		}
 		cmdline += networkArgs + " sbox.proxyport=" + n.network.port()
-	}
-	if n.spec.traceBoot {
-		// Linux passes arguments after -- directly to init so the guest can
-		// report its entry before it mounts /proc and reads the command line.
-		cmdline += " -- --boot-profile"
 	}
 	var cmd *exec.Cmd
 	if n.spec.Level == "L2" {

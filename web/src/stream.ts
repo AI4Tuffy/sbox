@@ -18,6 +18,7 @@ export type Block = {
   live: boolean
   label: string
   execId?: string
+  liveLog?: boolean
   exit?: number
   elapsed?: number
   serial?: string
@@ -197,6 +198,7 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
         if (output.length > maxPreview) previewsToClip.add(id)
         setBlock({
           id, kind: 'exec', at: previous?.at ?? event.at, execId: textValue(data.exec_id) ?? previous?.execId,
+          liveLog: data.live_log === true || previous?.liveLog,
           label: command ?? previous?.label ?? textValue(data.toolName) ?? `sbx exec ${textValue(data.node) ?? execId}`,
           live: !failed && exit === undefined && !kind.includes('exit') && !kind.includes('finish') && !type.includes('_end'),
           text: output, exit, elapsed, serial, failed,
@@ -327,13 +329,28 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
       try {
         if (typeof message.data !== 'string') throw new Error('Invalid event frame type.')
         const size = utf8Bytes(message.data)
-        if (queue.length && queueBytes + size > maximumPendingBytes) { stopAtPrefix(); return }
+        const batched = message.data.startsWith('[')
+        if (!batched && queue.length && queueBytes + size > maximumPendingBytes) { stopAtPrefix(); return }
         const value = JSON.parse(message.data) as WireEvent | WireEvent[]
         if (Array.isArray(value)) {
           if (!value.length || value.length > 128) throw new Error('Invalid event batch length.')
-          if (queue.length + value.length > maximumPending) { stopAtPrefix(); return }
-          for (const event of value) push(event)
-          queueBytes += size
+          if (queue.length + value.length <= maximumPending && queueBytes + size <= maximumPendingBytes) {
+            for (const event of value) push(event)
+            queueBytes += size
+          } else {
+            // Keep the exact prefix that fits. Only account per event on the
+            // boundary frame, including any extra bytes in the wire encoding.
+            const costs = value.map((event) => utf8Bytes(JSON.stringify(event)) + 1)
+            const extra = Math.max(0, size - costs.reduce((a, b) => a + b, 0))
+            for (const [i, event] of value.entries()) {
+              const cost = costs[i]! + (i === 0 ? extra : 0)
+              if (queue.length >= maximumPending || (queue.length && queueBytes + cost > maximumPendingBytes)) {
+                stopAtPrefix()
+                return
+              }
+              push(event, cost)
+            }
+          }
         } else push(value, size)
         if (queue.length >= maximumPending || queueBytes >= maximumPendingBytes) stopAtPrefix()
       } catch (error) {

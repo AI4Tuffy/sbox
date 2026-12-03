@@ -7,7 +7,7 @@ use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::{socket, sys, wire};
+use crate::{socket, sys, trace, wire};
 
 const EXEC_LIMIT: usize = 24;
 const CLEANUP_LIMIT: Duration = Duration::from_secs(2);
@@ -44,16 +44,23 @@ pub struct Control {
     workspace: CString,
     vm_mode: bool,
     proxy_port: Option<u16>,
+    boot_timing: Option<trace::BootTiming>,
     state: Mutex<State>,
     changed: Condvar,
 }
 
 impl Control {
-    pub fn new(workspace: CString, vm_mode: bool, proxy_port: Option<u16>) -> Self {
+    pub fn new(
+        workspace: CString,
+        vm_mode: bool,
+        proxy_port: Option<u16>,
+        boot_timing: Option<trace::BootTiming>,
+    ) -> Self {
         Self {
             workspace,
             vm_mode,
             proxy_port,
+            boot_timing,
             state: Mutex::new(State {
                 mounted: true,
                 active: HashMap::new(),
@@ -70,6 +77,15 @@ impl Control {
         };
         let result = match req.op.as_str() {
             "ping" => Ok(()),
+            "boot-profile" => {
+                if let Some(timing) = self.boot_timing {
+                    return match trace::inspect(timing) {
+                        Ok(report) => wire::respond(&mut client, &report),
+                        Err(error) => wire::fail(&mut client, &error.to_string()),
+                    };
+                }
+                Err(io::Error::other("boot profile was not enabled"))
+            }
             "exec"
                 if wire::valid_id(&req.id)
                     && req.argv.first().is_some_and(|arg| !arg.is_empty()) =>

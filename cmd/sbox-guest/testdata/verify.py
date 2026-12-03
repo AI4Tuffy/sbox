@@ -140,6 +140,8 @@ def run(root):
                 conn.sendall(frame)
                 with conn.makefile("rb") as wire:
                     assert not json.loads(wire.readline())["ok"]
+        report = request(socket_path, op="boot-profile")
+        assert report == {"ok": False, "error": "boot profile was not enabled"}, report
         print(f"PASS {framing} framing, malformed frames and Unicode arguments")
         env = request(socket_path, op="exec", id="environment", argv=["fixture", "environment"])
         assert env["ok"] and set(env["head"].splitlines()) == {
