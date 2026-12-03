@@ -15,6 +15,7 @@ export async function serveFixture(dist) {
   const log = Buffer.from(Array.from({ length: 1200 }, (_, index) => `line ${String(index).padStart(4, '0')} task output for byte range verification\n`).join(''))
   const counts = { terminal: 0, interrupt: 0, restore: 0, patch: 0, log: [], sent: 0, saturated: 0, replay: [], replayPages: [] }
   let task
+  let tasksCreated = 0
   let loadTimer
   let sequence = 0
   let activeExec = false
@@ -65,7 +66,8 @@ export async function serveFixture(dist) {
       if (path === '/api/v1/tasks') {
         if (request.method === 'POST') {
           const config = await body(request)
-          task = { ...config, id: 'verification-task', state: 'IDLE', spent_usd: 0, nodes: config.nodes.map((node) => ({ ...node, state: 'READY', pss_bytes: 42 * 1024 ** 2 })) }
+          const id = ++tasksCreated === 1 ? 'verification-task' : `verification-task-${tasksCreated}`
+          task = { ...config, id, state: 'IDLE', spent_usd: 0, nodes: config.nodes.map((node) => ({ ...node, state: 'READY', pss_bytes: 42 * 1024 ** 2 })) }
           event('task.created', task)
           json(response, 201, task)
         } else json(response, 200, task ? [task] : [])
@@ -79,7 +81,9 @@ export async function serveFixture(dist) {
           counts.patch++
           const update = await body(request)
           task = { ...task, ...update }
-          if (task.state === 'PAUSED' && task.budget_usd > task.spent_usd) task = { ...task, state: 'IDLE' }
+          const funded = (!task.budget_usd || task.budget_usd > task.spent_usd) &&
+            (!task.token_limit || task.token_limit > (task.used_tokens ?? 0) + (task.estimated_tokens ?? 0))
+          if (task.state === 'PAUSED' && funded) task = { ...task, state: 'IDLE' }
           event('task.updated', task)
         }
         json(response, 200, task)
@@ -108,6 +112,7 @@ export async function serveFixture(dist) {
       }
       if (resource === '/terminal') { json(response, 409, { error: 'Terminal requires a WebSocket connection' }); return }
       if (['/prompt', '/steer', '/follow-up'].includes(resource)) {
+        if (resource !== '/prompt' && task.state !== 'RUNNING') { json(response, 409, { error: 'steering requires a running turn' }); return }
         counts.sent++
         event(`user.${resource.slice(1)}`, await body(request))
         state('RUNNING')
@@ -184,10 +189,12 @@ export async function serveFixture(dist) {
     counts,
     event,
     state,
-    exhaustion() {
-      task = { ...task, spent_usd: task.budget_usd, state: 'PAUSED' }
+    exhaustion(quota = 'usd') {
+      task = quota === 'tokens'
+        ? { ...task, used_tokens: task.token_limit - 7000, estimated_tokens: 7000, state: 'PAUSED' }
+        : { ...task, spent_usd: task.budget_usd, state: 'PAUSED' }
       event('task.state', task)
-      event('budget.exceeded', { spent_usd: task.spent_usd, text: 'Budget limit reached' })
+      event('budget.exceeded', { spent_usd: task.spent_usd, text: quota === 'tokens' ? 'Token limit reached' : 'Budget limit reached' })
     },
     initialize() {
       event('telemetry', { cpu_percent: 34, ram_bytes: 1.8 * 1024 ** 3, ram_limit: 48 * 1024 ** 3, quota_bytes: 1.2 * 1024 ** 3, quota_limit: 4 * 1024 ** 3, node_pss_bytes: { 'worker-a': 43 * 1024 ** 2, 'worker-b': null } })

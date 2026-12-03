@@ -3,6 +3,7 @@ import array
 import concurrent.futures
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -12,6 +13,7 @@ import time
 
 
 HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[2]
 
 
 def connect(transport):
@@ -55,6 +57,20 @@ def check_terminal(socket_path):
             conn.sendall(b"terminal fixture\n")
             assert b"received terminal fixture" in wire.read()
     print("PASS binary PTY input and output")
+    with connect(socket_path) as conn:
+        conn.sendall(b'{"op":"term","id":"terminal-flood"}\n')
+        with conn.makefile("rb") as wire:
+            assert json.loads(wire.readline()) == {"ok": True}
+            assert wire.readline().strip() == b"isolated PTY"
+            conn.sendall(b"flood\n")
+            line = wire.readline()
+            if b"flooding" not in line:
+                line = wire.readline()
+            assert b"flooding" in line
+            time.sleep(.05)
+            assert request(socket_path, op="cancel", id="terminal-flood")["ok"]
+            assert request(socket_path, op="sync")["ok"]
+    print("PASS terminal cancellation with unread output")
 
 
 @contextmanager
@@ -65,10 +81,9 @@ def guest_fixture(root, force_channel=False):
     (root / "dev/ptmx").symlink_to("pts/ptmx")
     guest = root / "guest"
     fixture = root / "bin/fixture"
-    # The test namespace can map the calling host identity only. Its fixture
-    # build uses that one identity inside a private chroot and PID namespace.
-    subprocess.run(["cc", "-std=c11", "-DEXEC_UID=0", "-DSBOX_TEST_CHANNEL", "-O2", "-Wall", "-Wextra", "-Werror", "-static",
-                    "-pthread", "-o", guest, HERE.parent / "main.c"], check=True)
+    # The test namespace maps one host identity. The separate qualification
+    # build uses that identity in the chroot and supports an inherited socket gate.
+    subprocess.run(["make", "guest-qualification", f"GUEST_QUALIFICATION_BIN={guest}"], cwd=REPO, check=True)
     subprocess.run(["cc", "-O2", "-static", "-o", fixture, HERE / "fixture.c"], check=True)
     shutil.copy(fixture, root / "bin/sh")
     startup = '''set -eu
@@ -85,7 +100,7 @@ exec chroot "$root" /guest "$@"
         probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         probe.close()
         socket_path = root / "run/guest.sock"
-        args = ["--unix", "/run/guest.sock"]
+        args = ["--qualification-unix", "/run/guest.sock"]
         inherited = ()
         framing = "Unix listener"
     except PermissionError:
@@ -95,7 +110,9 @@ exec chroot "$root" /guest "$@"
         framing = "inherited Unix socket pairs (socket() restricted)"
     process = subprocess.Popen(["unshare", "--user", "--map-root-user", "--mount", "--net", "--pid", "--fork",
                                 "--kill-child", "sh", "-c", startup, "guest-fixture", root, *args],
-                                stderr=subprocess.PIPE, pass_fds=inherited)
+                                stderr=subprocess.PIPE, pass_fds=inherited,
+                                env={**os.environ, "SBOX_FIXTURE_CANARY": "guest-must-not-inherit",
+                                     "SBOX_PROXY_PORT": "8192"})
     if inside is not None:
         inside.close()
     try:
@@ -117,7 +134,19 @@ def run(root):
     with guest_fixture(root) as (socket_path, framing):
         deadline = request(socket_path, op="exec", id="unicode", argv=["fixture", "α\U0001F642\u2028"], timeout_ms=500)
         assert deadline["ok"] and deadline["head"] == "α\U0001F642\u2028\n", deadline
-        print(f"PASS {framing} framing and Unicode arguments")
+        for frame in [b'{"op":"ping","op":"sync"}\n', b'{"op":"exec","id":"bad","argv":["\\u0000"]}\n',
+                      b'{"op":"\xff"}\n', b'{"op":"ping"}\nextra']:
+            with connect(socket_path) as conn:
+                conn.sendall(frame)
+                with conn.makefile("rb") as wire:
+                    assert not json.loads(wire.readline())["ok"]
+        print(f"PASS {framing} framing, malformed frames and Unicode arguments")
+        env = request(socket_path, op="exec", id="environment", argv=["fixture", "environment"])
+        assert env["ok"] and set(env["head"].splitlines()) == {
+            "PATH=/opt/runtimes/bin:/usr/local/bin:/usr/bin:/bin", "HOME=/workspace", "LANG=C.UTF-8",
+            "http_proxy=http://10.82.0.1:8192", "https_proxy=http://10.82.0.1:8192",
+        }, env
+        print("PASS command environment allowlist and configured proxy URL")
         large = request(socket_path, op="exec", id="large", argv=["fixture", "large"], timeout_ms=1000)
         data = (root / "workspace/.sbox/logs/large.log").read_bytes()
         assert large["ok"] and large["truncated"] and large["exit_code"] == 7, large
@@ -125,7 +154,10 @@ def run(root):
         assert large["head"].encode() == data[:8192]
         assert large["tail"].encode() == data[-24576:]
         assert large["tail_offset"] == len(data) - 24576
-        print("PASS 130000-byte full log and 8192/24576-byte preview")
+        binary = request(socket_path, op="exec", id="binary", argv=["fixture", "binary"])
+        assert binary["ok"] and binary["head"] == "a\x00ÿéâ\x82" and not binary["tail"], binary
+        assert (root / "workspace/.sbox/logs/binary.log").read_bytes() == b"a\x00\xff\xc3\xa9\xe2\x82"
+        print("PASS 130000-byte full log and 8192/24576-byte preview, including binary receipts")
         timed = request(socket_path, op="exec", id="timed", argv=["fixture", "descendant"], timeout_ms=60)
         assert timed["ok"] and timed["timed_out"] and timed["exit_code"] == 137, timed
         cancelled = []
@@ -140,6 +172,8 @@ def run(root):
                     time.sleep(0.002)
                 else:
                     raise RuntimeError("fixture descendant did not start")
+                if generation == 0:
+                    assert not request(socket_path, op="sync")["ok"]
                 started = time.monotonic()
                 assert request(socket_path, op="cancel", id=execution_id)["ok"]
                 cancelled.append((time.monotonic() - started) * 1000)
@@ -149,7 +183,10 @@ def run(root):
         print(f"PASS timeout and descendant cancellation, guest-only p95 {cancelled[22]:.2f} ms (24 samples)")
         assert request(socket_path, op="cancel", id="early")["ok"]
         assert not request(socket_path, op="exec", id="early", argv=["fixture", "unused"])["ok"]
-        print("PASS cancel-before-exec race")
+        assert request(socket_path, op="sync")["ok"]
+        assert not request(socket_path, op="unmount")["ok"]
+        assert request(socket_path, op="remount")["ok"]
+        print("PASS cancel-before-exec race and L1 workspace transition rules")
         check_terminal(socket_path)
         outside = root / "outside"
         outside.mkdir()

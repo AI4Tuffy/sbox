@@ -249,3 +249,42 @@ INSERT INTO snapshots VALUES('saved','legacy','{"id":"saved","tag":"baseline"}')
 		t.Fatal(err)
 	}
 }
+
+func TestTaskIndexReflectsCommittedLimitsAndSurvivesReplay(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err = db.Create(Task{ID: "first", State: "RUNNING"}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := db.TaskIndexJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Append("first", "agent.raw", "text"); err != nil {
+		t.Fatal(err)
+	}
+	same, err := db.TaskIndexJSON()
+	if err != nil || &same[0] != &before[0] {
+		t.Fatal("raw replay invalidated the index", err)
+	}
+	if err = db.Reserve("first", Usage{Tokens: 300}); err != nil {
+		t.Fatal(err)
+	}
+	held, err := db.TaskIndexJSON()
+	if err != nil || !strings.Contains(string(held), `"reserved_tokens":300`) {
+		t.Fatal(string(held), err)
+	}
+	if err = db.FinishCharge("first", Usage{Tokens: 300}, Usage{Tokens: 200}, "", Usage{}); err != nil {
+		t.Fatal(err)
+	}
+	after, err := db.TaskIndexJSON()
+	if err != nil || !strings.Contains(string(after), `"used_tokens":200`) || strings.Contains(string(after), "reserved_tokens") {
+		t.Fatal(string(after), err)
+	}
+	if strings.Contains(string(before), "reserved_tokens") || strings.Contains(string(before), `"used_tokens":200`) {
+		t.Fatal("published index changed in place")
+	}
+}

@@ -1,6 +1,9 @@
 export const networks = ['offline', 'lab-mesh', 'pull-only', 'audited'] as const
 export const engines = ['pi', 'claude'] as const
 export const levels = ['L1', 'L2', 'L3'] as const
+export const defaultTokenLimit = 1_000_000
+export const maxTokenLimit = 1_000_000_000_000
+export const maxUsdLimit = 1_000_000
 export type Network = (typeof networks)[number]
 export type Engine = (typeof engines)[number]
 export type Level = (typeof levels)[number]

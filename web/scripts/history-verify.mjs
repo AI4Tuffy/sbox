@@ -114,6 +114,7 @@ try {
     await expect(endRestore).toBeFocused()
     await page.keyboard.press('ArrowUp')
     await expect(page.getByText(`Native entry ${count - 2}`, { exact: true }).locator('..').locator('..')).toBeFocused()
+    await expect(page.getByText(`Native entry ${count - 2}`, { exact: true }).locator('..')).toHaveAttribute('title', 'No checkpoint was captured for this entry')
     const beforeTabs = await list.evaluate((element) => element.scrollTop)
     const fetched = cursors.length
     await tab('Session').click()

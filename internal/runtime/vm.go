@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,18 +16,49 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
 )
 
+type chvInstance struct {
+	socket, vsock string
+	client        *http.Client
+	cmd           *exec.Cmd
+	state         *sandboxProcess
+}
+
+func chvClient(socket string) *http.Client {
+	return &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return dialUnix(socket)(ctx) }}}
+}
+
 type virtualMachine struct {
+	current          atomic.Pointer[chvInstance]
 	node             *Node
 	socket, fsSocket string
 	fsGroup          string
 	fsCmd            *exec.Cmd
 	fsState          *sandboxProcess
 	client           *http.Client
+}
+
+// The EROFS superblock starts at byte 1024. Its 16-byte volume_name starts at
+// byte 64 (Linux fs/erofs/erofs_fs.h). The label identifies only the boot ABI.
+func guestNetworkArgs(image, address string) (string, error) {
+	f, err := os.Open(image)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	var header [80]byte
+	if _, err = f.ReadAt(header[:], 1024); err != nil {
+		return "", err
+	}
+	if binary.LittleEndian.Uint32(header[0:4]) == 0xe0f5e1e2 && string(bytes.TrimRight(header[64:80], "\x00")) == "SBOX-GUEST-IP1" {
+		return " ip=off sbox.ipv4=" + address, nil
+	}
+	return " ip=" + address + ":::255.255.255.0::eth0:off", nil
 }
 
 func (m *Manager) startVM(ctx context.Context, n *Node) error {
@@ -51,14 +83,18 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 	}
 	cmdline := "console=ttyS0 quiet devtmpfs.mount=0 root=/dev/pmem0 rootfstype=erofs rootflags=dax=always rootwait ro init=/sbin/sbox-guest panic=-1 pci=realloc"
 	if n.network != nil {
-		cmdline += " ip=" + n.network.addr + ":::255.255.255.0::eth0:off sbox.proxyport=" + n.network.port()
+		networkArgs, err := guestNetworkArgs(c.BaseImage, n.network.addr)
+		if err != nil {
+			return err
+		}
+		cmdline += networkArgs + " sbox.proxyport=" + n.network.port()
 	}
 	var cmd *exec.Cmd
 	if n.spec.Level == "L2" {
 		vhost := filepath.Join(n.dir, "vsock.sock")
-		n.transport = dialCHV(vhost)
-		transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) { return dialUnix(vm.socket)(ctx) }}
-		vm.client = &http.Client{Transport: transport}
+		vm.client = chvClient(vm.socket)
+		vm.current.Store(&chvInstance{socket: vm.socket, vsock: vhost, client: vm.client})
+		n.transport = func(ctx context.Context) (net.Conn, error) { return dialCHV(vm.current.Load().vsock)(ctx) }
 		args := []string{"--api-socket", "path=" + vm.socket, "--kernel", c.Kernel, "--cmdline", cmdline,
 			"--cpus", "boot=1", "--memory", "size=128M,shared=on,thp=off", "--serial", "tty", "--console", "off",
 			"--pmem", "file=" + c.BaseImage + ",discard_writes=on,id=base", "--vsock", fmt.Sprintf("cid=%d,socket=%s", cid, vhost),
@@ -124,7 +160,11 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 		}
 	}
 	cmd.Stdout, cmd.Stderr = &n.diagnostics, &n.diagnostics
-	_, err := n.start(cmd)
+	state, err := n.start(cmd)
+	if cur := vm.current.Load(); err == nil && cur != nil {
+		cur.cmd = cmd
+		cur.state = state
+	}
 	return err
 }
 
@@ -196,30 +236,62 @@ func dialCHV(path string) func(context.Context) (net.Conn, error) {
 		if !ok {
 			deadline = time.Now().Add(2 * time.Second)
 		}
-		conn.SetDeadline(deadline)
-		if _, err = fmt.Fprintf(conn, "CONNECT %d\n", guestPort); err == nil {
-			var text strings.Builder
-			for text.Len() < 32 {
-				var buf [1]byte
-				if _, err = io.ReadFull(conn, buf[:]); err != nil {
-					break
-				}
-				if buf[0] == '\n' {
-					if _, parseErr := strconv.ParseUint(strings.TrimPrefix(text.String(), "OK "), 10, 32); strings.HasPrefix(text.String(), "OK ") && parseErr == nil {
-						conn.SetDeadline(time.Time{})
-						return conn, nil
+		if err = conn.SetDeadline(deadline); err == nil {
+			if _, err = io.WriteString(conn, "CONNECT 1024\n"); err == nil {
+				var connected net.Conn
+				connected, err = readCHVHandshake(conn)
+				if err == nil {
+					err = connected.SetDeadline(time.Time{})
+					if err == nil {
+						return connected, nil
 					}
-					break
 				}
-				text.WriteByte(buf[0])
-			}
-			if err == nil {
-				err = errors.New("Cloud Hypervisor vsock handshake failed")
 			}
 		}
 		conn.Close()
 		return nil, err
 	}
+}
+
+type prefixedConn struct {
+	net.Conn
+	prefix *bytes.Reader
+}
+
+func (c *prefixedConn) Read(p []byte) (int, error) {
+	if c.prefix.Len() > 0 {
+		return c.prefix.Read(p)
+	}
+	return c.Conn.Read(p)
+}
+
+// CHV sends a short ASCII acknowledgement before switching to raw guest
+// traffic. Preserve any coalesced guest bytes; reject incomplete or long lines.
+func readCHVHandshake(conn net.Conn) (net.Conn, error) {
+	var buf [32]byte
+	for used := 0; used < len(buf); {
+		n, err := conn.Read(buf[used:])
+		if n > 0 {
+			used += n
+			if at := bytes.IndexByte(buf[:used], '\n'); at >= 0 {
+				port, ok := strings.CutPrefix(string(buf[:at]), "OK ")
+				if _, e := strconv.ParseUint(port, 10, 32); !ok || e != nil {
+					break
+				}
+				if at+1 < used {
+					return &prefixedConn{conn, bytes.NewReader(buf[at+1 : used])}, nil
+				}
+				return conn, nil
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		if n == 0 {
+			return nil, io.ErrNoProgress
+		}
+	}
+	return nil, errors.New("Cloud Hypervisor vsock handshake failed")
 }
 
 const afVSock = 40
@@ -310,6 +382,9 @@ type vmAPIError struct {
 func (e *vmAPIError) Error() string { return e.details }
 
 func (v *virtualMachine) api(ctx context.Context, endpoint string, value any) error {
+	return chvAPI(ctx, v.client, endpoint, value)
+}
+func chvAPI(ctx context.Context, client *http.Client, endpoint string, value any) error {
 	var body io.Reader
 	if value != nil {
 		payload, err := json.Marshal(value)
@@ -325,7 +400,7 @@ func (v *virtualMachine) api(ctx context.Context, endpoint string, value any) er
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	response, err := v.client.Do(req)
+	response, err := client.Do(req)
 	if err != nil {
 		return err
 	}

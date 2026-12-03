@@ -2,7 +2,7 @@ import { ChevronDown, ChevronRight, Command, Folder, Plus, Server, X } from 'luc
 import { memo, useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 import { useStore } from 'zustand'
-import { bytes, engines, levels, money, networks } from './api'
+import { bytes, defaultTokenLimit, engines, levels, maxTokenLimit, maxUsdLimit, money, networks } from './api'
 import type { Engine, Level, Network, Node, Task } from './api'
 import type { Feed } from './stream'
 
@@ -75,7 +75,8 @@ export function Sidebar({ tasks, task, node, feed, onTask, onNode, onCreate }: {
     <div className="side-budget">
       <div className="meter-caption"><span>{tokenLimit ? 'Tokens' : 'Budget'}</span><span className="numeric budget-counter">{tokenLimit ? <><strong>{tokens.toLocaleString()}</strong> / {tokenLimit.toLocaleString()}</> : budget ? <><strong>{money(spent)}</strong> / {money(budget)}</> : '—'}</span></div>
       <Meter percent={task ? percent : null} tone={percent >= 100 ? 'danger' : undefined} label={tokenLimit ? "Token quota" : "Budget"} />
-      {!!task?.estimated_tokens && <div className="tree-meta">{task.estimated_tokens.toLocaleString()} estimated</div>}
+      {!!task?.estimated_tokens && <div className="tree-meta numeric">{(task.used_tokens ?? 0).toLocaleString()} confirmed · {task.estimated_tokens.toLocaleString()} estimated</div>}
+      {!!task?.reserved_tokens && <div className="tree-meta numeric">{task.reserved_tokens.toLocaleString()} reserved</div>}
       {!!tokenLimit && (spent > 0 || budget > 0) && <div className="tree-meta">Cost {money(spent)}{budget > 0 ? ` / ${money(budget)}` : ""}</div>}
     </div>
   </nav>
@@ -162,7 +163,7 @@ export function Inspector({ task, feed, pending, onConfig, onTemplate }: {
         const value = Number(new FormData(event.currentTarget).get("token_limit"))
         onConfig({ token_limit: value })
       }}>
-        <input className="numeric" key={`${task?.id}:${task?.token_limit}`} name="token_limit" aria-label="Task token limit" type="number" step="1" min="1" max="1000000000000" defaultValue={task?.token_limit} disabled={!task || pending} required />
+        <input className="numeric" key={`${task?.id}:${task?.token_limit}`} name="token_limit" aria-label="Task token limit" type="number" step="1" min="1" max={maxTokenLimit} defaultValue={task?.token_limit} disabled={!task || pending} required />
         <button className="button" disabled={!task || pending}>Apply tokens</button>
       </form>
       <h2 className="section-label">Optional USD limit</h2>
@@ -171,7 +172,7 @@ export function Inspector({ task, feed, pending, onConfig, onTemplate }: {
         const value = Number(new FormData(event.currentTarget).get('budget'))
         if (Number.isFinite(value) && value >= 0) onConfig({ budget_usd: value })
       }}>
-        <label className="dollar-field"><span>$</span><input key={`${task?.id ?? ''}:${task?.budget_usd ?? ''}`} name="budget" className="numeric" aria-label="Budget limit in USD" type="number" min="0" step="0.01" placeholder="None" defaultValue={task?.budget_usd?.toFixed(2)} disabled={!task || pending} /></label>
+        <label className="dollar-field"><span>$</span><input key={`${task?.id ?? ''}:${task?.budget_usd ?? ''}`} name="budget" className="numeric" aria-label="Budget limit in USD" type="number" min="0" max={maxUsdLimit} step="0.01" placeholder="None" defaultValue={task?.budget_usd?.toFixed(2)} disabled={!task || pending} /></label>
         <button className="button" disabled={!task || pending}>Apply</button>
       </form>
     </section>
@@ -227,8 +228,8 @@ export function NewTaskForm({ pending, onCreate }: { pending: boolean; onCreate:
   }}>
     <label>Task name<input name="name" required maxLength={96} placeholder="Example: build-check" autoFocus pattern=".*\S.*" /></label>
     <div className="form-columns"><label>Engine<select name="engine">{engineOptions.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}</select></label><label>Network policy<select name="network">{networks.map((item) => <option key={item}>{item}</option>)}</select></label></div>
-    <label>Token limit<input className="numeric" type="number" name="token_limit" min="1" max="1000000000000" step="1" required defaultValue="1000000" /></label>
-    <label>Budget limit (USD)<input className="numeric" type="number" name="budget" min="0.01" step="0.01" placeholder="Optional" /></label>
+    <label>Token limit<input className="numeric" type="number" name="token_limit" min="1" max={maxTokenLimit} step="1" required defaultValue={defaultTokenLimit} /></label>
+    <label>Budget limit (USD)<input className="numeric" type="number" name="budget" min="0.01" max={maxUsdLimit} step="0.01" placeholder="Optional" /></label>
     <div className="section-heading"><span>Compute nodes</span><button type="button" className="button" onClick={() => {
       const key = nodeKey.current++
       setNodes([...nodes, { key, name: `worker-${key + 1}`, level: 'L1' }])

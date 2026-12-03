@@ -144,13 +144,17 @@ func (m *Manager) attachFilesystem(ctx context.Context, v *virtualMachine) error
 	if err := m.startFilesystem(ctx, v, true); err != nil {
 		return err
 	}
+	return attachPreparedFS(ctx, v, false)
+}
+
+func attachPreparedFS(ctx context.Context, v *virtualMachine, tentative bool) error {
 	if err := v.api(ctx, "vm.add-fs", map[string]any{"id": "workspace", "tag": "workspace", "socket": v.fsSocket, "num_queues": 1, "queue_size": 128}); err != nil {
 		return err
 	}
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if _, err := v.node.request(ctx, request{Op: "remount"}); err == nil && v.expectFilesystemExit(false) {
+		if _, err := v.node.request(ctx, request{Op: "remount"}); err == nil && v.expectFilesystemExit(tentative) {
 			return nil
 		}
 		select {
@@ -391,6 +395,9 @@ func (m *Manager) RestoreWithSession(ctx context.Context, nodes []*Node, source 
 	defer unlockSnapshot(nodes)
 	if err := validateRestoreSource(source, expect); err != nil {
 		return err
+	}
+	if nodes[0].vm.current.Load() != nil {
+		return m.restoreParked(ctx, nodes, source, commitSession)
 	}
 	committed := false
 	defer func() {

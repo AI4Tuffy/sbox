@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the production task path inside a disposable, disconnected two-node lab."""
+"""Exercise production task isolation and load in disposable, disconnected labs."""
 import concurrent.futures
 import contextlib
 import errno
@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import socket
 import ssl
 import subprocess
@@ -23,10 +24,119 @@ import time
 import urllib.request
 
 repo = Path(__file__).resolve().parents[1]
+PAIR_COUNT = 32
+QUALIFICATION_PORT = "5001"
 
 
 def identity(*parts):
     return "sbox-" + hashlib.sha256("\0".join(parts).encode()).hexdigest()[:20]
+
+
+def namespace_data(namespace, *args):
+    return json.loads(subprocess.check_output(["ip", "-n", namespace, "-j", *args], timeout=5))
+
+
+def verify_lab(task, names):
+    bridge = identity(task, "network")
+    ports = {f"port{index}" for index in range(2, len(names) + 2)}
+    links = {link["ifname"]: link for link in namespace_data(bridge, "-d", "link", "show")}
+    if (set(links) != ports | {"lo", "br-lab"} or links["br-lab"].get("linkinfo", {}).get("info_kind") != "bridge" or
+            any(links[port].get("master") != "br-lab" or links[port].get("linkinfo", {}).get("info_kind") != "veth" for port in ports)):
+        raise RuntimeError("traffic fixture requires an isolated bridge with only its expected task ports")
+    endpoints = {}
+    for index, name in enumerate(names, 2):
+        namespace = identity(task, name, "netns")
+        address = f"10.82.0.{index}"
+        interfaces = {link["ifname"]: link for link in namespace_data(namespace, "-d", "link", "show")}
+        peer = interfaces.get("eth0", {})
+        addresses = namespace_data(namespace, "-4", "addr", "show", "dev", "eth0")
+        if (set(interfaces) != {"lo", "eth0"} or peer.get("link_index") != links[f"port{index}"]["ifindex"] or
+                len(addresses) != 1 or [(a["local"], a["prefixlen"]) for a in addresses[0]["addr_info"]] != [(address, 24)]):
+            raise RuntimeError("unexpected task benchmark endpoint")
+        endpoints[name] = (namespace, address)
+    for namespace in [bridge, *(ns for ns, _ in endpoints.values())]:
+        if any(namespace_data(namespace, family, "route", "show", "default") for family in ("-4", "-6")):
+            raise RuntimeError("traffic fixture requires task network namespaces without an uplink")
+    return endpoints
+
+
+def finish_traffic(processes):
+    for process in processes:
+        if process.poll() is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGTERM)
+    deadline = time.monotonic() + 3
+    for process in processes:
+        try:
+            process.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+    for process in processes:
+        process.wait(timeout=3)
+
+
+def aggregate_load(api, prompt, execute, env, base):
+    iperf = shutil.which("iperf")
+    if not iperf:
+        print("UNAVAILABLE install iperf 2 for the isolated task workload", flush=True)
+        return 2
+    senders = [f"tx-{index:02}" for index in range(PAIR_COUNT)]
+    receivers = [f"rx-{index:02}" for index in range(PAIR_COUNT)]
+    names = senders + receivers
+    task = api("", {"name": "private aggregate throughput qualification", "network": "lab-mesh", "token_limit": 3000000,
+                    "nodes": [{"name": name, "level": "L1"} for name in names]})["id"]
+    route = "/" + task
+    targets = Path(env.get("SBOX_TARGETS_CGROUP", "/sys/fs/cgroup/sbox.slice/sbox-targets.slice"))
+    processes = []
+    try:
+        prompt(route, 180)
+        endpoints = verify_lab(task, names)
+
+        def launch(name, log, *argv):
+            namespace, _ = endpoints[name]
+            group = targets / identity(task, name, "L1")
+            # Join the already-created compute node cgroup before iperf can send
+            # or receive anything. This fixture never joins the control slice.
+            process = subprocess.Popen(["sh", "-c", 'printf "%s\n" "$$" > "$1/cgroup.procs" || exit; shift; exec "$@"',
+                                        "sbox-qualification", group, "ip", "netns", "exec", namespace, iperf, *argv],
+                                       stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                                       env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
+            processes.append(process)
+            return process
+
+        with tempfile.TemporaryFile(mode="w+t") as log, concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            for name in receivers:
+                _, address = endpoints[name]
+                launch(name, log, "-s", "-u", "-B", address, "-p", QUALIFICATION_PORT)
+            time.sleep(.5)
+            if any(process.poll() is not None for process in processes):
+                log.seek(0)
+                raise RuntimeError("one or more isolated UDP listeners failed to start: " + log.read(8192))
+            clients = []
+            for sender, receiver in zip(senders, receivers, strict=True):
+                _, source = endpoints[sender]
+                _, destination = endpoints[receiver]
+                clients.append(launch(sender, log, "-u", "-c", destination, "-B", source, "-p", QUALIFICATION_PORT,
+                                      "-l", "64", "-b", "24000pps", "-t", "17"))
+            busy = pool.submit(execute, ["timeout", "16", "sha256sum", "/dev/zero"], 20, senders[0], task)
+            time.sleep(1)
+            if any(process.poll() is not None for process in processes):
+                log.seek(0)
+                raise RuntimeError("one or more isolated UDP flows failed to start: " + log.read(8192))
+            result = subprocess.run([repo / "scripts/verify-loaded-api.py"], timeout=20,
+                                    env=dict(env, SBOX_URL=base, SBOX_LOAD_CGROUP=str(targets / identity(task, senders[0], "L1")),
+                                             SBOX_LOAD_RECEIVERS=json.dumps([endpoints[name][0] for name in receivers])))
+            if any(client.poll() is not None for client in clients):
+                raise RuntimeError("an isolated traffic producer exited before the measurement ended")
+            if busy.result(timeout=10)["exit_code"] != 124:
+                raise RuntimeError("bounded CPU benchmark did not run to timeout")
+            return result.returncode
+    finally:
+        try:
+            finish_traffic(processes)
+        finally:
+            api(route + "/interrupt", {})
 
 
 class Model(http.server.BaseHTTPRequestHandler):
@@ -69,11 +179,11 @@ def exercise(data, runtime, model):
             raise RuntimeError("qualification daemon startup: " + first)
         base = base[1]
 
-        def api(route, body=None, method=None):
+        def api(route, body=None, method=None, timeout=30):
             req = urllib.request.Request(base + "/api/v1/tasks" + route, headers={
                 "Authorization": "Bearer " + token, "Content-Type": "application/json"},
                 data=json.dumps(body).encode() if body is not None else None, method=method)
-            with urllib.request.urlopen(req, timeout=30) as response:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
                 raw = response.read()
                 return json.loads(raw) if raw else None
 
@@ -82,11 +192,11 @@ def exercise(data, runtime, model):
         route = "/" + task
         directory = data / "tasks" / task
 
-        def execute(argv, timeout=20, node="worker"):
+        def execute(argv, timeout=20, node="worker", task_id=task):
             conn = http.client.HTTPConnection("localhost", timeout=timeout + 5)
             with socket.socket(socket.AF_UNIX) as client:
                 client.settimeout(timeout + 5)
-                client.connect(str(directory / "control.sock"))
+                client.connect(str(data / "tasks" / task_id / "control.sock"))
                 conn.sock = client
                 conn.request("POST", "/exec", json.dumps({"node": node, "argv": argv, "timeout_ms": timeout * 1000}),
                              {"Content-Type": "application/json"})
@@ -96,9 +206,9 @@ def exercise(data, runtime, model):
                     raise RuntimeError(result)
                 return result
 
-        def prompt():
+        def prompt(task_route=route, timeout=30):
             model.started.clear()
-            api(route + "/prompt", {"text": "Wait for the local transport check."})
+            api(task_route + "/prompt", {"text": "Wait for the local transport check."}, timeout=timeout)
             if not model.started.wait(10):
                 raise RuntimeError("production Pi did not reach the local model fixture")
 
@@ -173,37 +283,6 @@ def exercise(data, runtime, model):
                 print(ready + observer.communicate(timeout=18)[0], end="", flush=True)
                 failed |= observer.returncode != 0
 
-            ns = identity(task, "network")
-            source = identity(task, "worker", "netns")
-            peer = identity(task, "peer", "netns")
-            def netns(name, *args):
-                return ["ip", "netns", "exec", name, *args]
-
-            # Both endpoints and the observed bridge are private to this newly created task.
-            if subprocess.check_output(["ip", "-n", ns, "route", "show", "default"]).strip():
-                raise RuntimeError("traffic fixture requires a task bridge without an uplink")
-            sender_ip = json.loads(subprocess.check_output(["ip", "-n", source, "-4", "-j", "addr", "show", "eth0"]))[0]["addr_info"][0]["local"]
-            peer_ip = json.loads(subprocess.check_output(["ip", "-n", peer, "-4", "-j", "addr", "show", "eth0"]))[0]["addr_info"][0]["local"]
-            if {sender_ip, peer_ip} != {"10.82.0.2", "10.82.0.3"}:
-                raise RuntimeError("unexpected task benchmark addresses")
-            if not shutil.which("iperf"):
-                print("UNAVAILABLE install iperf 2 for the isolated task workload", flush=True)
-                return 1 if failed else 2
-            with subprocess.Popen(netns(peer, "iperf", "-s", "-u", "-B", peer_ip), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as sink:
-                try:
-                    busy = pool.submit(execute, ["timeout", "16", "sha256sum", "/dev/zero"], 20)
-                    with subprocess.Popen(netns(source, "iperf", "-u", "-c", peer_ip, "-B", sender_ip,
-                                                "-l", "64", "-P", "4", "-b", "160000pps", "-t", "15"),
-                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as traffic:
-                        time.sleep(1)
-                        result = subprocess.run([repo / "scripts/verify-loaded-api.py"], env=dict(env, SBOX_URL=base,
-                            SBOX_LOAD_NETNS=ns, SBOX_LOAD_IFACE="port" + sender_ip.rsplit(".", 1)[1], SBOX_LOAD_CGROUP=str(group)))
-                        summary = traffic.communicate(timeout=15)[0]
-                        print(summary, flush=True)
-                    if busy.result()["exit_code"] != 124:
-                        raise RuntimeError("bounded CPU benchmark did not run to timeout")
-                finally:
-                    sink.terminate()
             # The supervisor removes a dead node's cgroup. Its parent retains the OOM counter.
             observer_env.update(SBOX_OBSERVE_TARGET=str(group.parent), SBOX_OBSERVE_EVENT="oom_kill")
             with subprocess.Popen([repo / "scripts/verify-isolation-window.py"], env=observer_env,
@@ -232,7 +311,8 @@ def exercise(data, runtime, model):
                 raise RuntimeError("OOM did not isolate the failed worker: " + str(nodes))
             print(f"MEASURE after OOM: worker={nodes['worker']}, peer exec=0, task={state['state']}", flush=True)
             api(route + "/interrupt", {})
-            return 1 if failed else result.returncode
+        result = aggregate_load(api, prompt, execute, env, base)
+        return 1 if failed else result
     finally:
         subprocess.run(["systemctl", "stop", unit], stdout=subprocess.DEVNULL, check=False)
         daemon.wait(timeout=25)

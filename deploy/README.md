@@ -8,6 +8,8 @@ The qualified x86-64 guest profile is `guest-x86_64.defconfig` for Ubuntu Linux 
 
 ## Prepare the images and host
 
+Install Rust and Cargo 1.85 or later with the `x86_64-unknown-linux-musl` Rust target before building. `make guest` places the static production executable in `bin/sbox-guest`. The private-namespace fixture uses a separate qualification build with its own launch modes and a single mapped identity.
+
 Operator-supplied rootfs trees must include a shell and the intended toolchain. Place Pi and Claude executables and their dependencies inside the Agent Box rootfs at the paths used by the drivers. The guest receives dedicated UID 1000 and maps only its privileged daemon identity and that task identity onto the host. Reserve host UID and GID 166000 for SBOX.
 
 ```bash

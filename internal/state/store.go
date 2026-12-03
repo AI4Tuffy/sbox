@@ -8,9 +8,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"net/url"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "github.com/mattn/go-sqlite3"
@@ -84,11 +87,20 @@ func (t Task) Exhausted() bool {
 //go:embed migrations/001-task-token-limit.sql
 var migrateTokenLimit string
 
+type taskIndex struct {
+	generation uint64
+	body       []byte
+}
+
 type Store struct {
-	sessions browserSessions
-	db       *sql.DB
-	mu       sync.Mutex
-	wake     map[string]chan struct{}
+	sessions   browserSessions
+	indexMu    sync.Mutex
+	generation atomic.Uint64
+	index      atomic.Pointer[taskIndex]
+	inserts    [3]*sql.Stmt
+	db         *sql.DB
+	mu         sync.Mutex
+	wake       map[string]chan struct{}
 }
 
 func Open(path string) (*Store, error) {
@@ -109,6 +121,22 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	store := &Store{db: db, wake: map[string]chan struct{}{}}
+	for i, size := range []int{1, 8, 64} {
+		// Share the task and commit timestamp parameters across all rows.
+		var query strings.Builder
+		query.WriteString("INSERT INTO events(task,kind,at,data) VALUES")
+		for row := range size {
+			if row != 0 {
+				query.WriteByte(',')
+			}
+			fmt.Fprintf(&query, "(?1,?%d,?2,?%d)", 3+row*2, 4+row*2)
+		}
+		store.inserts[i], err = db.Prepare(query.String())
+		if err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
 	if _, err = db.Exec(migrateTokenLimit, DefaultTokenLimit); err != nil {
 		db.Close()
 		return nil, err
@@ -136,7 +164,7 @@ func (s *Store) signal(id string) {
 		delete(s.wake, id)
 	}
 }
-func (s *Store) transaction(id string, op func(*sql.Tx) error) error {
+func (s *Store) transaction(id string, taskChanged bool, op func(*sql.Tx) error) error {
 	tx, e := s.db.Begin()
 	if e != nil {
 		return e
@@ -146,6 +174,9 @@ func (s *Store) transaction(id string, op func(*sql.Tx) error) error {
 		return e
 	}
 	if e = tx.Commit(); e == nil {
+		if taskChanged {
+			s.generation.Add(1)
+		}
 		s.signal(id)
 	}
 	return e
@@ -170,7 +201,7 @@ func (s *Store) Create(t Task) error {
 	if t.TokenLimit == 0 {
 		t.TokenLimit = DefaultTokenLimit
 	}
-	return s.transaction(t.ID, func(tx *sql.Tx) error {
+	return s.transaction(t.ID, true, func(tx *sql.Tx) error {
 		b, e := json.Marshal(t)
 		if e != nil {
 			return e
@@ -214,8 +245,37 @@ func (s *Store) List() ([]Task, error) {
 	}
 	return items, rows.Err()
 }
+
+// TaskIndexJSON returns an immutable response for the most recently committed task
+// list. Raw events and telemetry do not change it. Limit retained heap on large installations.
+func (s *Store) TaskIndexJSON() ([]byte, error) {
+	gen := s.generation.Load()
+	if index := s.index.Load(); index != nil && index.generation == gen {
+		return index.body, nil
+	}
+	s.indexMu.Lock()
+	defer s.indexMu.Unlock()
+	gen = s.generation.Load()
+	if index := s.index.Load(); index != nil && index.generation == gen {
+		return index.body, nil
+	}
+	tasks, err := s.List()
+	if err != nil {
+		return nil, err
+	}
+	body, err := json.Marshal(tasks)
+	if err != nil {
+		return nil, err
+	}
+	body = append(body, '\n')
+	if len(body) <= 1<<20 {
+		s.index.Store(&taskIndex{generation: gen, body: body})
+	}
+	return body, nil
+}
+
 func (s *Store) Update(id, kind string, f func(*Task) error) error {
-	return s.transaction(id, func(tx *sql.Tx) error {
+	return s.transaction(id, true, func(tx *sql.Tx) error {
 		t, e := get(tx, id)
 		if e != nil {
 			return e
@@ -230,7 +290,7 @@ func (s *Store) Update(id, kind string, f func(*Task) error) error {
 	})
 }
 func (s *Store) Append(id, kind string, data any) error {
-	return s.transaction(id, func(tx *sql.Tx) error { return emit(tx, id, kind, data) })
+	return s.transaction(id, false, func(tx *sql.Tx) error { return emit(tx, id, kind, data) })
 }
 
 // AppendBatch makes an already-buffered burst visible in one WAL commit.
@@ -238,21 +298,23 @@ func (s *Store) AppendBatch(id string, batch []PendingEvent) error {
 	if len(batch) == 0 {
 		return nil
 	}
-	return s.transaction(id, func(tx *sql.Tx) error {
-		const insert = "INSERT INTO events(task,kind,at,data) VALUES(?,?,?,?)"
-		if len(batch) == 1 {
-			ev := batch[0]
-			_, err := tx.Exec(insert, id, ev.Kind, Now(), []byte(ev.Data))
-			return err
-		}
-		stmt, err := tx.Prepare(insert)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-		for _, ev := range batch {
-			if _, err = stmt.Exec(id, ev.Kind, Now(), []byte(ev.Data)); err != nil {
-				return err
+	return s.transaction(id, false, func(tx *sql.Tx) error {
+		at := Now()
+		for i, size := range [...]int{64, 8, 1} {
+			if len(batch) < size {
+				continue
+			}
+			stmt := tx.Stmt(s.inserts[2-i])
+			args := make([]any, 2+2*size)
+			args[0], args[1] = id, at
+			for len(batch) >= size {
+				for j, ev := range batch[:size] {
+					args[2+2*j], args[3+2*j] = ev.Kind, []byte(ev.Data)
+				}
+				if _, err := stmt.Exec(args...); err != nil {
+					return err
+				}
+				batch = batch[size:]
 			}
 		}
 		return nil
@@ -320,7 +382,7 @@ func (s *Store) Reserve(id string, worst Usage) error {
 // A missing or contradictory receipt is recorded beside the conservative
 // charge. Operators can reconcile it against the provider's invoice.
 func (s *Store) FinishCharge(id string, held, actual Usage, basis string, reported Usage) error {
-	return s.transaction(id, func(tx *sql.Tx) error {
+	return s.transaction(id, true, func(tx *sql.Tx) error {
 		t, err := get(tx, id)
 		if err != nil {
 			return err
@@ -370,12 +432,13 @@ func (s *Store) Snapshots(id string) ([]Snapshot, error) {
 	return items, rows.Err()
 }
 func (s *Store) RecordSnapshot(id string, sn Snapshot, restore bool) error {
-	return s.transaction(id, func(tx *sql.Tx) error {
+	return s.transaction(id, true, func(tx *sql.Tx) error {
 		t, e := get(tx, id)
 		if e != nil {
 			return e
 		}
 		kind := "snapshot.restored"
+		previousState := t.State
 		if !restore {
 			kind = "snapshot.created"
 			b, e := json.Marshal(sn)
@@ -385,10 +448,20 @@ func (s *Store) RecordSnapshot(id string, sn Snapshot, restore bool) error {
 			if _, e = tx.Exec("INSERT INTO snapshots(id,task,body) VALUES(?,?,?)", sn.ID, id, b); e != nil {
 				return e
 			}
+		} else if t.State == "FAILED" {
+			t.State = "IDLE"
+			if t.Exhausted() {
+				t.State = "PAUSED"
+			}
 		}
 		t.Branch = sn.ID
 		if e = save(tx, t); e != nil {
 			return e
+		}
+		if t.State != previousState {
+			if e = emit(tx, id, "task.state", t); e != nil {
+				return e
+			}
 		}
 		return emit(tx, id, kind, sn)
 	})

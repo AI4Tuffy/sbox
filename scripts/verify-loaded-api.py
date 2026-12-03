@@ -1,45 +1,160 @@
 #!/usr/bin/env python3
-"""Measure the API against an existing dedicated-host workload."""
+"""Measure one API workload window against actual compute CPU and receiver counters."""
+import contextlib
+import ctypes
+import json
 import math
 import os
 from pathlib import Path
+import re
+import subprocess
+import threading
 import time
 import urllib.request
+from dataclasses import dataclass
 
-keys = ("SBOX_LOAD_NETNS", "SBOX_LOAD_IFACE", "SBOX_LOAD_CGROUP", "SBOX_URL", "SBOX_ADMIN_TOKEN")
-if any(not os.environ.get(key) for key in keys):
-    print("UNAVAILABLE loaded API needs a running task, compute cgroup and 500k PPS lab workload")
-    raise SystemExit(2)
-import subprocess
-import json
-namespace, device, cgroup, base, token = [os.environ[key] for key in keys]
-def counts():
+WINDOW = 10
+MIN_PPS = 500_000
+MIN_CPU = 0.995
+MAX_P99 = 15
+PAIR_COUNT = 32
+MAX_COUNTER_SKEW = .050
+
+
+@dataclass(frozen=True)
+class Sample:
+    at: float
+    cpu: int
+    packets: tuple
+    span: float
+
+
+def udp_received(lines):
+    rows = [line.split() for line in lines if line.startswith("Udp:")]
+    if len(rows) != 2:
+        raise RuntimeError("missing receiving namespace UDP kernel counters")
+    return int(rows[1][rows[0].index("InDatagrams")])
+
+
+@contextlib.contextmanager
+def receiver_counts(names):
+    if (len(names) != PAIR_COUNT or len(set(names)) != PAIR_COUNT or
+            any(not isinstance(name, str) or not re.fullmatch(r"sbox-[0-9a-f]{20}", name) for name in names)):
+        raise ValueError("the qualification requires 32 distinct SBOX receiver namespaces")
+    with contextlib.ExitStack() as stack:
+        original = stack.enter_context(open("/proc/thread-self/ns/net", "rb"))
+        receivers = [stack.enter_context(open("/run/netns/" + name, "rb")) for name in names]
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.setns.argtypes = (ctypes.c_int, ctypes.c_int)
+        libc.setns.restype = ctypes.c_int
+
+        def switch(ns):
+            if libc.setns(ns.fileno(), 0) != 0:
+                raise OSError(ctypes.get_errno(), "setns: " + ns.name)
+
+        def counts():
+            packets = []
+            try:
+                for receiver in receivers:
+                    switch(receiver)
+                    with open("/proc/thread-self/net/snmp", encoding="ascii") as counters:
+                        packets.append(udp_received(counters))
+            finally:
+                switch(original)
+            return tuple(packets)
+
+        yield counts
+
+
+def link_received(namespace, device):
     raw = subprocess.check_output(["ip", "-n", namespace, "-j", "-s", "link", "show", "dev", device])
     link = json.loads(raw)[0]
-    stats = link["stats64"] if "stats64" in link else link["stats"]
-    fields = (Path(cgroup) / "cpu.stat").read_text().split()
-    return int(fields[fields.index("usage_usec") + 1]), stats["rx"]["packets"]
-quota, period = (Path(cgroup) / "cpu.max").read_text().split()
-if quota == "max":
-    print("UNAVAILABLE select a compute cgroup with an explicit CPU quota")
-    raise SystemExit(2)
-url = urllib.request.Request(base.rstrip("/") + "/api/v1/tasks", headers={"Authorization": "Bearer " + token})
-initial_cpu, initial_packets = counts()
-start = time.monotonic()
-samples = []
-while time.monotonic() - start < 10:
-    begin = time.monotonic_ns()
-    with urllib.request.urlopen(url, timeout=5) as resp:
-        resp.read()
-    samples.append((time.monotonic_ns() - begin) / 1e6)
-    time.sleep(0.01)
-final_cpu, final_packets = counts()
-elapsed = time.monotonic() - start
-pps = (final_packets - initial_packets) / elapsed
-busy = (final_cpu - initial_cpu) / (elapsed * 1e6 * int(quota) / int(period))
-p99 = sorted(samples)[math.ceil(len(samples)*.99)-1]
-print(f"MEASURE {len(samples)} API calls, P99={p99:.3f} ms, RX={pps:.0f} PPS, CPU/quota={busy:.3f}")
-if pps < 500000 or busy < .995:
-    print("UNAVAILABLE prescribed traffic or compute load did not occur")
-    raise SystemExit(2)
-raise SystemExit(0 if p99 <= 15 else 1)
+    return (link.get("stats64", link.get("stats"))["rx"]["packets"],)
+
+
+def take_sample(group, received):
+    begin = time.monotonic()
+    packets = received()
+    fields = dict(line.split() for line in (group / "cpu.stat").read_text().splitlines())
+    end = time.monotonic()
+    return Sample((begin + end) / 2, int(fields["usage_usec"]), packets, end - begin)
+
+
+def calculate(initial, final, quota, period, samples):
+    elapsed = final.at - initial.at
+    deltas = [after - before for before, after in zip(initial.packets, final.packets, strict=True)]
+    if min(deltas) < 0 or final.cpu < initial.cpu:
+        raise RuntimeError("resource counters reset during qualification")
+    pps = sum(deltas) / elapsed
+    busy = (final.cpu - initial.cpu) / (elapsed * 1e6 * quota / period)
+    p99 = sorted(samples)[math.ceil(len(samples) * .99) - 1]
+    return elapsed, deltas, pps, busy, p99
+
+
+def measure(url, group, received):
+    quota, period = (group / "cpu.max").read_text().split()
+    if quota == "max":
+        print("UNAVAILABLE select a compute cgroup with an explicit CPU quota")
+        return 2
+    initial = take_sample(group, received)
+    deadline = initial.at + WINDOW
+    samples = []
+    errors = []
+
+    def api_calls():
+        while time.monotonic() < deadline:
+            begin = time.monotonic_ns()
+            try:
+                with urllib.request.urlopen(url, timeout=5) as response:
+                    response.read()
+            except OSError as problem:
+                errors.append(problem)
+                return
+            samples.append((time.monotonic_ns() - begin) / 1e6)
+            time.sleep(min(.01, max(0, deadline - time.monotonic())))
+
+    client = threading.Thread(target=api_calls)
+    client.start()
+    try:
+        time.sleep(max(0, deadline - initial.span / 2 - time.monotonic()))
+        final = take_sample(group, received)
+    finally:
+        client.join()
+    if errors:
+        raise RuntimeError(f"control API request failed during qualification: {errors[0]}")
+    if not samples:
+        raise RuntimeError("no control API samples recorded")
+    elapsed, deltas, pps, busy, p99 = calculate(initial, final, int(quota), int(period), samples)
+    print(f"MEASURE {elapsed:.6f}s, {len(samples)} API calls, P99={p99:.3f} ms, "
+          f"RX={pps:.1f} PPS, CPU/quota={busy:.4f}, RX counters={len(deltas)}, "
+          f"sample spans={1000 * initial.span:.3f}/{1000 * final.span:.3f} ms")
+    if len(deltas) > 1:
+        print("Receiver UDP InDatagrams deltas: " + ", ".join(map(str, deltas)))
+    if max(initial.span, final.span, abs(elapsed - WINDOW)) > MAX_COUNTER_SKEW:
+        print("UNAVAILABLE CPU and receiver counters could not be aligned to the same 10-second window")
+        return 2
+    if min(deltas) == 0 or pps < MIN_PPS or busy < MIN_CPU:
+        print("UNAVAILABLE prescribed traffic or compute load did not occur")
+        return 2
+    return int(p99 > MAX_P99)
+
+
+def main():
+    group, base, token = (os.environ.get(key) for key in ("SBOX_LOAD_CGROUP", "SBOX_URL", "SBOX_ADMIN_TOKEN"))
+    receivers = os.environ.get("SBOX_LOAD_RECEIVERS")
+    namespace, device = (os.environ.get(key) for key in ("SBOX_LOAD_NETNS", "SBOX_LOAD_IFACE"))
+    if not (group and base and token and (receivers or (namespace and device))):
+        print("UNAVAILABLE loaded API needs a running task, compute cgroup and 500k PPS lab workload")
+        return 2
+    url = urllib.request.Request(base.rstrip("/") + "/api/v1/tasks", headers={"Authorization": "Bearer " + token})
+    if receivers:
+        names = json.loads(receivers)
+        if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+            raise ValueError("SBOX_LOAD_RECEIVERS requires a JSON list of SBOX namespaces")
+        with receiver_counts(names) as received:
+            return measure(url, Path(group), received)
+    return measure(url, Path(group), lambda: link_received(namespace, device))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

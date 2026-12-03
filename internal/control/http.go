@@ -15,7 +15,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -119,12 +118,13 @@ func (c *Core) HTTP(assets fs.FS) http.Handler {
 	})
 	mux.HandleFunc("GET /api/v1/capabilities", func(w http.ResponseWriter, r *http.Request) { jsonOut(w, 200, c.Runtime.Capabilities()) })
 	mux.HandleFunc("GET /api/v1/tasks", func(w http.ResponseWriter, r *http.Request) {
-		ts, e := c.Store.List()
+		payload, e := c.Store.TaskIndexJSON()
 		if e != nil {
 			fail(w, e)
 			return
 		}
-		jsonOut(w, 200, ts)
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(payload)
 	})
 	mux.HandleFunc("POST /api/v1/tasks", func(w http.ResponseWriter, r *http.Request) {
 		var in createInput
@@ -473,111 +473,6 @@ func (c *Core) patch(w http.ResponseWriter, r *http.Request, t state.Task) (resu
 		v.Network = network
 		return nil
 	})
-}
-func (c *Core) checkpoint(ctx context.Context, id, tag, snapID string) error {
-	if snapID == "" && (strings.TrimSpace(tag) == "" || len(tag) > 100) {
-		return invalid("snapshot tag is required")
-	}
-	b := c.box(id)
-	b.op.Lock()
-	defer b.op.Unlock()
-	b.mu.Lock()
-	s := b.agent
-	nodes := make([]*rt.Node, 0, len(b.nodes))
-	for _, n := range b.nodes {
-		nodes = append(nodes, n)
-	}
-	busy := b.stopping != nil || len(b.jobs) > 0 || b.running
-	ctx, end := context.WithTimeout(ctx, 2*time.Minute)
-	defer end()
-	onShutdown := context.AfterFunc(c.ctx, end)
-	defer onShutdown()
-	b.opCancel = end
-	b.checkpointing = true
-	defer func() { b.mu.Lock(); b.opCancel = nil; b.checkpointing = false; b.mu.Unlock() }()
-	b.mu.Unlock()
-	t, e := c.Store.Get(id)
-	if e != nil {
-		return e
-	}
-	if busy || s == nil || len(nodes) != len(t.Nodes) || t.State != "IDLE" || t.Engine != "pi" {
-		return conflict("checkpoint requires an idle Pi session and ready L2 nodes")
-	}
-	root := filepath.Join(c.Data, "snapshots", id)
-	if e = os.MkdirAll(root, 0700); e != nil {
-		return e
-	}
-	if snapID == "" {
-		path, e := s.SessionPath(ctx)
-		if e != nil {
-			return e
-		}
-		if !strings.HasPrefix(path, "/workspace/.sbox/sessions/") || filepath.Clean(path) != path {
-			return errors.New("unexpected Pi session location")
-		}
-		sn := state.Snapshot{ID: state.ID(), Parent: t.Branch, Session: path, Tag: tag, At: state.Now()}
-		target := filepath.Join(root, sn.ID)
-		if e = c.Runtime.Snapshot(ctx, nodes, target); e != nil {
-			return e
-		}
-		sn.Leaf, e = sessionLeaf(target, sn.Session)
-		if e != nil {
-			return errors.Join(e, os.RemoveAll(target))
-		}
-		if e = c.Store.RecordSnapshot(id, sn, false); e != nil {
-			return errors.Join(e, os.RemoveAll(target))
-		}
-		return nil
-	}
-	ss, e := c.Store.Snapshots(id)
-	if e != nil {
-		return e
-	}
-	i := slices.IndexFunc(ss, func(sn state.Snapshot) bool { return sn.ID == snapID })
-	if i < 0 {
-		return sql.ErrNoRows
-	}
-	sn := ss[i]
-	previous, e := s.SessionPath(ctx)
-	if e != nil {
-		return e
-	}
-	checkpoint := filepath.Join(root, sn.ID)
-	restored, e := copySession(checkpoint, filepath.Dir(c.workspace(id)), sn.Session)
-	if e != nil {
-		return e
-	}
-	newPath := "/workspace/.sbox/sessions/" + restored
-	switchAttempted := false
-
-	e = c.Runtime.RestoreWithSession(ctx, nodes, checkpoint, func() error {
-		switchAttempted = true
-		if e := s.Switch(ctx, newPath); e != nil {
-			return e
-		}
-		if e := s.Clone(ctx); e != nil {
-			return e
-		}
-		if e := c.Store.RecordSnapshot(id, sn, true); e != nil {
-			return e
-		}
-		return nil
-	})
-	if e != nil {
-		if rt.RestoreCommitted(e) {
-			c.event(id, "runtime.error", textData("restore committed with a cleanup error: "+e.Error()))
-			return e
-		}
-		if switchAttempted {
-			recoverCtx, end := context.WithTimeout(context.Background(), 3*time.Second)
-			defer end()
-			if err := s.Switch(recoverCtx, previous); err != nil {
-				return errors.Join(e, err, c.release(id, b, true), c.set(id, "FAILED"))
-			}
-		}
-		return errors.Join(e, os.Remove(filepath.Join(filepath.Dir(c.workspace(id)), "agent-sessions", restored)))
-	}
-	return nil
 }
 
 var upgrade = websocket.Upgrader{CheckOrigin: sameOrigin, HandshakeTimeout: 4 * time.Second}
