@@ -183,7 +183,13 @@ try {
     await expect(page.getByText(`Session message ${count}`, { exact: true })).toBeVisible({ timeout: 15_000 })
     const replayElapsedMs = performance.now() - replayStart
     const mountedAtTail = await session.locator('.event-slot').count()
+    await expect.poll(() => session.evaluate((element) => element.scrollHeight - element.clientHeight - element.scrollTop)).toBeLessThanOrEqual(24)
     await session.focus()
+    await session.evaluate((element) => document.addEventListener('keydown', (event) => {
+      // A scroll-bottom notification can arrive after the key handler releases
+      // the latch but before Chromium changes the offset for its native Home scroll.
+      if (event.target === element && event.key === 'Home') element.dispatchEvent(new Event('scroll'))
+    }, { once: true }))
     await page.keyboard.press('Home')
     await expect(page.getByText('Session message 1', { exact: true })).toBeVisible()
     const mountedAtHead = await session.locator('.event-slot').count()

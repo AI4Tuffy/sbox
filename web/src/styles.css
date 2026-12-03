@@ -147,6 +147,7 @@ button.tree-row:hover:not(.selected) { background: var(--bg-surface-2); }
 .markdown { color: var(--text-primary); overflow-wrap: anywhere; }
 .markdown-part { display: contents; }
 .markdown-part > * + *, .markdown-part + .markdown-part > :first-child { margin-top: 8px; }
+.markdown-live-text { white-space: pre-wrap; }
 .markdown a { color: var(--text-primary); text-decoration: underline; text-underline-offset: 2px; }
 .markdown li { margin-left: 20px; list-style: disc; }
 .markdown ol > li { list-style: decimal; }

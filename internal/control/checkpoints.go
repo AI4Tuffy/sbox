@@ -109,7 +109,8 @@ func (c *Core) saveCompletedTurn(id string, b *live, s *agent.Session, assistant
 	}
 	t, err := c.Store.Get(id)
 	if err != nil {
-		panic(err)
+		c.event(id, "snapshot.error", textData("could not read the completed turn: "+err.Error()))
+		return
 	}
 	if t.State != "RUNNING" || t.Engine != "pi" {
 		return

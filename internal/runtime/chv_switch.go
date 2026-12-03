@@ -306,11 +306,19 @@ func newSwitch(n *Node) *chvSwitch {
 }
 
 func (s *chvSwitch) prepare(ctx context.Context, m *Manager, source, stage, fsSocket string) error {
-	ram, err := stageCHV(source, stage, s.next.vsock, s.nextTap, s.node.ramDir, fsSocket)
-	if err != nil {
-		return err
-	}
-	s.next.ramFile = ram
+	// An empty VMM accepts no guest traffic and does not inspect the archive.
+	// Join socket provisioning and immutable metadata staging before vm.restore.
+	return runParallel(2, func(i int) error {
+		if i == 0 {
+			ram, err := stageCHV(source, stage, s.next.vsock, s.nextTap, s.node.ramDir, fsSocket)
+			s.next.ramFile = ram
+			return err
+		}
+		return s.startCandidate(ctx, m)
+	})
+}
+
+func (s *chvSwitch) startCandidate(ctx context.Context, m *Manager) error {
 	var cmd *exec.Cmd
 	args := []string{"--api-socket", "path=" + s.next.socket}
 	if l := s.node.network; l != nil {
@@ -587,18 +595,22 @@ func (s *chvSwitch) retireOld(ctx context.Context) error {
 }
 
 func runParallel(count int, op func(int) error) error {
+	if count == 0 {
+		return nil
+	}
 	if count == 1 {
 		return op(0)
 	}
-	errs := make(chan error, count)
-	for i := range count {
-		go func() { errs <- op(i) }()
+	// The caller is one of the workers. Distinct result slots make the
+	// order of joined errors stable even when different nodes finish first.
+	results := make([]error, count)
+	var workers sync.WaitGroup
+	for i := 1; i < count; i++ {
+		workers.Go(func() { results[i] = op(i) })
 	}
-	var result error
-	for range count {
-		result = errors.Join(result, <-errs)
-	}
-	return result
+	results[0] = op(0)
+	workers.Wait()
+	return errors.Join(results...)
 }
 
 // Keep the original live VMM and RAM paused until the durable session commit.

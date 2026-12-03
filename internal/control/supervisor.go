@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"net"
 	"net/http"
@@ -90,8 +91,9 @@ func (c *Core) box(id string) *live {
 }
 func (c *Core) workspace(id string) string { return filepath.Join(c.Data, "tasks", id, "workspace") }
 func (c *Core) event(id, kind string, data any) {
-	if e := c.Store.Append(id, kind, data); e != nil {
-		panic(e)
+	// Background diagnostics cannot terminate unrelated tasks on a storage fault.
+	if err := c.Store.Append(id, kind, data); err != nil {
+		log.Printf("task %s: could not persist %s: %v", id, kind, err)
 	}
 }
 func conflict(msg string) error              { return fmt.Errorf("%w: %s", errConflict, msg) }
@@ -159,7 +161,7 @@ func (c *Core) set(id, to string) error {
 		}
 		allowed := map[string]map[string]bool{"IDLE": {"RUNNING": true, "PAUSED": true, "FAILED": true, "INTERRUPTING": true}, "RUNNING": {"IDLE": true, "INTERRUPTING": true, "FAILED": true}, "INTERRUPTING": {"IDLE": true, "PAUSED": true, "FAILED": true}, "PAUSED": {"IDLE": true, "INTERRUPTING": true, "FAILED": true}, "FAILED": {"IDLE": true, "RUNNING": true, "INTERRUPTING": true, "PAUSED": true}}
 		if !allowed[t.State][to] {
-			panic(fmt.Sprintf("illegal state transition %s -> %s", t.State, to))
+			return conflict(fmt.Sprintf("illegal state transition %s -> %s", t.State, to))
 		}
 		t.State = to
 		return nil
@@ -467,7 +469,7 @@ func (c *Core) watchNode(id, name string, b *live, n *rt.Node) {
 	b.cleanup[name] = n
 	diagnostic := map[string]any{"text": n.Err().Error(), "node": name, "serial": n.Diagnostics()}
 	if e := c.Store.RecordNodeFailure(id, name, b.agent != nil || len(b.nodes) != 0, diagnostic); e != nil {
-		panic(e)
+		log.Printf("task %s: could not persist failure of node %s: %v", id, name, e)
 	}
 	if b.agent != nil && b.running && b.stopping == nil {
 		session := b.agent
@@ -490,6 +492,31 @@ func (c *Core) watchNode(id, name string, b *live, n *rt.Node) {
 	})
 }
 func (c *Core) consume(id string, b *live, s *agent.Session) {
+	if err := c.consumeEvents(id, b, s); err != nil {
+		log.Printf("task %s: agent event storage failed: %v", id, err)
+		// Stop the producer before draining its pipe. The driver cannot close
+		// Done until both output streams have been consumed.
+		b.mu.Lock()
+		if b.agent == s && b.cancel != nil {
+			b.cancel()
+		}
+		b.mu.Unlock()
+		for range s.Events() {
+		}
+		b.op.Lock()
+		defer b.op.Unlock()
+		b.mu.Lock()
+		current := b.agent == s
+		b.mu.Unlock()
+		if current {
+			if err := errors.Join(c.release(id, b, true), c.set(id, "FAILED")); err != nil {
+				log.Printf("task %s: cleanup after event storage failure: %v", id, err)
+			}
+		}
+	}
+}
+
+func (c *Core) consumeEvents(id string, b *live, s *agent.Session) error {
 	stream := s.Events()
 	batch := make([]state.PendingEvent, 0, 64)
 	for ev := range stream {
@@ -515,7 +542,7 @@ func (c *Core) consume(id string, b *live, s *agent.Session) {
 			}
 		}
 		if err := c.Store.AppendBatch(id, batch); err != nil {
-			panic(err)
+			return err
 		}
 		clear(batch)
 		if ev.TurnFailed {
@@ -527,7 +554,8 @@ func (c *Core) consume(id string, b *live, s *agent.Session) {
 				b.running = false
 				c.event(id, "runtime.error", textData("agent rejected or failed the turn"))
 				if e := c.set(id, "FAILED"); e != nil {
-					panic(e)
+					b.mu.Unlock()
+					return e
 				}
 			}
 			b.mu.Unlock()
@@ -543,7 +571,8 @@ func (c *Core) consume(id string, b *live, s *agent.Session) {
 				if sendErr != nil {
 					c.event(id, "runtime.error", textData(sendErr.Error()))
 					if e := c.set(id, "FAILED"); e != nil {
-						panic(e)
+						b.mu.Unlock()
+						return e
 					}
 				}
 				if pending && sendErr == nil {
@@ -556,14 +585,16 @@ func (c *Core) consume(id string, b *live, s *agent.Session) {
 			if b.stopping == nil && !b.checkpointing {
 				t, e := c.Store.Get(id)
 				if e != nil {
-					panic(e)
+					b.mu.Unlock()
+					return e
 				}
 				if t.State == "RUNNING" && ev.CheckpointTimestamp != 0 && t.Engine == "pi" {
 					b.checkpointing = true
 					c.workers.Go(func() { c.saveCompletedTurn(id, b, s, ev.CheckpointTimestamp) })
 				} else if t.State == "RUNNING" && len(b.jobs) == 0 {
 					if e = c.set(id, "IDLE"); e != nil {
-						panic(e)
+						b.mu.Unlock()
+						return e
 					}
 				}
 			}
@@ -573,7 +604,7 @@ func (c *Core) consume(id string, b *live, s *agent.Session) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.agent != s {
-		return
+		return nil
 	}
 	b.running = false
 	b.finishTurn()
@@ -584,9 +615,10 @@ func (c *Core) consume(id string, b *live, s *agent.Session) {
 		}
 		c.event(id, "runtime.error", textData(msg))
 		if e := c.set(id, "FAILED"); e != nil {
-			panic(e)
+			return e
 		}
 	}
+	return nil
 }
 func (c *Core) message(ctx context.Context, id, kind, msg string) error {
 	if strings.TrimSpace(msg) == "" || len(msg) > 1<<20 {
@@ -622,8 +654,10 @@ func (c *Core) message(ctx context.Context, id, kind, msg string) error {
 	endBoot := context.AfterFunc(c.ctx, stop)
 	defer endBoot()
 	b.opCancel = stop
-	b.running = true
 	e = c.set(id, "RUNNING")
+	if e == nil {
+		b.running = true
+	}
 	b.mu.Unlock()
 	defer func() { stop(); b.mu.Lock(); b.opCancel = nil; b.mu.Unlock() }()
 	if e != nil {
@@ -669,14 +703,16 @@ func (c *Core) message(ctx context.Context, id, kind, msg string) error {
 			return conflict("agent exited during startup")
 		}
 		b.running = true
-		c.event(id, "user."+kind, textData(msg))
-		switch kind {
-		case "prompt":
-			e = s.Prompt(msg)
-		case "steer":
-			e = s.Steer(msg)
-		case "follow-up":
-			e = s.FollowUp(msg)
+		e = c.Store.Append(id, "user."+kind, textData(msg))
+		if e == nil {
+			switch kind {
+			case "prompt":
+				e = s.Prompt(msg)
+			case "steer":
+				e = s.Steer(msg)
+			case "follow-up":
+				e = s.FollowUp(msg)
+			}
 		}
 		if e == nil && b.turnDone == nil {
 			b.turnDone = make(chan struct{})
@@ -708,16 +744,22 @@ func (c *Core) interrupt(ctx context.Context, id string, pause bool) error {
 	b.mu.Lock()
 	flight := b.stopping
 	if flight == nil {
-		t, err := c.Store.Get(id)
-		if err != nil || t.State == "PAUSED" {
+		t, persistErr := c.Store.Get(id)
+		active := b.agent != nil || b.opCancel != nil || len(b.nodes) != 0 || len(b.jobs) != 0
+		if !active && (persistErr != nil || t.State == "PAUSED") {
 			b.mu.Unlock()
-			return err
+			return persistErr
 		}
-		if err := c.set(id, "INTERRUPTING"); err != nil {
+		if persistErr == nil {
+			persistErr = c.set(id, "INTERRUPTING")
+		}
+		if persistErr != nil && !active {
 			b.mu.Unlock()
-			return err
+			return persistErr
 		}
-		flight = &interruption{done: make(chan struct{}), pause: pause}
+		// A failed durable state write must not defer cancellation of live
+		// execution. Report that failure after the task has been revoked.
+		flight = &interruption{done: make(chan struct{}), pause: pause || t.State == "PAUSED"}
 		b.stopping = flight
 		if b.opCancel != nil {
 			b.opCancel()
@@ -738,7 +780,11 @@ func (c *Core) interrupt(ctx context.Context, id string, pause bool) error {
 			if err != nil {
 				next = "FAILED"
 			}
-			flight.err = errors.Join(err, c.set(id, next))
+			if persistErr != nil {
+				// A transient write failure can clear while the runtime stops.
+				persistErr = errors.Join(persistErr, c.set(id, "INTERRUPTING"))
+			}
+			flight.err = errors.Join(persistErr, err, c.set(id, next))
 			b.stopping = nil
 			close(flight.done)
 		})
@@ -827,15 +873,17 @@ func (c *Core) exec(ctx context.Context, id, name string, argv []string, timeout
 	j := &job{node: n, done: make(chan struct{}), log: true}
 	b.jobs[jid] = j
 	b.mu.Unlock()
-	c.event(id, "exec.started", map[string]any{"exec_id": jid, "node": name, "argv": argv, "live_log": true})
 	defer c.finishJob(id, b, jid, j)
+	if err := c.Store.Append(id, "exec.started", map[string]any{"exec_id": jid, "node": name, "argv": argv, "live_log": true}); err != nil {
+		return rt.Result{}, err
+	}
 	res, e := n.Exec(ctx, jid, argv, timeout)
 	if e != nil {
 		c.event(id, "runtime.error", map[string]string{"text": e.Error(), "exec_id": jid})
 		return res, e
 	}
-	c.event(id, "exec.finished", map[string]any{"exec_id": jid, "node": name, "argv": argv, "exit_code": res.ExitCode, "duration_ms": res.DurationMS, "output": res.Head + res.Tail, "bytes": res.Bytes, "tail_offset": res.TailOffset, "truncated": res.Truncated, "log_path": res.LogPath})
-	return res, nil
+	e = c.Store.Append(id, "exec.finished", map[string]any{"exec_id": jid, "node": name, "argv": argv, "exit_code": res.ExitCode, "duration_ms": res.DurationMS, "output": res.Head + res.Tail, "bytes": res.Bytes, "tail_offset": res.TailOffset, "truncated": res.Truncated, "log_path": res.LogPath})
+	return res, e
 }
 func equal(a, b string) bool { return a != "" && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
 
@@ -851,12 +899,10 @@ func (c *Core) finishJob(id string, b *live, jid string, j *job) {
 
 func (c *Core) idleAfterTurn(id string) {
 	t, err := c.Store.Get(id)
-	if err != nil {
-		panic(err)
+	if err == nil && t.State == "RUNNING" {
+		err = c.set(id, "IDLE")
 	}
-	if t.State == "RUNNING" {
-		if err = c.set(id, "IDLE"); err != nil {
-			panic(err)
-		}
+	if err != nil {
+		log.Printf("task %s: could not persist end of turn: %v", id, err)
 	}
 }

@@ -342,3 +342,5 @@ try {
   await browser?.close()
   await fixture.close()
 }
+
+await import('./markdown-verify.mjs')

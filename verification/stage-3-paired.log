@@ -411,3 +411,26 @@ pair 6 before n=2000 99218.3 ns/complete RPC
 pair 7 before n=2000 99962.8 ns/complete RPC
 pair 7 after n=2000 50214.8 ns/complete RPC
 # median 99962.8 -> 50214.8 ns/RPC; 1.99x
+
+# Two-worker join, same code and Go executable, fixed 60,000 operations.
+# Baseline and candidate groups were sequential rather than interleaved. No whole-restore multiplier is inferred.
+goos: linux
+goarch: amd64
+pkg: bench
+cpu: AMD EPYC 9V74 80-Core Processor
+BenchmarkPair/baseline-2         	   60000	       815.7 ns/op	     208 B/op	       4 allocs/op
+BenchmarkPair/baseline-2         	   60000	       797.1 ns/op	     208 B/op	       4 allocs/op
+BenchmarkPair/baseline-2         	   60000	       855.4 ns/op	     208 B/op	       4 allocs/op
+BenchmarkPair/baseline-2         	   60000	       736.2 ns/op	     208 B/op	       4 allocs/op
+BenchmarkPair/baseline-2         	   60000	       786.7 ns/op	     208 B/op	       4 allocs/op
+BenchmarkPair/baseline-2         	   60000	       866.4 ns/op	     208 B/op	       4 allocs/op
+BenchmarkPair/baseline-2         	   60000	       799.5 ns/op	     208 B/op	       4 allocs/op
+BenchmarkPair/current-2          	   60000	       530.8 ns/op	     120 B/op	       4 allocs/op
+BenchmarkPair/current-2          	   60000	       400.0 ns/op	     120 B/op	       4 allocs/op
+BenchmarkPair/current-2          	   60000	       390.3 ns/op	     120 B/op	       4 allocs/op
+BenchmarkPair/current-2          	   60000	       451.9 ns/op	     120 B/op	       4 allocs/op
+BenchmarkPair/current-2          	   60000	       432.5 ns/op	     120 B/op	       4 allocs/op
+BenchmarkPair/current-2          	   60000	       394.3 ns/op	     120 B/op	       4 allocs/op
+BenchmarkPair/current-2          	   60000	       395.9 ns/op	     120 B/op	       4 allocs/op
+PASS
+ok  	bench	0.531s

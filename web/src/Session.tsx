@@ -25,6 +25,7 @@ renderer.code = (token) => {
   return `<pre><code class="hljs">${highlight.highlight(token.text, { language: name }).value}</code></pre>`
 }
 const markdown = new Marked({ renderer })
+const liveMarkdownLimit = 16 * 1024
 const safeHtml = (html: string) => DOMPurify.sanitize(html, { FORBID_TAGS: ['img', 'video', 'audio', 'iframe', 'form', 'svg', 'math'] })
 const HtmlPart = memo(function HtmlPart({ html }: { html: string }) {
   return <div className="markdown-part" dangerouslySetInnerHTML={{ __html: html }} />
@@ -32,7 +33,7 @@ const HtmlPart = memo(function HtmlPart({ html }: { html: string }) {
 
 const Markdown = memo(function Markdown({ text, live }: { text: string; live: boolean }) {
   const ref = useRef({ prefix: '', parts: [] as string[], processed: 0 })
-  const parsed = useMemo(() => {
+  const parsed = useMemo<{ parts: readonly string[]; tail: string; plain?: string; fenced?: boolean }>(() => {
     const cache = ref.current
     if (!live) {
       Object.assign(cache, { prefix: '', parts: [], processed: 0 })
@@ -42,8 +43,8 @@ const Markdown = memo(function Markdown({ text, live }: { text: string; live: bo
       Object.assign(cache, { prefix: '', parts: [], processed: 0 })
     }
     let tail = text.slice(cache.processed)
-    if (tail.length > 256 && tail.includes('\n\n')) {
-      const split = tail.lastIndexOf('\n\n')
+    if (tail.length > 256) {
+      const split = tail.lastIndexOf('\n\n', liveMarkdownLimit - 2)
       if (split > 0) {
         const tokens = markdown.lexer(tail.slice(0, split + 2))
         const stable = tokens.slice(0, -2)
@@ -56,6 +57,12 @@ const Markdown = memo(function Markdown({ text, live }: { text: string; live: bo
         }
       }
     }
+    // An unfinished paragraph or fence can span a whole reply. Keep showing
+    // its text without re-tokenizing and sanitizing the growing block on each frame.
+    if (tail.length > liveMarkdownLimit) {
+      const opening = /^(?:[ \t]*\r?\n)* {0,3}(?:`{3,}|~{3,})[^\r\n]*\r?\n/.exec(tail.slice(0, liveMarkdownLimit))
+      return { parts: cache.parts, tail: '', plain: opening ? tail.slice(opening[0].length) : tail, fenced: !!opening }
+    }
     // A live fenced code block stays plain until its closing fence arrives.
     const tokens = markdown.lexer(tail)
     const last = tokens.at(-1)
@@ -65,7 +72,12 @@ const Markdown = memo(function Markdown({ text, live }: { text: string; live: bo
     }
     return { parts: cache.parts, tail: safeHtml(markdown.parser(tokens)) }
   }, [text, live])
-  return <div className="markdown">{parsed.parts.map((html, index) => <HtmlPart key={index} html={html} />)}<HtmlPart key="tail" html={parsed.tail} /></div>
+  return <div className="markdown">
+    {parsed.parts.map((html, index) => <HtmlPart key={index} html={html} />)}
+    {parsed.plain === undefined ? <HtmlPart key="tail" html={parsed.tail} /> : <div className="markdown-part">
+      {parsed.fenced ? <pre><code>{parsed.plain}</code></pre> : <div className="markdown-live-text">{parsed.plain}</div>}
+    </div>}
+  </div>
 })
 
 const logPageBytes = 8192
@@ -238,7 +250,8 @@ export function Session({ feed, task, visible }: { feed: Feed; task: string; vis
     const height = element.scrollHeight
     const previous = position.current
     position.current = { top, height }
-    if (height - element.clientHeight - top <= 24) updateLatch(true)
+    // A queued notification at the previous offset can follow an upward key or wheel event.
+    if (top > previous.top && height - element.clientHeight - top <= 24) updateLatch(true)
     else if (pointerAtScrollbar.current && top < previous.top && height === previous.height) updateLatch(false)
   }
   const releaseLatch = () => updateLatch(false)
