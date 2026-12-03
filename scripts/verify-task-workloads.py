@@ -49,8 +49,13 @@ def verify_lab(task, names):
     if (set(links) != ports | {"lo", "br-lab"} or links["br-lab"].get("linkinfo", {}).get("info_kind") != "bridge" or
             any(links[port].get("master") != "br-lab" or links[port].get("linkinfo", {}).get("info_kind") != "veth" for port in ports)):
         raise RuntimeError("traffic fixture requires an isolated bridge with only its expected task ports")
+    forwarding = json.loads(subprocess.check_output(["ip", "netns", "exec", bridge, "bridge", "-j", "fdb", "show", "br", "br-lab"]))
+    permanent = {(entry.get("mac"), entry.get("ifname", entry.get("dev"))) for entry in forwarding
+                 if entry.get("state") in ("static", "permanent") or "static" in entry.get("flags", [])}
     endpoints = {}
     for index, name in enumerate(names, 2):
+        if (f"02:82:00:00:00:{index:02x}", f"port{index}") not in permanent:
+            raise RuntimeError(f"missing static forwarding entry for mesh port {index}: {forwarding[:4]}")
         namespace = identity(task, name, "netns")
         address = f"10.82.0.{index}"
         interfaces = {link["ifname"]: link for link in namespace_data(namespace, "-d", "link", "show")}
@@ -100,7 +105,7 @@ def observe_mesh_uplinks(bridge):
         captures = []
         for dev in sorted(interfaces):
             process = subprocess.Popen(["tcpdump", "-i", dev, "-p", "-Q", "out", "-n", "-s", "64", "-c", "1",
-                                        "udp", "and", "port", QUALIFICATION_PORT, "and", "net", "10.82.0.0/24"],
+                                        "net", "10.82.0.0/24"],
                                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
                                        env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
             def stop(p):
@@ -143,18 +148,24 @@ def observe_mesh_uplinks(bridge):
 
 
 def aggregate_load(api, prompt, execute, env, base):
-    iperf = shutil.which(os.environ.get("SBOX_QUALIFY_IPERF", "iperf"))
+    bundled = repo / "bin/sbox-qualify-iperf3"
+    default_iperf = str(bundled) if os.access(bundled, os.X_OK) else "iperf"
+    iperf = shutil.which(os.environ.get("SBOX_QUALIFY_IPERF", default_iperf))
     if not iperf:
-        print("UNAVAILABLE install iperf 2 for the isolated task workload", flush=True)
+        print("UNAVAILABLE install iperf 2 or iperf3 for the isolated task workload", flush=True)
         return 2
     version = subprocess.run([iperf, "--version"], capture_output=True, text=True, timeout=5)
     print((version.stdout + version.stderr).strip(), flush=True)
     help_result = subprocess.run([iperf, "--help"], capture_output=True, text=True, timeout=5)
     options = set(re.findall(r"(?<![\w-])--[\w-]+", help_result.stdout + help_result.stderr))
+    iperf3 = (version.stdout + version.stderr).lstrip().startswith("iperf 3.")
+    # Only a qualification build with bounded UDP_SEGMENT batches can use
+    # 64-byte datagrams on Linux. Distribution builds remain usable without GSO.
+    gsro = iperf3 and "--gsro" in options and (Path(iperf).resolve() == bundled or os.environ.get("SBOX_QUALIFY_GSRO") == "1")
     batching = {"--sendmmsg", "--recvmmsg"} <= options
-    sender_batch = ("--sendmmsg=64",) if batching else ()
+    sender_batch = ("--gsro",) if gsro else (("--sendmmsg=64",) if batching else ())
     receiver_batch = ("--recvmmsg=64",) if batching else ()
-    print(f"UDP generator: {'sendmmsg/recvmmsg batches of 64 datagrams' if batching else 'individual datagram calls'}", flush=True)
+    print(f"UDP generator: {sender_batch or 'individual datagrams'}; 64 bytes, 24,000 datagrams/s/pair", flush=True)
     senders = [f"tx-{index:02}" for index in range(PAIR_COUNT)]
     receivers = [f"rx-{index:02}" for index in range(PAIR_COUNT)]
     names = senders + receivers
@@ -168,6 +179,18 @@ def aggregate_load(api, prompt, execute, env, base):
         prompt(route, 180)
         print(f"MEASURE ready task with {len(names)} production mesh nodes after {time.monotonic() - provisioning:.3f} s", flush=True)
         endpoints = verify_lab(task, names)
+        if gsro:
+            # Force the kernel to split each bounded write into real frames
+            # before nft ingress, and deliver individual datagrams at the far end.
+            # Only the fixture's private veths are changed, after topology proof.
+            for name in names:
+                namespace, _ = endpoints[name]
+                option, feature = ("tx-udp-segmentation", "tx-udp-segmentation") if name in senders else ("gro", "generic-receive-offload")
+                prefix = ["ip", "netns", "exec", namespace, "ethtool"]
+                subprocess.run([*prefix, "-K", "eth0", option, "off"], timeout=3, check=True, stdout=subprocess.DEVNULL)
+                state = subprocess.check_output([*prefix, "-k", "eth0"], timeout=3, text=True)
+                if not re.search(r"(?m)^\s*" + feature + r": off(?:\s|$)", state):
+                    raise RuntimeError(f"could not confirm individual-frame accounting on {name}")
 
         def launch(name, log, *argv):
             namespace, _ = endpoints[name]
@@ -185,7 +208,7 @@ def aggregate_load(api, prompt, execute, env, base):
         with observe_mesh_uplinks(identity(task, "network")), tempfile.TemporaryFile(mode="w+t") as log, concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as pool:
             for name in receivers:
                 _, address = endpoints[name]
-                launch(name, log, "-s", "-u", "-B", address, "-p", QUALIFICATION_PORT, *receiver_batch)
+                launch(name, log, "-s", *(() if iperf3 else ("-u",)), "-B", address, "-p", QUALIFICATION_PORT, *receiver_batch)
             time.sleep(.5)
             if any(process.poll() is not None for process in processes):
                 log.seek(0)
@@ -195,7 +218,7 @@ def aggregate_load(api, prompt, execute, env, base):
                 _, source = endpoints[sender]
                 _, destination = endpoints[receiver]
                 clients.append(launch(sender, log, "-u", "-c", destination, "-B", source, "-p", QUALIFICATION_PORT,
-                                      "-l", "64", "-b", "24000pps", "-t", "17", *sender_batch))
+                                      "-l", "64", "-b", "12288000" if iperf3 else "24000pps", "-t", "17", *sender_batch))
             busy = [pool.submit(execute, ["timeout", "16", "nice", "-n", "19", "sha256sum", "/dev/zero"], 20, name, task)
                     for name in names[:parallel]]
             time.sleep(1)
@@ -388,6 +411,7 @@ def exercise(data, runtime, model, gate, trace_go_gc):
             print(f"MEASURE warming the live Pi and daemon for {ISOLATION_WARMUP_SECONDS} s before isolation windows", flush=True)
             time.sleep(ISOLATION_WARMUP_SECONDS)
             if gate in {"all", "pid-limit"}:
+                observer_env["SBOX_OBSERVE_EVENT"] = "pid_limit"
                 command = ["true"]
                 reference_window(command, 3)
                 with subprocess.Popen(observer_args, env=observer_env,

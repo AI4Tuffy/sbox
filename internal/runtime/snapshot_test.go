@@ -176,3 +176,15 @@ func TestRestoreRollbackQuiescesEveryModifiedVMBeforeWorkspaceSwap(t *testing.T)
 		t.Fatalf("got %v, want %v", calls, want)
 	}
 }
+
+func TestRestoreMemoryMode(t *testing.T) {
+	for _, tc := range []struct {
+		ram              string
+		demand, onDemand bool
+	}{{"", false, false}, {"", true, true}, {"/private/ram", true, false}, {"/private/ram", false, false}} {
+		options := restoreMemoryOptions("/checkpoint", tc.ram, tc.demand)
+		if options["source_url"] != fileURL("/checkpoint") || (options["memory_restore_mode"] == "OnDemand") != tc.onDemand {
+			t.Errorf("RAM file %q demand %t: %v", tc.ram, tc.demand, options)
+		}
+	}
+}

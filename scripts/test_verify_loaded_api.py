@@ -1,5 +1,6 @@
 """Portable checks of the fixed qualification topology and receiver accounting."""
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import sys
@@ -73,7 +74,13 @@ class TestQualification(unittest.TestCase):
             self.assertIn(args, [("-4", "route", "show", "default"), ("-6", "route", "show", "default")])
             return []
 
-        with patch.object(workload, "namespace_data", side_effect=namespace_data):
+        fdb = [{"mac": f"02:82:00:00:00:{port:02x}", "ifname": f"port{port}", "state": "static"}
+               for port in (2, 3)]
+        with patch.object(workload, "namespace_data", side_effect=namespace_data), \
+             patch.object(workload.subprocess, "check_output", return_value=json.dumps(fdb)):
+            with patch.object(workload.subprocess, "check_output", return_value="[]"):
+                with self.assertRaisesRegex(RuntimeError, "missing static forwarding entry"):
+                    workload.verify_lab(task, names)
             self.assertEqual(workload.verify_lab(task, names)["rx-00"], (workload.identity(task, "rx-00", "netns"), "10.82.0.3"))
             bridge_links.append({"ifname": "unexpected-uplink"})
             with self.assertRaisesRegex(RuntimeError, "isolated bridge"):

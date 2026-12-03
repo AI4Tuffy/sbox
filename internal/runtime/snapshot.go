@@ -248,7 +248,20 @@ func (m *Manager) reattach(ctx context.Context, nodes []*Node) error {
 	})
 }
 
-func (m *Manager) Snapshot(ctx context.Context, nodes []*Node, destination string) (err error) {
+func (m *Manager) Snapshot(ctx context.Context, nodes []*Node, destination string) error {
+	return m.snapshot(ctx, nodes, destination, "")
+}
+
+// SnapshotWithPiSession captures the quiescent active transcript. The
+// session's entire native tree, including parent links and labels, is kept.
+func (m *Manager) SnapshotWithPiSession(ctx context.Context, nodes []*Node, destination, session string) error {
+	if !filepath.IsLocal(session) || filepath.Base(session) != session || !strings.HasSuffix(session, ".jsonl") {
+		return errors.New("invalid active Pi session for snapshot")
+	}
+	return m.snapshot(ctx, nodes, destination, session)
+}
+
+func (m *Manager) snapshot(ctx context.Context, nodes []*Node, destination, session string) (err error) {
 	if !filepath.IsAbs(destination) {
 		return errors.New("snapshot destination must be absolute")
 	}
@@ -307,6 +320,10 @@ func (m *Manager) Snapshot(ctx context.Context, nodes []*Node, destination strin
 			}
 			if i == 1 {
 				sessions := filepath.Join(filepath.Dir(nodes[0].spec.Workspace), "agent-sessions")
+				archive := filepath.Join(staging, "sessions")
+				if session != "" {
+					return snapshotPiSession(ctx, sessions, archive, session)
+				}
 				info, e := os.Lstat(sessions)
 				if errors.Is(e, os.ErrNotExist) {
 					return nil
@@ -317,7 +334,7 @@ func (m *Manager) Snapshot(ctx context.Context, nodes []*Node, destination strin
 				if !info.IsDir() {
 					return errors.New("invalid agent session directory")
 				}
-				return cloneWorkspace(ctx, sessions, filepath.Join(staging, "sessions"))
+				return cloneWorkspace(ctx, sessions, archive)
 			}
 			n := nodes[i-2]
 			return captureVM(ctx, n, filepath.Join(staging, n.id))
@@ -346,10 +363,23 @@ func (m *Manager) Snapshot(ctx context.Context, nodes []*Node, destination strin
 		return err
 	}
 	thaw = nil
-	return os.Rename(staging, destination)
+	// CHV wrote multiple files and XFS cloned a private immutable tree.
+	// Flush their filesystem after guests are online, before SQLite can
+	// advertise this generation. No traversal of guest-defined paths.
+	if _, err := outputCommand(ctx, "sync", "-f", "--", staging); err != nil {
+		return err
+	}
+	if err := os.Rename(staging, destination); err != nil {
+		return err
+	}
+	if err := syncDirectories(filepath.Dir(destination)); err != nil {
+		return errors.Join(err, os.RemoveAll(destination))
+	}
+	return nil
 }
 
-func loadCheckpoint(ctx context.Context, n *Node, source, stage string) error {
+func loadCheckpoint(ctx context.Context, n *Node, source, stage string, demand bool) error {
+	var ram string
 	if cur := n.vm.current.Load(); cur != nil {
 		tap := ""
 		if n.network != nil {
@@ -359,18 +389,15 @@ func loadCheckpoint(ctx context.Context, n *Node, source, stage string) error {
 			return err
 		}
 		cur.ramFile = ""
-		ram, err := stageCHV(source, stage, cur.vsock, tap, n.ramDir)
+		var err error
+		ram, err = stageCHV(source, stage, cur.vsock, tap, n.ramDir)
 		if err != nil {
 			return err
 		}
 		cur.ramFile = ram
 		source = stage
 	}
-	return loadVM(ctx, n, source)
-}
-
-func loadVM(ctx context.Context, n *Node, path string) error {
-	if err := n.vm.api(ctx, "vm.restore", map[string]any{"source_url": fileURL(path)}); err != nil {
+	if err := n.vm.api(ctx, "vm.restore", restoreMemoryOptions(source, ram, demand)); err != nil {
 		return err
 	}
 	if err := n.vm.api(ctx, "vm.resume", nil); err != nil {
@@ -441,6 +468,9 @@ func (m *Manager) RestoreWithJournal(ctx context.Context, nodes []*Node, source,
 }
 
 func (m *Manager) restoreWithJournal(ctx context.Context, nodes []*Node, source, operation string, commitSession func() error) (err error) {
+	if err := m.checkDemandPaging(); err != nil {
+		return err
+	}
 	if !filepath.IsAbs(source) {
 		return errors.New("snapshot source must be absolute")
 	}
@@ -451,6 +481,23 @@ func (m *Manager) restoreWithJournal(ctx context.Context, nodes []*Node, source,
 	defer unlockSnapshot(nodes)
 	if err := validateRestoreSource(source, expect); err != nil {
 		return err
+	}
+	// Anonymous VMs need no RAM project. A node opened from a historical
+	// file-backed snapshot acquires its private quota before staging any bytes.
+	for _, n := range nodes {
+		if n.ramDir != "" {
+			continue
+		}
+		err := requireSnapshotEntry(filepath.Join(source, n.id, ramArchive), 0)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if err := m.prepareRAMDirectory(ctx, n); err != nil {
+			return err
+		}
 	}
 	park := !m.cfg.DiskRollback && nodes[0].vm.current.Load() != nil
 	if park {
@@ -478,6 +525,7 @@ func (m *Manager) restoreWithJournal(ctx context.Context, nodes []*Node, source,
 	if err != nil {
 		return err
 	}
+	restorePhase(ctx, "agent frozen")
 	defer func() {
 		if thaw != nil {
 			err = errors.Join(err, thaw())
@@ -487,6 +535,7 @@ func (m *Manager) restoreWithJournal(ctx context.Context, nodes []*Node, source,
 	if err != nil {
 		return err
 	}
+	restorePhase(ctx, "durable journal created")
 	files := &journal.files
 	rollback := filepath.Join(filepath.Dir(source), ".rollback-"+journal.ID)
 	if err = os.Mkdir(rollback, 0700); err != nil {
@@ -519,6 +568,7 @@ func (m *Manager) restoreWithJournal(ctx context.Context, nodes []*Node, source,
 			}
 		}
 		err = errors.Join(err, os.RemoveAll(rollback), journal.cleanup())
+		restorePhase(ctx, "disk rollback images and journal removed")
 	}()
 	for _, n := range nodes {
 		if err := m.detachFilesystem(ctx, n.vm); err != nil {
@@ -529,29 +579,34 @@ func (m *Manager) restoreWithJournal(ctx context.Context, nodes []*Node, source,
 	if err := m.prepareRestoreTree(ctx, expect.TaskID, filepath.Join(source, "workspace"), journal); err != nil {
 		return err
 	}
+	restorePhase(ctx, "XFS reflink ready")
 	if err := whilePaused(ctx, nodes, func() error {
 		return runParallel(len(nodes), func(i int) error { n := nodes[i]; return captureVM(ctx, n, filepath.Join(rollback, n.id)) })
 	}); err != nil {
 		return err
 	}
+	restorePhase(ctx, "previous VM captured for rollback")
 	if err := journal.place(ctx); err != nil {
 		return err
 	}
+	restorePhase(ctx, "durable workspace placed")
 	for _, n := range nodes {
 		image := filepath.Join(source, n.id)
 		modified = append(modified, n)
 		if err := n.vm.delete(ctx); err != nil {
 			return err
 		}
-		if err := loadCheckpoint(ctx, n, image, filepath.Join(rollback, "target-"+n.id)); err != nil {
+		if err := loadCheckpoint(ctx, n, image, filepath.Join(rollback, "target-"+n.id), m.cfg.demandPaging); err != nil {
 			return err
 		}
 	}
+	restorePhase(ctx, "previous VM removed and selected vCPUs resumed")
 	for _, n := range nodes {
 		if err := m.attachFilesystem(ctx, n.vm); err != nil {
 			return err
 		}
 	}
+	restorePhase(ctx, "workspace remounted")
 	if commitSession != nil {
 		err := thaw()
 		thaw = nil
@@ -566,6 +621,7 @@ func (m *Manager) restoreWithJournal(ctx context.Context, nodes []*Node, source,
 		return err
 	}
 	committed = true
+	restorePhase(ctx, "durable commit accepted")
 	return nil
 }
 
@@ -634,7 +690,7 @@ func (m *Manager) rollbackRestore(ctx context.Context, detached, modified []*Nod
 	var reattach []*Node
 	for _, n := range detached {
 		if slices.Contains(modified, n) {
-			if err := loadCheckpoint(ctx, n, filepath.Join(checkpoint, n.id), filepath.Join(checkpoint, "undo-"+n.id)); err != nil {
+			if err := loadCheckpoint(ctx, n, filepath.Join(checkpoint, n.id), filepath.Join(checkpoint, "undo-"+n.id), false); err != nil {
 				result = errors.Join(result, err)
 				continue
 			}

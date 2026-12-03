@@ -268,9 +268,10 @@ func physicalColdStarts(t *testing.T, m *Manager, spec NodeSpec) []time.Duration
 	return samples
 }
 
-func physicalBootPhases(t *testing.T, m *Manager, spec NodeSpec, expectedKASLR string) {
+func physicalBootPhases(t *testing.T, m *Manager, spec NodeSpec, expectedKASLR string, traceInitcalls bool) {
 	t.Helper()
 	spec.traceBoot = true
+	spec.traceInitcalls = traceInitcalls
 	node, _ := startPhysical(t, m, spec)
 	deadline := time.Now().Add(500 * time.Millisecond)
 	var lines []string
@@ -294,7 +295,7 @@ func physicalBootPhases(t *testing.T, m *Manager, spec NodeSpec, expectedKASLR s
 			kaslr = value
 		}
 	}
-	if !guest || !initcall || !complete || (kaslr != "true" && kaslr != "false") {
+	if !guest || (traceInitcalls && !initcall) || !complete || (kaslr != "true" && kaslr != "false") {
 		t.Fatalf("incomplete guest boot profile (PID 1=%t, initcalls=%t, complete=%t, KASLR=%q)", guest, initcall, complete, kaslr)
 	}
 	if expectedKASLR != "" && kaslr != expectedKASLR {
@@ -302,11 +303,117 @@ func physicalBootPhases(t *testing.T, m *Manager, spec NodeSpec, expectedKASLR s
 	}
 }
 
+func physicalKernelProtection(t *testing.T, node *Node, expectedKASLR string) {
+	t.Helper()
+	// Read only the x86 boot header loadflags byte. The decompressor sets bit 1
+	// when it randomizes the kernel, and the guest never emits a kernel address.
+	result := execPhysical(t, node, "kernel-protection", "/bin/sh", "-ec", `
+od -An -tu1 -j 529 -N 1 /sys/kernel/boot_params/data
+cat /sys/devices/system/cpu/vulnerabilities/spec_rstack_overflow
+`)
+	flags, srso, ok := strings.Cut(result.Head, "\n")
+	value, err := strconv.ParseUint(strings.TrimSpace(flags), 10, 8)
+	if result.ExitCode != 0 || !ok || err != nil || strings.TrimSpace(srso) == "" {
+		t.Fatalf("guest kernel protection status unavailable: %+v", result)
+	}
+	kaslr := strconv.FormatBool(value&2 != 0)
+	t.Logf("ordinary KVM Guest KASLR enabled=%s, SRSO %s", kaslr, strings.TrimSpace(srso))
+	if kaslr != expectedKASLR {
+		t.Fatalf("guest reported KASLR=%s, expected %s", kaslr, expectedKASLR)
+	}
+}
+
+func physicalSteadyL2PSS(t *testing.T, m *Manager, spec NodeSpec) {
+	t.Helper()
+	node, _ := startPhysical(t, m, spec)
+	defer stopPhysical(t, node)
+	initial := node.PSS()
+	// Linux 6.8 delays the first virtio free-page report by two seconds.
+	// Sample a separate idle VM after that interval. The cold VM readings
+	// remain independent and keep their original gate.
+	age := time.Now()
+	timer := time.NewTimer(2500 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-t.Context().Done():
+		t.Fatal(t.Context().Err())
+	}
+	steady := node.PSS()
+	if initial == nil || steady == nil {
+		t.Skip("UNAVAILABLE: missing immediate or steady L2 VMM and filesystem PSS")
+	}
+	t.Logf("L2 idle VMM and filesystem PSS (bytes): immediate=%d, steady at %s=%d", *initial, time.Since(age), *steady)
+	if *initial > 45_000_000 || *steady > 45_000_000 {
+		t.Error("L2 idle PSS threshold exceeded")
+	}
+}
+
+func comparePhysicalL2Compression(t *testing.T, gzip *Manager, gzipSpec NodeSpec, lz4Path string) {
+	t.Helper()
+	t.Setenv("SBOX_KERNEL", lz4Path)
+	lz4, stage := requirePhysical(t)
+	type variant struct {
+		name   string
+		m      *Manager
+		spec   NodeSpec
+		starts []time.Duration
+		pss    []int64
+	}
+	variants := [2]variant{
+		{name: "gzip", m: gzip, spec: gzipSpec},
+		{name: "LZ4", m: lz4, spec: physicalSpec(t, stage, "L2", "compressed-alternate")},
+	}
+	for sample := 0; sample < 20; sample++ {
+		// Alternate which compression runs first in each pair on this host.
+		for offset := range variants {
+			v := &variants[(sample+offset)%len(variants)]
+			node, duration := startPhysical(t, v.m, v.spec)
+			v.starts = append(v.starts, duration)
+			if pss := node.PSS(); pss != nil {
+				v.pss = append(v.pss, *pss)
+			}
+			if sample == 0 {
+				t.Run(v.name+"KernelProtection", func(t *testing.T) { physicalKernelProtection(t, node, "true") })
+			}
+			stopPhysical(t, node)
+		}
+	}
+	for _, v := range variants {
+		t.Run(v.name, func(t *testing.T) {
+			info, err := os.Stat(v.m.cfg.Kernel)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("L2 %s image=%d bytes; paired heartbeat samples=%v", v.name, info.Size(), v.starts)
+			t.Logf("L2 %s idle VMM and filesystem PSS samples (bytes)=%v", v.name, v.pss)
+			measured(t, "L2 "+v.name+" paired cold heartbeat", v.starts, 200*time.Millisecond)
+			if len(v.pss) != len(v.starts) {
+				t.Error("UNAVAILABLE: missing paired idle VMM and filesystem PSS")
+			} else if peak := slices.Max(v.pss); peak > 45_000_000 {
+				t.Errorf("L2 %s peak idle VMM and filesystem PSS=%d bytes exceeds limit=45000000", v.name, peak)
+			}
+			t.Run("SteadyIdlePSS", func(t *testing.T) { physicalSteadyL2PSS(t, v.m, v.spec) })
+			physicalBootPhases(t, v.m, v.spec, "true", true)
+		})
+	}
+}
+
 func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
 	spec := physicalSpec(t, stage, "L2", "cold")
 	measured(t, "L2 cold heartbeat", physicalColdStarts(t, m, spec), 200*time.Millisecond)
+	expectedKASLR := setting("SBOX_HARDWARE_EXPECT_KASLR", "true")
+	t.Run("KernelInitcallsOnly", func(t *testing.T) {
+		kernelOnly := spec
+		kernelOnly.traceInitcalls = true
+		node, _ := startPhysical(t, m, kernelOnly)
+		physicalKernelProtection(t, node, expectedKASLR)
+	})
+	t.Run("GuestPhasesOnly", func(t *testing.T) {
+		physicalBootPhases(t, m, spec, expectedKASLR, false)
+	})
 	t.Run("BootPhases", func(t *testing.T) {
-		physicalBootPhases(t, m, spec, setting("SBOX_HARDWARE_EXPECT_KASLR", "true"))
+		physicalBootPhases(t, m, spec, expectedKASLR, true)
 	})
 	if legacy := os.Getenv("SBOX_HARDWARE_L2_PVH_ELF"); legacy != "" {
 		t.Run("PVHComparison", func(t *testing.T) {
@@ -316,9 +423,18 @@ func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
 			samples := physicalColdStarts(t, comparison, pvh)
 			slices.Sort(samples)
 			t.Logf("L2 legacy PVH ELF cold heartbeat P95=%s, n=%d", samples[(95*len(samples)+99)/100-1], len(samples))
-			physicalBootPhases(t, comparison, pvh, "false")
+			node, _ := startPhysical(t, comparison, pvh)
+			t.Run("KernelProtection", func(t *testing.T) { physicalKernelProtection(t, node, "false") })
+			stopPhysical(t, node)
+			physicalBootPhases(t, comparison, pvh, "false", true)
 		})
 	}
+	if alternate := os.Getenv("SBOX_HARDWARE_L2_LZ4"); alternate != "" {
+		t.Run("CompressionComparison", func(t *testing.T) {
+			comparePhysicalL2Compression(t, m, spec, alternate)
+		})
+	}
+	t.Run("SteadyIdlePSS", func(t *testing.T) { physicalSteadyL2PSS(t, m, spec) })
 	n, _ := startPhysical(t, m, spec)
 	t.Run("IdlePSS", func(t *testing.T) {
 		pss := n.PSS()
@@ -329,6 +445,9 @@ func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
 		if *pss > 45_000_000 {
 			t.Error("L2 idle PSS threshold exceeded")
 		}
+	})
+	t.Run("KernelProtection", func(t *testing.T) {
+		physicalKernelProtection(t, n, expectedKASLR)
 	})
 	if r := execPhysical(t, n, "initial", "/bin/sh", "-c", "printf snapshot > checkpoint.txt && printf :ram-snapshot > /tmp/ram-marker"); r.ExitCode != 0 {
 		t.Fatal(r)
@@ -413,14 +532,35 @@ func exercisePhysicalL2(t *testing.T, m *Manager, stage string) {
 func TestPhysicalL2RAMFormats(t *testing.T) {
 	m, stage := requirePhysical(t)
 	m.cfg.DiskRollback = true
+	if os.Getenv("SBOX_HARDWARE_COMPARE_PAGING") == "1" {
+		m.cfg.demandPaging = true
+	}
+	t.Logf("mixed checkpoint format qualification: demand paging=%t", m.cfg.demandPaging)
 	spec := physicalSpec(t, stage, "L2", "format")
 	var paths []string
+	var digests [][sha256.Size]byte
 	for _, anonymous := range []bool{true, false} {
 		m.cfg.AnonymousRAM = anonymous
 		n, _ := startPhysical(t, m, spec)
 		value := fmt.Sprintf("ram-%t", anonymous)
 		if r := execPhysical(t, n, "save-"+value, "/bin/sh", "-c", "printf "+value+" > /tmp/format"); r.ExitCode != 0 {
 			t.Fatal(r)
+		}
+		seed := make([]byte, 8<<20)
+		if _, err := rand.Read(seed); err != nil {
+			t.Fatal(err)
+		}
+		digests = append(digests, sha256.Sum256(seed))
+		seedFile := filepath.Join(spec.Workspace, "ram-input")
+		if err := os.WriteFile(seedFile, seed, 0644); err != nil {
+			t.Fatal(err)
+		}
+		if r := execPhysical(t, n, "seed-"+value, "cp", "/workspace/ram-input", "/tmp/ram-pages"); r.ExitCode != 0 {
+			t.Fatal(r)
+		}
+		// Only the tmpfs pages can supply the expected data after restore.
+		if err := os.Remove(seedFile); err != nil {
+			t.Fatal(err)
 		}
 		path := filepath.Join(stage, value)
 		if err := m.Snapshot(t.Context(), []*Node{n}, path); err != nil {
@@ -437,8 +577,29 @@ func TestPhysicalL2RAMFormats(t *testing.T) {
 		if r := execPhysical(t, n, fmt.Sprintf("read-%d", i), "cat", "/tmp/format"); r.ExitCode != 0 || r.Head != filepath.Base(path) {
 			t.Fatal(r)
 		}
-		if err := m.Snapshot(t.Context(), []*Node{n}, filepath.Join(stage, fmt.Sprintf("repeat-%d", i))); err != nil {
+		repeat := filepath.Join(stage, fmt.Sprintf("repeat-%d", i))
+		if err := m.Snapshot(t.Context(), []*Node{n}, repeat); err != nil {
 			t.Fatal(err)
+		}
+		for generation := 1; generation <= 2; generation++ {
+			if generation == 2 {
+				if err := m.Restore(t.Context(), []*Node{n}, repeat); err != nil {
+					t.Fatal(err)
+				}
+			}
+			id := fmt.Sprintf("ram-export-%d-%d", i, generation)
+			if r := execPhysical(t, n, id, "cp", "/tmp/ram-pages", "/workspace/ram-export"); r.ExitCode != 0 {
+				t.Fatal(r)
+			}
+			export := filepath.Join(spec.Workspace, "ram-export")
+			data, err := os.ReadFile(export)
+			if err != nil || sha256.Sum256(data) != digests[i] {
+				t.Fatalf("format %d generation %d random tmpfs pages changed across virtio-fs: %v", i, generation, err)
+			}
+			if err := os.Remove(export); err != nil {
+				t.Fatal(err)
+			}
+			t.Logf("format=%s generation=%d verified %d random RAM bytes via restored virtio-fs", filepath.Base(path), generation, len(data))
 		}
 	}
 	t.Log("restored historical memfd and native XFS RAM on one disk-rollback node; both restored generations can checkpoint again")

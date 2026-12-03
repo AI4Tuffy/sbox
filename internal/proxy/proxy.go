@@ -11,10 +11,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"sbox/internal/state"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -172,8 +175,22 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	} else {
 		upstream.Header.Set("Authorization", "Bearer "+c.Key)
 	}
+	// A Go transport cannot send the model request before GotConn. Release
+	// a failed DNS/dial/TLS reservation; keep conservative accounting if the
+	// request might have reached the provider or a custom transport was used.
+	var acquired atomic.Bool
+	_, standard := h.Client.Transport.(*http.Transport)
+	standard = standard || h.Client.Transport == nil
+	if standard {
+		upstream = upstream.WithContext(httptrace.WithClientTrace(upstream.Context(), &httptrace.ClientTrace{
+			GotConn: func(httptrace.GotConnInfo) { acquired.Store(true) },
+		}))
+	}
 	res, e := h.Client.Do(upstream)
 	if e != nil {
+		if standard && !acquired.Load() {
+			actual, basis = state.Usage{}, ""
+		}
 		reject(w, 502, "model upstream connection failed")
 		return
 	}
@@ -183,8 +200,17 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			basis = ""
 			actual = state.Usage{}
 		}
-		if res.StatusCode == 429 {
-			pause()
+		if res.StatusCode == http.StatusTooManyRequests {
+			// A provider's retry window does not exhaust this task's budget.
+			if value := res.Header.Get("Retry-After"); value != "" {
+				if seconds, err := strconv.ParseUint(value, 10, 32); err == nil {
+					w.Header().Set("Retry-After", strconv.FormatUint(seconds, 10))
+				} else if when, err := http.ParseTime(value); err == nil {
+					w.Header().Set("Retry-After", when.UTC().Format(http.TimeFormat))
+				}
+			}
+			reject(w, res.StatusCode, "MODEL_RATE_LIMITED")
+			return
 		}
 		reject(w, res.StatusCode, "model upstream rejected the request")
 		return

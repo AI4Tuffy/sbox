@@ -9,7 +9,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
 	"syscall"
+	"time"
 )
 
 const (
@@ -21,39 +25,39 @@ const (
 // A linked shared CHV memory zone is natively persisted by its backing file.
 // The guest and vhost-user share only one live generation. The archive and
 // every replacement get independent XFS inodes; the VMM never opens an archive.
-func (m *Manager) prepareRAM(ctx context.Context, n *Node) (string, error) {
+func (m *Manager) prepareRAMDirectory(ctx context.Context, n *Node) error {
 	parent := filepath.Join(filepath.Dir(n.spec.Workspace), ".sbox-live-ram")
 	dir := filepath.Join(parent, n.id)
 	for _, path := range []string{parent, dir} {
 		if err := os.Mkdir(path, 0700); err != nil && !errors.Is(err, os.ErrExist) {
-			return "", err
+			return err
 		}
 		info, err := os.Lstat(path)
 		if err != nil {
-			return "", err
+			return err
 		}
 		if !info.IsDir() || info.Mode().Perm() != 0700 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
-			return "", errors.New("guest RAM requires a private host directory")
+			return errors.New("guest RAM requires a private host directory")
 		}
 	}
 	root, err := openDirectory(dir)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer root.Close()
 	// Parked and candidate VMMs each need one RAM file. The guest has no
 	// path to this directory, and this cap is independent of workspace limits.
 	if err := m.configureQuota(ctx, n.spec.TaskID+"/ram/"+n.id, dir, root, 2*guestRAMBytes+(16<<20), 64); err != nil {
-		return "", err
+		return err
 	}
 	n.ramDir = dir
-	if m.cfg.AnonymousRAM {
-		return "", nil
-	}
-	return newGuestRAM(dir, "")
+	return nil
 }
 
 func newGuestRAM(dir, archive string) (string, error) {
+	if !filepath.IsAbs(dir) {
+		return "", errors.New("guest RAM requires a quota-controlled directory")
+	}
 	f, err := os.CreateTemp(dir, "live-*")
 	if err != nil {
 		return "", err
@@ -152,4 +156,54 @@ func stageGuestMemory(config map[string]json.RawMessage, source, dir string) (st
 		return "", errors.Join(err, retireRAM(path))
 	}
 	return path, nil
+}
+
+// A linked XFS zone supplies its own RAM. Only anonymous checkpoint pages
+// need a CHV memory restore mode. Disk rollback of the previous VM stays eager.
+func restoreMemoryOptions(stage, ramFile string, demand bool) map[string]any {
+	options := map[string]any{"source_url": fileURL(stage)}
+	if demand && ramFile == "" {
+		options["memory_restore_mode"] = "OnDemand"
+	}
+	return options
+}
+
+// Version 54 cannot install page-fault handling for a vhost-user device.
+// Check both ends before using demand-paged shared guest RAM, including when
+// virtio-fs will be hotplugged after vm.restore on the new VMM.
+func (m *Manager) checkDemandPaging() error {
+	if !m.cfg.demandPaging {
+		return nil
+	}
+	m.pagingCheck.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		raw, err := outputCommand(ctx, m.cfg.CloudHypervisor, "--version")
+		if err != nil {
+			m.pagingError = err
+			return
+		}
+		major := 0
+		for _, field := range strings.Fields(string(raw)) {
+			if strings.HasPrefix(field, "v") {
+				n, _, _ := strings.Cut(field[1:], ".")
+				major, _ = strconv.Atoi(n)
+				break
+			}
+		}
+		if major < 55 {
+			m.pagingError = errors.New("demand-paged shared memory requires Cloud Hypervisor 55+")
+			return
+		}
+		raw, err = outputCommand(ctx, m.cfg.Virtiofsd, "--print-capabilities")
+		if err != nil {
+			m.pagingError = err
+			return
+		}
+		var capabilities struct{ Features []string }
+		if json.Unmarshal(raw, &capabilities) != nil || !slices.Contains(capabilities.Features, "migrate-postcopy") {
+			m.pagingError = errors.New("demand-paged shared memory requires virtiofsd postcopy support")
+		}
+	})
+	return m.pagingError
 }

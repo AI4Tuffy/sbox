@@ -209,3 +209,57 @@ func TestOverCeilingReceiptRecordsDiscrepancyWithoutOverflow(t *testing.T) {
 		t.Fatal(string(record.Data))
 	}
 }
+
+func TestProviderFailureChargesOnlyAmbiguousDelivery(t *testing.T) {
+	calls := 0
+	up := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		switch calls {
+		case 1:
+			w.Header().Set("Retry-After", "17")
+			w.WriteHeader(http.StatusTooManyRequests)
+		case 2:
+			fmt.Fprint(w, `{"usage":{"prompt_tokens":3,"completion_tokens":2}}`)
+		case 3:
+			if _, err := io.Copy(io.Discard, r.Body); err != nil {
+				t.Error(err)
+			}
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			conn.Close()
+		}
+	}))
+	defer up.Close()
+	db, err := state.Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Create(state.Task{ID: "one", TokenLimit: 100, State: "RUNNING"}); err != nil {
+		t.Fatal(err)
+	}
+	h := Handler{Store: db, Task: "one", Token: "fixture", Config: Config{Origin: up.URL, Key: "key", Tariff: Tariff{Model: "model", MaxInput: 15}},
+		Client: up.Client(), Pause: func() { t.Error("provider failure paused a funded task") }}
+	request := func(code, confirmed, estimate int) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"model","max_tokens":5}`))
+		req.Header.Set("Authorization", "Bearer fixture")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		task, err := db.Get("one")
+		if err != nil || w.Code != code || task.UsedTokens != int64(confirmed) || task.EstimatedTokens != int64(estimate) || task.HeldTokens != 0 || task.State != "RUNNING" {
+			t.Fatal(w.Code, task, err)
+		}
+		return w
+	}
+	w := request(429, 0, 0)
+	if w.Header().Get("Retry-After") != "17" || !strings.Contains(w.Body.String(), "MODEL_RATE_LIMITED") {
+		t.Fatal(w.Header(), w.Body)
+	}
+	request(200, 5, 0)
+	request(502, 5, 20) // The provider received the whole body but dropped the connection.
+	up.Close()
+	request(502, 5, 20) // The new connection was refused before any request bytes could leave.
+}

@@ -39,6 +39,7 @@ func chvClient(socket string) *http.Client {
 type virtualMachine struct {
 	log              io.Writer
 	current          atomic.Pointer[chvInstance]
+	standbyDisabled  bool         // A spare VMM exceeded the aggregate idle PSS budget.
 	standby          *chvInstance // Empty VMM, accessed only under the node transition lock.
 	node             *Node
 	socket, fsSocket string
@@ -81,18 +82,28 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 		vm.fsGroup = filepath.Join(primaryGroup, "virtiofs")
 	}
 	n.vm = vm
-	n.diagnostics.onPanic = func() { n.fail(errors.New("guest kernel panicked")) }
+	n.diagnostics.onPanic = func() {
+		failure := errors.New("guest kernel panicked")
+		if n.spec.traceBoot || n.spec.traceInitcalls {
+			n.failAfterSerialDrain(failure, 30*time.Millisecond)
+			return
+		}
+		n.fail(failure)
+	}
 	// The filesystem server only needs the prepared workspace and cgroup.
 	// It can enter its private namespaces while the host provisions the TAP.
 	var ram string
 	startupJobs := 2
-	if n.spec.Level == "L2" {
+	if n.spec.Level == "L2" && !m.cfg.AnonymousRAM {
 		startupJobs++
 	}
 	if err := runParallel(startupJobs, func(i int) error {
 		if i == 2 {
+			if err := m.prepareRAMDirectory(ctx, n); err != nil {
+				return err
+			}
 			var err error
-			ram, err = m.prepareRAM(ctx, n)
+			ram, err = newGuestRAM(n.ramDir, "")
 			n.bootPhase("guest RAM ready")
 			return err
 		}
@@ -114,8 +125,12 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 		}
 	}
 	cmdline := "console=ttyS0 quiet devtmpfs.mount=0 root=/dev/pmem0 rootfstype=erofs rootflags=dax=always rootwait ro init=/sbin/sbox-guest panic=-1 pci=realloc"
-	if n.spec.traceBoot {
-		cmdline += " initcall_debug printk.time=1 sbox.trace=1"
+	if n.spec.traceBoot || n.spec.traceInitcalls {
+		// x86 reports user-mode general-protection traps at KERN_INFO.
+		cmdline += " loglevel=7 printk.time=1"
+	}
+	if n.spec.traceInitcalls {
+		cmdline += " initcall_debug"
 	}
 	if n.network != nil {
 		networkArgs, err := guestNetworkArgs(c.BaseImage, n.network.addr)
@@ -123,6 +138,11 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 			return err
 		}
 		cmdline += networkArgs + " sbox.proxyport=" + n.network.port()
+	}
+	if n.spec.traceBoot {
+		// Linux passes arguments after -- directly to init so the guest can
+		// report its entry before it mounts /proc and reads the command line.
+		cmdline += " -- --boot-profile"
 	}
 	var cmd *exec.Cmd
 	if n.spec.Level == "L2" {
@@ -132,7 +152,7 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 		vm.current.Store(&chvInstance{diagnostic: vm.log.(*candidateLog), group: primaryGroup, socket: vm.socket, vsock: vhost, client: vm.client, ramFile: ram})
 		n.transport = func(ctx context.Context) (net.Conn, error) { return dialCHV(dialUnix(vm.current.Load().vsock))(ctx) }
 		args := []string{"--api-socket", "path=" + vm.socket, "--kernel", c.Kernel, "--cmdline", cmdline,
-			"--cpus", "boot=1", "--serial", "tty", "--console", "off",
+			"--cpus", "boot=1", "--balloon", "size=0,free_page_reporting=on", "--serial", "tty", "--console", "off",
 			"--pmem", "file=" + c.BaseImage + ",discard_writes=on,id=base", "--vsock", fmt.Sprintf("cid=%d,socket=%s", cid, vhost),
 			"--fs", "tag=workspace,id=workspace,socket=" + vm.fsSocket + ",num_queues=1,queue_size=128"}
 		if ram == "" {

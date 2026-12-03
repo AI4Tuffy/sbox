@@ -1,7 +1,6 @@
 package control
 
 import (
-	"bufio"
 	"encoding/json"
 	"errors"
 	"io"
@@ -64,15 +63,7 @@ func sessionLeaf(checkpoint, path string, expectedAssistant int64) (string, erro
 		return "", e
 	}
 	defer f.Close()
-	scan := bufio.NewScanner(f)
-	scan.Buffer(make([]byte, 32<<10), 16<<20)
-	scan.Split(func(data []byte, atEOF bool) (int, []byte, error) {
-		advance, line, err := completePiLine(data, atEOF)
-		if atEOF && advance == 0 && len(data) != 0 {
-			return 0, nil, io.ErrUnexpectedEOF
-		}
-		return advance, line, err
-	})
+	scan := archivePiScanner(f)
 	var leaf string
 	var assistant int64
 	for scan.Scan() {
@@ -160,7 +151,11 @@ func publishSession(dir *os.Root, stage, native, final string) error {
 	if err = dir.Remove(from); err != nil {
 		return err
 	}
-	for _, name := range []string{stage, "."} {
+	return syncPiSessionDirectories(dir, stage, ".")
+}
+
+func syncPiSessionDirectories(dir *os.Root, names ...string) error {
+	for _, name := range names {
 		f, err := dir.Open(name)
 		if err != nil {
 			return err

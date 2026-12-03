@@ -40,7 +40,7 @@ func TestReservationSurvivesCrashAndSerializesConcurrentRequests(t *testing.T) {
 		t.Fatal(successes.Load())
 	}
 	events, e := s.Events("one", 0)
-	if e != nil || len(events) != 6 {
+	if e != nil || len(events) != 7 {
 		t.Fatalf("events=%d err=%v", len(events), e)
 	}
 	for i := 1; i < len(events); i++ {
@@ -60,7 +60,7 @@ func TestReservationSurvivesCrashAndSerializesConcurrentRequests(t *testing.T) {
 		t.Fatal(e)
 	}
 	v, e := s.Get("one")
-	if e != nil || v.Held != 0 || v.Spent != .05 || v.HeldTokens != 0 || v.UsedTokens != 0 || v.EstimatedTokens != 500 || v.State != "FAILED" {
+	if e != nil || v.Blocked == nil || *v.Blocked != (Reservation{Tokens: 100, USD: .01}) || v.Held != 0 || v.Spent != .05 || v.HeldTokens != 0 || v.UsedTokens != 0 || v.EstimatedTokens != 500 || v.State != "PAUSED" {
 		t.Fatalf("%+v %v", v, e)
 	}
 }
@@ -317,5 +317,28 @@ func TestNodeFailureCommitsDiagnosticsAndStateTogether(t *testing.T) {
 	events, err := s.Events(task.ID, 0)
 	if err != nil || len(events) != 3 || events[1].Kind != "runtime.error" || events[2].Kind != "task.state" {
 		t.Fatal(events, err)
+	}
+}
+
+func TestRejectedReservationClosesAdmissionBeforeAsynchronousPause(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "admission.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Create(Task{ID: "task", State: "RUNNING", TokenLimit: 50}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tokens := range []int64{100, 1, 200} {
+		if err := s.Reserve("task", Usage{Tokens: tokens}); !errors.Is(err, ErrBudget) {
+			t.Fatalf("reserve %d after denial: %v", tokens, err)
+		}
+	}
+	if err := s.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Get("task")
+	if err != nil || got.Blocked == nil || got.Blocked.Tokens != 100 || got.HeldTokens != 0 || got.State != "PAUSED" {
+		t.Fatalf("lost the original reservation after restart: %+v %v", got, err)
 	}
 }

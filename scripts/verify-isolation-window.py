@@ -92,9 +92,15 @@ if args.reference:
         raise SystemExit(2)
     print("MEASURE paired reference completed; the stressed gate uses its own absolute changes")
     raise SystemExit(0)
+event_index = {"oom_kill": 0, "pid_limit": 1}
 required_event = os.environ.get("SBOX_OBSERVE_EVENT")
-observed = latest[0] > events[0] if required_event == "oom_kill" else latest != events
+if required_event and required_event not in event_index:
+    raise ValueError(f"unknown target limit event {required_event}")
+observed = any(new > old for old, new in zip(events, latest))
+if required_event:
+    index = event_index[required_event]
+    observed = latest[index] > events[index]
 if not observed:
-    print("UNAVAILABLE no target limit event during observation")
+    print(f"UNAVAILABLE no {required_event or 'target limit'} event during observation")
     raise SystemExit(2)
 raise SystemExit(0 if max(peak+cpu_change)<2 else 1)

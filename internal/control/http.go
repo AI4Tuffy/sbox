@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -324,7 +325,15 @@ func (c *Core) task(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		} else if path, ok := strings.CutPrefix(rest, "snapshots/"); ok && r.Method == "POST" && strings.HasSuffix(path, "/restore") {
-			e = c.checkpoint(r.Context(), id, "", strings.TrimSuffix(path, "/restore"))
+			ctx := r.Context()
+			if r.Header.Get("X-Sbox-Restore-Profile") == "1" && os.Getenv("SBOX_QUALIFY_RESTORE_PROFILE") == "1" {
+				start := time.Now()
+				ctx = rt.WithRestoreObserver(ctx, func(phase string) {
+					log.Printf("SBOX REST restore phase +%s %s", time.Since(start), phase)
+				})
+				defer rt.ObserveRestorePhase(ctx, "HTTP response written")
+			}
+			e = c.checkpoint(ctx, id, "", strings.TrimSuffix(path, "/restore"))
 		} else {
 			jsonOut(w, 404, map[string]string{"error": "unknown task operation"})
 			return
@@ -415,6 +424,7 @@ func (c *Core) read(w http.ResponseWriter, r *http.Request, id, name string) err
 }
 func (c *Core) patch(w http.ResponseWriter, r *http.Request, t state.Task) (result error) {
 	var in struct {
+		Resume          bool `json:"resume"`
 		Engine, Network *string
 		Budget          *float64 `json:"budget_usd"`
 		TokenLimit      *int64   `json:"token_limit"`
@@ -502,8 +512,11 @@ func (c *Core) patch(w http.ResponseWriter, r *http.Request, t state.Task) (resu
 			replenished = replenished || *in.Budget > v.Budget || (*in.Budget == 0 && v.Budget > 0)
 			v.Budget = *in.Budget
 		}
-		if replenished && v.State == "PAUSED" && !v.Exhausted() {
-			v.State = "IDLE"
+		if in.Resume && (v.State != "PAUSED" || !v.CanResumeBudget()) {
+			return conflict("the paused request still exceeds available budget or the task is not paused")
+		}
+		if (replenished || in.Resume) && v.State == "PAUSED" && v.CanResumeBudget() {
+			v.State, v.Blocked = "IDLE", nil
 		}
 		v.Engine = engine
 		v.Network = network
@@ -546,21 +559,35 @@ func (c *Core) stream(w http.ResponseWriter, r *http.Request, id string, after i
 	ctx := watchPeer(r.Context(), ws, nil)
 	keep := time.NewTicker(20 * time.Second)
 	defer keep.Stop()
+	batchFrames := r.URL.Query().Get("format") == "batch-v1"
 	for {
 		wake := c.Store.Wait(id)
 		events, more, e := c.Store.EventPage(id, after)
 		if e != nil {
 			return
 		}
-		for _, ev := range events {
-			buf, e := json.Marshal(ev)
-			if e != nil {
-				panic(e)
+		// Preserve the one-event wire format by default. The browser can
+		// accept a whole already-committed page without a callback per token.
+		if batchFrames && len(events) > 1 {
+			buf, err := json.Marshal(events)
+			if err != nil {
+				panic(err)
 			}
 			if cwrite(ws, websocket.TextMessage, buf) != nil {
 				return
 			}
-			after = ev.Seq
+			after = events[len(events)-1].Seq
+		} else {
+			for _, ev := range events {
+				buf, e := json.Marshal(ev)
+				if e != nil {
+					panic(e)
+				}
+				if cwrite(ws, websocket.TextMessage, buf) != nil {
+					return
+				}
+				after = ev.Seq
+			}
 		}
 		if more {
 			continue

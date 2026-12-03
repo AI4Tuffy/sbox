@@ -24,8 +24,23 @@ export async function serveFixture(dist) {
   let loadNumber = 0
   let rejectStream = false
   let bytePaging = false
+  const batchSockets = new WeakMap()
+  function flushSocket(socket, batch) {
+    if (!batch.text.length) return
+    if (socket.readyState === 1) socket.send(batch.text.length === 1 ? batch.text[0] : '[' + batch.text.join(',') + ']')
+    batch.text.length = 0
+    batch.bytes = 0
+  }
   const send = (socket, value) => {
-    if (socket.readyState === 1) socket.send(JSON.stringify(value))
+    if (socket.readyState !== 1) return
+    const text = JSON.stringify(value)
+    const batch = batchSockets.get(socket)
+    if (!batch) { socket.send(text); return }
+    const size = Buffer.byteLength(text)
+    if (batch.text.length === 128 || (batch.bytes && batch.bytes + size > 512 * 1024)) flushSocket(socket, batch)
+    if (!batch.text.length) queueMicrotask(() => flushSocket(socket, batch))
+    batch.text.push(text)
+    batch.bytes += size
   }
   const event = (kind, data) => {
     const envelope = { seq: ++sequence, task_id: task.id, kind, at: new Date().toISOString(), data }
@@ -84,7 +99,7 @@ export async function serveFixture(dist) {
           task = { ...task, ...update }
           const funded = (!task.budget_usd || task.budget_usd > task.spent_usd) &&
             (!task.token_limit || task.token_limit > (task.used_tokens ?? 0) + (task.estimated_tokens ?? 0))
-          if (task.state === 'PAUSED' && funded) task = { ...task, state: 'IDLE' }
+          if (task.state === 'PAUSED' && funded) task = { ...task, state: 'IDLE', blocked_reservation: undefined }
           event('task.updated', task)
         }
         json(response, 200, task)
@@ -168,6 +183,7 @@ export async function serveFixture(dist) {
     if (url.pathname === `/api/v1/tasks/${task.id}/stream`) {
       if (rejectStream) { rejectStream = false; socket.destroy(); return }
       stream.handleUpgrade(request, socket, head, (channel) => {
+        if (url.searchParams.get('format') === 'batch-v1') batchSockets.set(channel, { text: [], bytes: 0 })
         sockets.add(channel)
         channel.once('close', (_code, reason) => {
           sockets.delete(channel)
@@ -190,6 +206,10 @@ export async function serveFixture(dist) {
     counts,
     event,
     state,
+    blocked(reservation, available) {
+      task = { ...task, state: 'PAUSED', used_tokens: task.token_limit - available, estimated_tokens: 0, reserved_tokens: 0, blocked_reservation: { tokens: reservation } }
+      event('task.updated', task)
+    },
     exhaustion(quota = 'usd') {
       task = quota === 'tokens'
         ? { ...task, used_tokens: task.token_limit - 7000, estimated_tokens: 7000, state: 'PAUSED' }
