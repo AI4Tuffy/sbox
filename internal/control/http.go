@@ -660,6 +660,8 @@ func (c *Core) terminal(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 	defer ws.Close()
+	closeOnRevocation := context.AfterFunc(ctx, func() { ws.Close() })
+	defer closeOnRevocation()
 	peer := watchPeer(ctx, ws, conn)
 	if conn != nil {
 		closed := context.AfterFunc(peer, func() { conn.Close() })

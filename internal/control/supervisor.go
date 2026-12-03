@@ -37,22 +37,22 @@ type interruption struct {
 	err   error
 }
 type live struct {
-	op            sync.Mutex // admission to configuration, checkpoints and compute/agent launch
-	workspace     sync.RWMutex
-	mu            sync.Mutex
-	nodes         map[string]*rt.Node
-	cleanup       map[string]*rt.Node
+	op              sync.Mutex // admission to configuration, checkpoints and compute/agent launch
+	workspace       sync.RWMutex
+	mu              sync.Mutex
+	nodes           map[string]*rt.Node
+	cleanup         map[string]*rt.Node
 	nodeStartErrors map[string]error
-	jobs          map[string]*job
-	agent         *agent.Session
-	cancel        context.CancelFunc
-	opCancel      context.CancelFunc
-	running       bool
-	turnDone      chan struct{}
-	stopping      *interruption
-	checkpointing bool
-	snapshotQuota bool // guarded by op
-	servers       []*http.Server
+	jobs            map[string]*job
+	agent           *agent.Session
+	cancel          context.CancelFunc
+	opCancel        context.CancelFunc
+	running         bool
+	turnDone        chan struct{}
+	stopping        *interruption
+	checkpointing   bool
+	snapshotQuota   bool // guarded by op
+	servers         []*http.Server
 }
 type Core struct {
 	workers sync.WaitGroup

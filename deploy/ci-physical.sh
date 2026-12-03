@@ -399,12 +399,18 @@ run_workloads() {
         if [[ $vm_ready == true && $pi_status == 0 ]]; then
             # Separate tasks and daemons on the same runner. Include identical
             # REST, RAM, filesystem, Pi, rejection and crash checks in each run.
-            local mode
-            for mode in anonymous xfs; do
-                if [[ $mode == xfs ]]; then label=pi-checkpoints-xfs; else label=pi-checkpoints; fi
-                printf 'Measuring full Pi restore with %s guest RAM\n' "$mode"
+            local mode file_ram unplug
+            for mode in anonymous xfs unplug; do
+                file_ram=0
+                unplug=0
+                case $mode in
+                    anonymous) label=pi-checkpoints ;;
+                    xfs) label=pi-checkpoints-xfs; file_ram=1 ;;
+                    unplug) label=pi-checkpoints-unplug; unplug=1 ;;
+                esac
+                printf 'Measuring full Pi restore mode=%s, file RAM=%s, legacy unplug=%s\n' "$mode" "$file_ram" "$unplug"
                 run_hosted_gate "$label" sudo -n env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 \
-                    "${runtime[@]}" "SBOX_QUALIFY_CONTROL_SLICE=$agent_slice" "SBOX_CHV_FILE_RAM=$([[ $mode == xfs ]] && echo 1 || echo 0)" \
+                    "${runtime[@]}" "SBOX_QUALIFY_CONTROL_SLICE=$agent_slice" "SBOX_CHV_FILE_RAM=$file_ram" "SBOX_CHV_UNPLUG_FS=$unplug" \
                     timeout --signal=INT --kill-after=30s 8m python3 "$repo/scripts/verify-pi-checkpoints.py"
             done
         else
@@ -428,7 +434,8 @@ run_workloads() {
                 fi
             fi
             run_hosted_gate "$label" sudo -n env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 \
-                "${runtime[@]}" "SBOX_QUALIFY_CONTROL_SLICE=$agent_slice" "SBOX_QUALIFY_IPERF=$traffic_tool" "SBOX_QUALIFY_GSRO=$gsro" \
+                "${runtime[@]}" "SBOX_QUALIFY_CONTROL_SLICE=$agent_slice" "SBOX_QUALIFY_NODE=$(command -v node)" \
+                "SBOX_QUALIFY_IPERF=$traffic_tool" "SBOX_QUALIFY_GSRO=$gsro" \
                 timeout --signal=INT --kill-after=30s 8m python3 "$repo/scripts/verify-task-workloads.py" --gate "$label"
         fi
     done
@@ -490,7 +497,7 @@ full() {
     fi
     if [[ $kvm == true ]]; then
         packages+=(bc bison flex libelf-dev libssl-dev libseccomp-dev libcap-ng-dev lz4 pkg-config)
-        if [[ $vsock == true ]]; then packages+=(qemu-system-x86); fi
+        if [[ $vsock == true ]]; then packages+=(gdb qemu-system-x86); fi
     fi
     sudo -n apt-get update
     sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"

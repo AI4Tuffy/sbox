@@ -29,3 +29,10 @@ Managed workspace restore keeps the mount anchors for `/workspace/.sbox/sessions
 ## Live command logs
 
 A real `exec.started` event advertises `live_log`. The browser opens `GET /tasks/{id}/logs/{exec_id}/stream` only for expanded, visible commands. The authenticated WebSocket sends a JSON byte offset followed by binary output frames of up to 8 KiB. A reconnect supplies its next byte offset. The preview can advance to the latest 32 KiB when the unread backlog is larger. The existing `/logs/{exec_id}` byte-range endpoint reads the complete stored log. Both routes pin workspace log descriptors and require a regular file, and the live stream ends on job completion, logout or task workspace replacement.
+
+## Terminal startup
+
+An authenticated terminal WebSocket starts the requested compute node if it is stopped. Startup uses the task's configured runtime, workspace quota and network slot. Its admission is serialized with model startup, configuration changes and restore. A terminal-only task stays idle with its existing token and monetary accounting. Opening a terminal starts no Agent, model proxy or sibling node. An HTTP diagnostic request never starts a node. Logout closes the PTY or serial stream for the revoked cookie. A later authorized connection can reopen the terminal on a healthy node. Interrupt can cancel a pending boot or an active PTY, and a paused task cannot admit a new terminal.
+
+
+L2 snapshots on Cloud Hypervisor 55+ with a device-state capable virtiofsd retain the enumerated workspace after the guest flushes and unmounts it. Restore binds that device to a fresh, jailed filesystem server. The original and replacement generations share the node quota. The previous generation is joined before success. Older unplugged checkpoints remain readable; `SBOX_CHV_UNPLUG_FS=1` selects that format for new checkpoints. `SBOX_CHV_FILE_RAM=1` selects private, quota-limited XFS guest-memory files.

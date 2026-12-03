@@ -23,5 +23,6 @@
 - [x] 真实 Pi、受控 TLS 上游、REST、Supervisor、SQLite 与命名空间 Guest 联调。覆盖用户 Interrupt 和预算 429 两条回收路径。
 - [x] 多节点恢复失败回退测试；浏览器注销持久化及 WebSocket 回收；MCP 并发打断和取消。
 - [x] 正在执行的命令提供只读实时日志预览并保留完整字节范围读取。HTTP/WebSocket 测试覆盖文件增长、跨任务拒绝、符号链接拒绝、重连与注销，Chromium 验证展开、切换标签、隐藏页面与完成收尾。
+- [x] Terminal 可以按需启动所选节点。访问同一任务互斥首个模型提示，并维持任务额度。`verify-task-workloads.py --gate interrupt` 另测真实 crun 首次 Shell、重连、注销，以及来宾长日志的尾部游标、续读和结束后范围读取。
 - [x] 8,192 条会话记录、512 个快照、大帧背压、短页与单条超大事件回放检查。
 - [x] 同机 SQLite 事件持久化基准、Go 漏洞数据库检查与 npm 依赖审计。见 [云端验收](verification/CLOUD.md)。

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	rt "sbox/internal/runtime"
 	"sbox/internal/state"
@@ -16,6 +17,9 @@ import (
 func (c *Core) admitTerminal(ctx context.Context, id, name string, b *live, shell bool) (*rt.Node, string, *job, error) {
 	b.op.Lock()
 	defer b.op.Unlock()
+	if err := c.ctx.Err(); err != nil {
+		return nil, "", nil, err
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, "", nil, err
 	}
@@ -79,8 +83,8 @@ func (c *Core) startTerminalNode(ctx context.Context, t state.Task, b *live, ind
 	}
 	node, err := c.Runtime.Start(ctx, spec)
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if err != nil {
+		defer b.mu.Unlock()
 		if ctx.Err() != nil || b.stopping != nil {
 			return nil, err
 		}
@@ -91,7 +95,6 @@ func (c *Core) startTerminalNode(ctx context.Context, t state.Task, b *live, ind
 		diagnostic := map[string]any{"text": fmt.Sprintf("start %s: %v", spec.Name, err), "node": spec.Name}
 		return nil, errors.Join(err, c.Store.RecordNodeFailure(t.ID, spec.Name, b.agent != nil || len(b.nodes) > 0, diagnostic))
 	}
-	c.trackNodeLocked(t.ID, spec.Name, b, node)
 	err = c.Store.Update(t.ID, "task.updated", func(task *state.Task) error {
 		task.Nodes[index].State = "READY"
 		if task.State == "FAILED" && b.stopping == nil {
@@ -99,5 +102,14 @@ func (c *Core) startTerminalNode(ctx context.Context, t state.Task, b *live, ind
 		}
 		return nil
 	})
-	return node, err
+	if err == nil {
+		c.trackNodeLocked(t.ID, spec.Name, b, node)
+		b.mu.Unlock()
+		return node, nil
+	}
+	b.cleanup[spec.Name] = node
+	b.mu.Unlock()
+	cleanup, end := context.WithTimeout(context.Background(), 5*time.Second)
+	defer end()
+	return nil, errors.Join(err, c.stopNode(cleanup, b, spec.Name, node))
 }

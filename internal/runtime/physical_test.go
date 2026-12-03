@@ -890,10 +890,62 @@ func exerciseSharedMemory(t *testing.T, m *Manager, stage string) {
 	}
 }
 
+func exercisePhysicalL3GDB(t *testing.T) {
+	t.Run("DisabledByDefault", func(t *testing.T) {
+		t.Setenv("SBOX_L3_GDB", "")
+		m, stage := requirePhysical(t)
+		if m.cfg.L3Debug {
+			t.Fatal("L3 debug must be explicitly enabled")
+		}
+		node, _ := startPhysical(t, m, physicalSpec(t, stage, "L3", "no-debug"))
+		if _, err := os.Lstat(filepath.Join(node.dir, "gdb.sock")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("L3 GDB socket exists with the default configuration: %v", err)
+		}
+	})
+	t.Run("AttachDetach", func(t *testing.T) {
+		if err := checkTools("gdb"); err != nil {
+			t.Skipf("UNAVAILABLE: %v", err)
+		}
+		t.Setenv("SBOX_L3_GDB", "1")
+		m, stage := requirePhysical(t)
+		node, _ := startPhysical(t, m, physicalSpec(t, stage, "L3", "debug"))
+		socket := filepath.Join(node.dir, "gdb.sock")
+		state, err := os.Stat(node.dir)
+		if err != nil || state.Mode().Perm() != 0700 {
+			t.Fatalf("L3 debug socket must be in a private host directory: %v, %v", state, err)
+		}
+		info, err := os.Lstat(socket)
+		if err != nil || info.Mode()&os.ModeSocket == 0 {
+			t.Fatalf("L3 GDB Unix socket unavailable: %v, %v", info, err)
+		}
+		if got := execPhysical(t, node, physicalProbeID("debug-private"), "/bin/sh", "-ec", `
+test ! -e "$1"
+test ! -L "$1"
+matches=$(find /workspace -name gdb.sock -print -quit)
+test -z "$matches"
+`, "probe", socket); got.ExitCode != 0 {
+			t.Fatalf("debug socket accessible to guest or workspace: %+v", got)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		output, err := outputCommand(ctx, "gdb", "--nx", "--quiet", "--batch",
+			"-ex", "set auto-load off", "-ex", "set confirm off", "-ex", "set remotetimeout 3",
+			"-ex", "target remote "+socket, "-ex", "detach")
+		if err != nil || !bytes.Contains(output, []byte("detached")) {
+			t.Fatalf("GDB batch did not attach and detach: %v", err)
+		}
+		if err := node.awaitGuest(ctx); err != nil {
+			t.Fatalf("L3 guest heartbeat after GDB detach: %v", err)
+		}
+		t.Log("host GDB batch attached and detached through the private L3 Unix socket; guest heartbeat resumed")
+	})
+}
+
 func TestPhysical(t *testing.T) {
 	m, stage := requirePhysical(t)
 	t.Run("L1", func(t *testing.T) { exercisePhysicalL1(t, m, stage) })
 	t.Run("L2", func(t *testing.T) { exercisePhysicalL2(t, m, stage) })
+	t.Run("L3", func(t *testing.T) { t.Run("GDB", exercisePhysicalL3GDB) })
 	t.Run("DAX", func(t *testing.T) {
 		daxManager, daxStage := m, stage
 		if image := os.Getenv("SBOX_HARDWARE_DAX_IMAGE"); image != "" {
