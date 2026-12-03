@@ -16,73 +16,92 @@ import (
 	"time"
 )
 
+type restoreTraceKey struct{}
+
+// Qualification supplies a timeline on a separate, untimed restore.
+func restorePhase(ctx context.Context, phase string) {
+	if observe, ok := ctx.Value(restoreTraceKey{}).(func(string)); ok {
+		observe(phase)
+	}
+}
+
 // The saved guest still sees the same PCI devices, MAC and vsock CID. Each
 // local VMM needs its own host sockets and TAP while its predecessor is parked.
-func stageCHV(source, stage, socket, tap string) error {
+func stageCHV(source, stage, socket, tap, ramDir string) (ram string, err error) {
 	if err := os.Mkdir(stage, 0700); err != nil {
-		return err
+		return "", err
 	}
 	entries, err := os.ReadDir(source)
 	if err != nil {
-		return err
+		return "", err
 	}
 	for _, entry := range entries {
 		if !entry.Type().IsRegular() {
-			return fmt.Errorf("unexpected CHV snapshot entry %q", entry.Name())
+			return "", fmt.Errorf("unexpected CHV snapshot entry %q", entry.Name())
 		}
-		if entry.Name() != "config.json" {
+		if entry.Name() != "config.json" && entry.Name() != ramArchive {
 			if err := os.Link(filepath.Join(source, entry.Name()), filepath.Join(stage, entry.Name())); err != nil {
-				return err
+				return "", err
 			}
 		}
 	}
 	raw, err := os.ReadFile(filepath.Join(source, "config.json"))
 	if err != nil {
-		return err
+		return "", err
 	}
 	var config map[string]json.RawMessage
 	if err = json.Unmarshal(raw, &config); err != nil {
-		return err
+		return "", err
 	}
 	var vsock map[string]json.RawMessage
 	if err = json.Unmarshal(config["vsock"], &vsock); err != nil || vsock == nil {
-		return errors.New("missing snapshot vsock configuration")
+		return "", errors.New("missing snapshot vsock configuration")
 	}
 	vsock["socket"], err = json.Marshal(socket)
 	if err != nil {
-		return err
+		return "", err
 	}
 	config["vsock"], err = json.Marshal(vsock)
 	if err != nil {
-		return err
+		return "", err
 	}
 	var nets []map[string]json.RawMessage
 	if netData := config["net"]; len(netData) > 0 {
 		if err = json.Unmarshal(netData, &nets); err != nil {
-			return err
+			return "", err
 		}
 	}
 	if (tap == "" && len(nets) != 0) || (tap != "" && len(nets) != 1) {
-		return errors.New("saved VM network topology differs from current node")
+		return "", errors.New("saved VM network topology differs from current node")
 	}
 	if tap != "" {
 		if len(nets[0]["tap"]) == 0 {
-			return errors.New("saved VM has no managed TAP")
+			return "", errors.New("saved VM has no managed TAP")
 		}
 		nets[0]["tap"], err = json.Marshal(tap)
 		if err != nil {
-			return err
+			return "", err
 		}
 		config["net"], err = json.Marshal(nets)
 		if err != nil {
-			return err
+			return "", err
 		}
 	}
+	ram, err = stageGuestMemory(config, source, ramDir)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, retireRAM(ram))
+			ram = ""
+		}
+	}()
 	raw, err = json.Marshal(config)
 	if err != nil {
-		return err
+		return ram, err
 	}
-	return os.WriteFile(filepath.Join(stage, "config.json"), raw, 0600)
+	return ram, os.WriteFile(filepath.Join(stage, "config.json"), raw, 0600)
 }
 
 // While a replacement is tentative, keep its console and failure signals
@@ -157,6 +176,7 @@ type chvSwitch struct {
 	old, next                                                                  *chvInstance
 	oldTap, nextTap                                                            string
 	tapCreated, switched, detached, parked, activated, fsStarted, scopeCreated bool
+	offline                                                                    bool
 }
 
 func newSwitch(n *Node) *chvSwitch {
@@ -180,6 +200,7 @@ func newSwitch(n *Node) *chvSwitch {
 		s.nextFS.fsGroup = filepath.Join(next.group, "virtiofs")
 	}
 	if l := n.network; l != nil {
+		s.offline = l.policy.Load().(string) == "offline" && !l.attached
 		s.oldTap = l.dev
 		s.nextTap = "aux" + strconv.Itoa(l.slot)
 		if s.nextTap == l.dev {
@@ -190,16 +211,22 @@ func newSwitch(n *Node) *chvSwitch {
 }
 
 func (s *chvSwitch) prepare(ctx context.Context, m *Manager, source, stage string) error {
-	if err := stageCHV(source, stage, s.next.vsock, s.nextTap); err != nil {
+	ram, err := stageCHV(source, stage, s.next.vsock, s.nextTap, s.node.ramDir)
+	if err != nil {
 		return err
 	}
+	s.next.ramFile = ram
 	var cmd *exec.Cmd
 	args := []string{"--api-socket", "path=" + s.next.socket}
 	if l := s.node.network; l != nil {
 		// Only this transition may use the alternate name in this task namespace.
 		// Leave it disconnected from the bridge until the old machine is paused.
 		s.tapCreated = true
-		if err := l.task.in(ctx, "tuntap", "add", "dev", s.nextTap, "mode", "tap"); err != nil {
+		commands := "tuntap add dev " + s.nextTap + " mode tap\n"
+		if s.offline {
+			commands += "link set " + s.nextTap + " up\n"
+		}
+		if err := l.task.batch(ctx, l.task.ns, commands); err != nil {
 			return err
 		}
 		args = append([]string{"netns", "exec", l.task.ns, m.cfg.CloudHypervisor}, args...)
@@ -221,7 +248,10 @@ func (s *chvSwitch) prepare(ctx context.Context, m *Manager, source, stage strin
 	if err := waitSocket(ctx, s.next.socket, p.done); err != nil {
 		return err
 	}
-	return chvAPI(ctx, s.next.client, "vm.restore", map[string]any{"source_url": fileURL(stage)})
+	restorePhase(ctx, "replacement VMM listening")
+	err = chvAPI(ctx, s.next.client, "vm.restore", map[string]any{"source_url": fileURL(stage)})
+	restorePhase(ctx, "replacement RAM restored")
+	return err
 }
 
 func (v *virtualMachine) useFS(from *virtualMachine) {
@@ -264,7 +294,10 @@ func (s *chvSwitch) activate(ctx context.Context) error {
 	}
 	// Remount is also a real guest request. It cannot succeed before vsock is
 	// ready. Polling for a separate ping here adds a full round trip.
-	return attachPreparedFS(ctx, s.node.vm, true)
+	restorePhase(ctx, "replacement vCPUs resumed")
+	err := remountFilesystem(ctx, s.node.vm, true)
+	restorePhase(ctx, "workspace remounted")
+	return err
 }
 
 func (s *chvSwitch) stopInstance(ctx context.Context, p *chvInstance) error {
@@ -294,6 +327,14 @@ func (s *chvSwitch) route(ctx context.Context, dev string, enable bool) error {
 	}
 	l.manager.netMu.Lock()
 	defer l.manager.netMu.Unlock()
+	if s.offline {
+		// Both TAPs are permanently unrouted for this transition and were
+		// created up. No kernel policy changes or relay revocation are needed.
+		delete(l.task.links, l.dev)
+		l.dev = dev
+		l.task.links[dev] = l
+		return nil
+	}
 	if l.gateway != nil {
 		l.gateway.reset()
 	}
@@ -362,7 +403,7 @@ func (s *chvSwitch) endCandidate(ctx context.Context) error {
 	if s.scopeCreated {
 		err = errors.Join(err, killGroup(ctx, s.next.group))
 	}
-	return err
+	return errors.Join(err, retireRAM(s.next.ramFile))
 }
 
 func (s *chvSwitch) resumeOld(ctx context.Context) error {
@@ -408,13 +449,18 @@ func (s *chvSwitch) retireOld(ctx context.Context) error {
 	if err := killGroup(ctx, s.old.group); err != nil {
 		return err
 	}
+	if err := retireRAM(s.old.ramFile); err != nil {
+		return err
+	}
 	if err := os.WriteFile(filepath.Join(s.next.group, "memory.max"), []byte("max"), 0); err != nil {
 		return err
 	}
 	if l := s.node.network; l != nil {
-		if err := l.task.in(ctx, "link", "set", s.nextTap, "up"); err != nil {
-			s.node.fail(err)
-			return err
+		if !s.offline {
+			if err := l.task.in(ctx, "link", "set", s.nextTap, "up"); err != nil {
+				s.node.fail(err)
+				return err
+			}
 		}
 		return l.task.removeLink(ctx, s.oldTap)
 	}
@@ -456,10 +502,12 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 			err = errors.Join(err, thaw())
 		}
 	}()
+	restorePhase(ctx, "agent frozen")
 	journal, err := beginRuntimeRestore(nodes[0].spec.Workspace, operation)
 	if err != nil {
 		return err
 	}
+	restorePhase(ctx, "durable journal created")
 	files := &journal.files
 	metadata := filepath.Join(filepath.Dir(source), ".restore-vmm-"+journal.ID)
 	if err = os.Mkdir(metadata, 0700); err != nil {
@@ -481,6 +529,7 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 		var clean error
 		if committed {
 			clean = runParallel(len(switches), func(i int) error { return switches[i].retireOld(recovery) })
+			restorePhase(ctx, "previous VM retired")
 		} else {
 			if thaw == nil {
 				thaw, clean = m.freezeAgent(recovery, task)
@@ -489,7 +538,7 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 				clean = runParallel(len(switches), func(i int) error { return switches[i].endCandidate(recovery) })
 			}
 			if clean == nil {
-				clean = journal.rollback()
+				clean = journal.rollback(recovery)
 			}
 			if clean == nil {
 				clean = runParallel(len(switches), func(i int) error { return switches[i].resumeOld(recovery) })
@@ -504,6 +553,7 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 			err = errors.Join(err, fmt.Errorf("restore cleanup retained %s and %s: %w", files.stage, metadata, clean))
 		} else {
 			err = errors.Join(err, os.RemoveAll(metadata), journal.cleanup())
+			restorePhase(ctx, "journal removed")
 		}
 	}()
 	for _, s := range switches {
@@ -518,6 +568,9 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 			return err
 		}
 		s.scopeCreated = true
+		if err := retireRAM(s.old.ramFile); err != nil {
+			return err
+		}
 		if err := os.WriteFile(filepath.Join(s.next.group, "memory.max"), []byte(strconv.FormatInt(headroom, 10)), 0); err != nil {
 			return err
 		}
@@ -527,7 +580,9 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 	}
 	err = runParallel(1+3*len(nodes), func(i int) error {
 		if i == 0 {
-			return cloneWorkspace(ctx, filepath.Join(source, "workspace"), files.next)
+			e := m.prepareRestoreTree(ctx, task, filepath.Join(source, "workspace"), journal)
+			restorePhase(ctx, "XFS reflink ready")
+			return e
 		}
 		s := switches[(i-1)/3]
 		switch (i - 1) % 3 {
@@ -542,13 +597,31 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 			s.fsStarted = true
 			return m.startFilesystem(ctx, s.nextFS, true)
 		default:
-			return s.park(ctx)
+			e := s.park(ctx)
+			restorePhase(ctx, "previous VM parked")
+			return e
 		}
 	})
 	if err != nil {
 		return err
 	}
-	if err = journal.place(); err != nil {
+	// Paused guests cannot access files or process the ACPI hotplug until
+	// resume. Install the PCI device while XFS swaps and syncs the workspace.
+	// Read-only exports bind the selected src inode only after that swap.
+	if err = runParallel(1+len(nodes), func(i int) error {
+		if i == 0 {
+			e := journal.place(ctx)
+			restorePhase(ctx, "durable workspace placed")
+			return e
+		}
+		s := switches[i-1]
+		if s.node.spec.SourceReadOnly {
+			return nil
+		}
+		e := addFilesystem(ctx, s.nextFS)
+		restorePhase(ctx, "virtiofs PCI device added")
+		return e
+	}); err != nil {
 		return err
 	}
 	if err = runParallel(len(nodes), func(i int) error {
@@ -556,6 +629,9 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 		if s.node.spec.SourceReadOnly {
 			s.fsStarted = true
 			if err := m.startFilesystem(ctx, s.nextFS, true); err != nil {
+				return err
+			}
+			if err := addFilesystem(ctx, s.nextFS); err != nil {
 				return err
 			}
 		}
@@ -586,5 +662,6 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, oper
 		return err
 	}
 	committed = true
+	restorePhase(ctx, "durable commit accepted")
 	return nil
 }

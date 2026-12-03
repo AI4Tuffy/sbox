@@ -99,6 +99,7 @@ func (t *taskNetwork) nft(ctx context.Context, rules string) error {
 // limits on other ports. Each packet validates its complete ingress identity
 // with a single concatenated-set lookup, independent of task size.
 const bridgePolicy = `table bridge sbox {
+ counter mesh_forward { }
  set members_v4 { type ifname . ether_addr . ipv4_addr; }
  set members_arp { type ifname . ether_addr . ipv4_addr . ether_addr; }
  set mesh_ports { type ifname; }
@@ -112,7 +113,7 @@ const bridgePolicy = `table bridge sbox {
   ether type arp iifname . ether saddr . arp saddr ip . arp saddr ether @members_arp accept
  }
  chain forward { type filter hook forward priority -210; policy drop;
-  iifname @mesh_ports oifname @mesh_ports accept
+  iifname @mesh_ports oifname @mesh_ports counter name mesh_forward accept
  }
  chain input { type filter hook input priority -210; policy drop;
   iifname @proxy_ports ether type arp arp daddr ip 10.82.0.1 accept
@@ -265,16 +266,15 @@ func (m *Manager) attachNetwork(ctx context.Context, n *Node) error {
 		}
 	} else {
 		l.hasDev = true
+		if p == "offline" {
+			return t.batch(ctx, t.ns, "tuntap add dev "+l.dev+" mode tap\nlink set "+l.dev+" up\n")
+		}
 		if e := t.in(ctx, "tuntap", "add", "dev", l.dev, "mode", "tap"); e != nil {
 			return e
 		}
 	}
 	if p == "offline" {
-		// Keep the veth or TAP separate from every bridge. Legacy VM guests can
-		// configure their static address at boot while the TAP has no peer network.
-		if n.spec.Level != "L1" {
-			return t.in(ctx, "link", "set", l.dev, "up")
-		}
+		// Leave the offline L1 peer disconnected from every bridge.
 		return nil
 	}
 	if e := l.preparePort(ctx); e != nil {

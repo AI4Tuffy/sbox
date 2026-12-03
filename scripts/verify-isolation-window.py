@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 """Observe a bounded target-limit exercise on a provisioned host without generating load."""
+import argparse
 import os
 import time
 from pathlib import Path
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--reference", action="store_true", help="record a paired window without triggering a target limit")
+args = parser.parse_args()
 
 keys = ("SBOX_OBSERVE_TARGET", "SBOX_OBSERVE_AGENT", "SBOX_OBSERVE_CONTROL")
 if not all(os.environ.get(k) for k in keys):
@@ -15,6 +20,20 @@ def counters(path):
 
 def processes(group):
     return set((group / "cgroup.procs").read_text().split())
+
+def process_rss(pids):
+    fields = {"Name", "VmRSS", "RssAnon", "RssFile"}
+    result = {}
+    for pid in sorted(pids):
+        raw = Path(f"/proc/{pid}/status").read_text()
+        values = {}
+        for line in raw.splitlines():
+            name, _, value = line.partition(":")
+            if name in fields:
+                values[name] = value.strip()
+        result[pid] = values
+    return result
+
 
 def domain(group):
     return int((group / "memory.current").read_text()), counters(group / "cpu.stat")["usage_usec"]
@@ -34,27 +53,41 @@ start = time.monotonic()
 time.sleep(2)
 baseline = [domain(g) for g in groups]
 baseline_types = [counters(g / "memory.stat") for g in groups]
+baseline_rss = [process_rss(pids) for pids in identities]
 seconds = time.monotonic() - start
 base_cpu = [(new[1]-old[1])/seconds/10000 for old,new in zip(initial,baseline)]
 events = limit_events()
-print("MEASURE observing the target resource-limit window for 10 s",flush=True)
+window = "reference window without an induced limit" if args.reference else "target resource-limit window"
+print(f"MEASURE observing the {window} for 10 s", flush=True)
 start = time.monotonic()
-peak = [0.,0.]
+peak = [0., 0.]
+peak_types = baseline_types.copy()
 for _ in range(40):
     time.sleep(.25)
     for i,g in enumerate(groups):
         ram,_ = domain(g)
-        peak[i] = max(peak[i],abs(ram-baseline[i][0])*100/max(1,baseline[i][0]))
         if not identities[i].issubset(processes(g)):
             raise RuntimeError("control or agent process exited")
+        change = abs(ram-baseline[i][0])*100/max(1,baseline[i][0])
+        if change > peak[i]:
+            peak[i] = change
+            peak_types[i] = counters(g / "memory.stat")
 elapsed = time.monotonic()-start
 cpu_change = [abs((domain(g)[1]-baseline[i][1])/elapsed/10000-base_cpu[i]) for i,g in enumerate(groups)]
 latest = limit_events()
 print(f"MEASURE OOM-kill/PID-limit counters {events} -> {latest}; peak RAM changes (%) {peak}; CPU changes (percentage points) {cpu_change}")
-for name, group, initial_types, (initial_bytes, _) in zip(("agent","control"), groups, baseline_types, baseline):
+for index, (name, group, initial_types, (initial_bytes, _)) in enumerate(zip(("agent", "control"), groups, baseline_types, baseline)):
     final_types = counters(group / "memory.stat")
     changes = {k: final_types[k] - initial_types[k] for k in memory_types}
-    print(f"MEASURE {name} baseline={initial_bytes} bytes, window memory.stat deltas={changes}")
+    peak_changes = {k: peak_types[index][k] - initial_types[k] for k in memory_types}
+    print(f"MEASURE {name} baseline={initial_bytes} bytes, memory.stat peak deltas={peak_changes}, final deltas={changes}")
+    print(f"MEASURE {name} process RSS baseline={baseline_rss[index]}, final={process_rss(identities[index])}")
+if args.reference:
+    if latest != events:
+        print("UNAVAILABLE target-limit counters changed during the paired reference")
+        raise SystemExit(2)
+    print("MEASURE paired reference completed; the stressed gate uses its own absolute changes")
+    raise SystemExit(0)
 required_event = os.environ.get("SBOX_OBSERVE_EVENT")
 observed = latest[0] > events[0] if required_event == "oom_kill" else latest != events
 if not observed:

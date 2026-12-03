@@ -7,7 +7,7 @@ export const maxUsdLimit = 1_000_000
 export type Network = (typeof networks)[number]
 export type Engine = (typeof engines)[number]
 export type Level = (typeof levels)[number]
-export type Node = { name: string; level: Level; state: string; pss_bytes?: number | null }
+export type Node = { name: string; level: Level; source_read_only?: boolean; state: string; pss_bytes?: number | null }
 export type TaskConfig = { name: string; engine: Engine; network: Network; budget_usd?: number; token_limit?: number }
 export type Task = TaskConfig & {
   id: string

@@ -26,6 +26,7 @@ type chvInstance struct {
 	group         string
 	diagnostic    *candidateLog
 	socket, vsock string
+	ramFile       string
 	client        *http.Client
 	cmd           *exec.Cmd
 	state         *sandboxProcess
@@ -80,10 +81,20 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 	}
 	n.vm = vm
 	n.diagnostics.onPanic = func() { n.fail(errors.New("guest kernel panicked")) }
-	if err := m.startFilesystem(ctx, vm, false); err != nil {
+	// The filesystem server only needs the prepared workspace and cgroup.
+	// It can enter its private namespaces while the host provisions the TAP.
+	if err := runParallel(2, func(i int) error {
+		if i == 0 {
+			err := m.attachNetwork(ctx, n)
+			n.bootPhase("network ready")
+			return err
+		}
+		err := m.startFilesystem(ctx, vm, false)
+		n.bootPhase("virtiofsd ready")
+		return err
+	}); err != nil {
 		return err
 	}
-	n.bootPhase("virtiofsd ready")
 	c := m.cfg
 	for _, path := range []string{c.BaseImage, c.RuntimesImage, c.Kernel, c.L3Kernel, n.spec.Kernel} {
 		if strings.ContainsAny(path, ",\n\r") {
@@ -104,11 +115,15 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 	var cmd *exec.Cmd
 	if n.spec.Level == "L2" {
 		vhost := filepath.Join(n.dir, "vsock.sock")
+		ram, err := m.prepareRAM(ctx, n)
+		if err != nil {
+			return err
+		}
 		vm.client = chvClient(vm.socket)
-		vm.current.Store(&chvInstance{group: primaryGroup, socket: vm.socket, vsock: vhost, client: vm.client})
+		vm.current.Store(&chvInstance{group: primaryGroup, socket: vm.socket, vsock: vhost, client: vm.client, ramFile: ram})
 		n.transport = func(ctx context.Context) (net.Conn, error) { return dialCHV(vm.current.Load().vsock)(ctx) }
 		args := []string{"--api-socket", "path=" + vm.socket, "--kernel", c.Kernel, "--cmdline", cmdline,
-			"--cpus", "boot=1", "--memory", "size=128M,shared=on,thp=off", "--serial", "tty", "--console", "off",
+			"--cpus", "boot=1", "--memory", "size=0,shared=on,thp=off", "--memory-zone", "id=" + ramZone + ",size=128M,shared=on,file=" + ram, "--serial", "tty", "--console", "off",
 			"--pmem", "file=" + c.BaseImage + ",discard_writes=on,id=base", "--vsock", fmt.Sprintf("cid=%d,socket=%s", cid, vhost),
 			"--fs", "tag=workspace,id=workspace,socket=" + vm.fsSocket + ",num_queues=1,queue_size=128"}
 		if c.RuntimesImage != "" {

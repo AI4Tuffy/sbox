@@ -243,6 +243,7 @@ type Node struct {
 	network        *link
 	spec           NodeSpec
 	dir, id, group string
+	ramDir         string
 	stateMu        sync.Mutex
 	transition     sync.RWMutex
 	processes      map[*exec.Cmd]*sandboxProcess
@@ -384,12 +385,10 @@ func (m *Manager) Start(ctx context.Context, spec NodeSpec) (*Node, error) {
 		err = n.initVMMemoryDomain()
 	}
 	if err == nil {
-		err = m.attachNetwork(boot, n)
-		n.bootPhase("network ready")
-	}
-	if err == nil {
 		if spec.Level == "L1" {
-			err = m.startOCI(n)
+			if err = m.attachNetwork(boot, n); err == nil {
+				err = m.startOCI(n)
+			}
 		} else {
 			err = m.startVM(boot, n)
 		}
@@ -589,6 +588,11 @@ func (n *Node) Stop(ctx context.Context) error {
 	}
 	if n.network != nil {
 		if err := n.network.close(ctx, n.spec.TaskID); err != nil {
+			return err
+		}
+	}
+	if n.ramDir != "" {
+		if err := os.RemoveAll(n.ramDir); err != nil {
 			return err
 		}
 	}

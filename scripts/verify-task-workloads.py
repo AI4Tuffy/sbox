@@ -25,9 +25,12 @@ import time
 import urllib.error
 import urllib.request
 
+from workload_cpu import capacity
+
 repo = Path(__file__).resolve().parents[1]
 PAIR_COUNT = 32
 QUALIFICATION_PORT = "5001"
+ISOLATION_WARMUP_SECONDS = 30
 
 
 def identity(*parts):
@@ -79,10 +82,12 @@ def finish_traffic(processes):
 
 
 def aggregate_load(api, prompt, execute, env, base):
-    iperf = shutil.which("iperf")
+    iperf = shutil.which(os.environ.get("SBOX_QUALIFY_IPERF", "iperf"))
     if not iperf:
         print("UNAVAILABLE install iperf 2 for the isolated task workload", flush=True)
         return 2
+    version = subprocess.run([iperf, "--version"], capture_output=True, text=True, timeout=5)
+    print((version.stdout + version.stderr).strip(), flush=True)
     help_result = subprocess.run([iperf, "--help"], capture_output=True, text=True, timeout=5)
     options = set(re.findall(r"(?<![\w-])--[\w-]+", help_result.stdout + help_result.stderr))
     batching = {"--sendmmsg", "--recvmmsg"} <= options
@@ -113,7 +118,8 @@ def aggregate_load(api, prompt, execute, env, base):
             processes.append(process)
             return process
 
-        with tempfile.TemporaryFile(mode="w+t") as log, concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        parallel = min(len(names), math.ceil(capacity(targets)))
+        with tempfile.TemporaryFile(mode="w+t") as log, concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as pool:
             for name in receivers:
                 _, address = endpoints[name]
                 launch(name, log, "-s", "-u", "-B", address, "-p", QUALIFICATION_PORT, *receiver_batch)
@@ -127,17 +133,18 @@ def aggregate_load(api, prompt, execute, env, base):
                 _, destination = endpoints[receiver]
                 clients.append(launch(sender, log, "-u", "-c", destination, "-B", source, "-p", QUALIFICATION_PORT,
                                       "-l", "64", "-b", "24000pps", "-t", "17", *sender_batch))
-            busy = pool.submit(execute, ["timeout", "16", "sha256sum", "/dev/zero"], 20, senders[0], task)
+            busy = [pool.submit(execute, ["timeout", "16", "sha256sum", "/dev/zero"], 20, name, task)
+                    for name in names[:parallel]]
             time.sleep(1)
             if any(process.poll() is not None for process in processes):
                 log.seek(0)
                 raise RuntimeError("one or more isolated UDP flows failed to start: " + log.read(8192))
             result = subprocess.run([sys.executable, repo / "scripts/verify-loaded-api.py"], timeout=20,
-                                    env=dict(env, SBOX_URL=base, SBOX_LOAD_CGROUP=str(targets / identity(task, senders[0], "L1")),
+                                    env=dict(env, SBOX_URL=base, SBOX_LOAD_CGROUP=str(targets), SBOX_LOAD_NETNS=identity(task, "network"),
                                              SBOX_LOAD_RECEIVERS=json.dumps([endpoints[name][0] for name in receivers])))
             if any(client.poll() is not None for client in clients):
                 raise RuntimeError("an isolated traffic producer exited before the measurement ended")
-            if busy.result(timeout=10)["exit_code"] != 124:
+            if any(worker.result(timeout=12)["exit_code"] != 124 for worker in busy):
                 raise RuntimeError("bounded CPU benchmark did not run to timeout")
             return result.returncode
     finally:
@@ -169,24 +176,37 @@ class Model(http.server.BaseHTTPRequestHandler):
             self.connection.recv(1)
 
 
-def exercise(data, runtime, model, gate):
+def exercise(data, runtime, model, gate, trace_go_gc):
     token = secrets.token_hex(32)
     env = dict(os.environ, SBOX_RUNTIME_STATE=str(runtime / "run"), SBOX_ADMIN_TOKEN=token,
                SBOX_QUOTA_REGISTRY=str(data / "quota"), SBOX_MODEL_ORIGIN=f"https://127.0.0.1:{model.server_port}",
                SBOX_MODEL_KEY="local-fixture", SBOX_MODEL="qualification", SBOX_MODEL_API="openai-completions",
                SBOX_MODEL_INPUT_LIMIT="32768", SSL_CERT_FILE=str(runtime / "cert.pem"),
                SBOX_INPUT_NUSD="0", SBOX_CACHED_NUSD="0", SBOX_CACHE_WRITE_NUSD="0", SBOX_OUTPUT_NUSD="0")
+    if trace_go_gc:
+        env["GODEBUG"] = ",".join(filter(None, (env.get("GODEBUG"), "gctrace=1")))
     unit = "sbox-qual-" + secrets.token_hex(5) + ".scope"
     control_slice = os.environ.get("SBOX_QUALIFY_CONTROL_SLICE", "sbox-control.slice")
     daemon = subprocess.Popen(["systemd-run", "--scope", "--quiet", f"--slice={control_slice}", "--unit", unit,
                                repo / "bin/sboxd", "-listen", "127.0.0.1:0", "-data", data],
                               env=env, stderr=subprocess.PIPE, text=True, umask=0o077)
+    diagnostics = None
     try:
-        first = daemon.stderr.readline()
-        base = re.search(r"workbench (http://127\.0\.0\.1:\d+)", first)
-        if not base:
-            raise RuntimeError("qualification daemon startup: " + first)
-        base = base[1]
+        for line in daemon.stderr:
+            print(line, end="", file=sys.stderr, flush=True)
+            found = re.search(r"workbench (http://127\.0\.0\.1:\d+)", line)
+            if found:
+                base = found[1]
+                break
+        else:
+            raise RuntimeError(f"qualification daemon exited before listening (status {daemon.poll()})")
+
+        def report_diagnostics():
+            for line in daemon.stderr:
+                print(line, end="", file=sys.stderr, flush=True)
+
+        diagnostics = threading.Thread(target=report_diagnostics, daemon=True)
+        diagnostics.start()
 
         def api(route, body=None, method=None, timeout=30):
             req = urllib.request.Request(base + "/api/v1/tasks" + route, headers={
@@ -286,8 +306,13 @@ def exercise(data, runtime, model, gate):
             control = subprocess.check_output(["systemctl", "show", unit, "-p", "ControlGroup", "--value"], text=True).strip()
             observer_env = dict(env, SBOX_OBSERVE_TARGET=str(group), SBOX_OBSERVE_AGENT=str(agent),
                                 SBOX_OBSERVE_CONTROL="/sys/fs/cgroup" + control)
+            observer_args = [sys.executable, repo / "scripts/verify-isolation-window.py"]
+            print(f"MEASURE warming the live Pi and daemon for {ISOLATION_WARMUP_SECONDS} s before isolation windows", flush=True)
+            time.sleep(ISOLATION_WARMUP_SECONDS)
             if gate in {"all", "pid-limit"}:
-                with subprocess.Popen([sys.executable, repo / "scripts/verify-isolation-window.py"], env=observer_env,
+                reference = subprocess.run([*observer_args, "--reference"], env=observer_env, timeout=18)
+                status.append(reference.returncode)
+                with subprocess.Popen(observer_args, env=observer_env,
                                       stdout=subprocess.PIPE, text=True) as observer:
                     ready = observer.stdout.readline()
                     if "observing" not in ready:
@@ -305,7 +330,9 @@ def exercise(data, runtime, model, gate):
             if gate in {"all", "oom-recovery"}:
                 # The supervisor removes a dead node's cgroup. Its parent retains the OOM counter.
                 observer_env.update(SBOX_OBSERVE_TARGET=str(group.parent), SBOX_OBSERVE_EVENT="oom_kill")
-                with subprocess.Popen([sys.executable, repo / "scripts/verify-isolation-window.py"], env=observer_env,
+                reference = subprocess.run([*observer_args, "--reference"], env=observer_env, timeout=18)
+                status.append(reference.returncode)
+                with subprocess.Popen(observer_args, env=observer_env,
                                       stdout=subprocess.PIPE, text=True) as observer:
                     ready = observer.stdout.readline()
                     if "observing" not in ready:
@@ -339,6 +366,8 @@ def exercise(data, runtime, model, gate):
     finally:
         subprocess.run(["systemctl", "stop", unit], stdout=subprocess.DEVNULL, check=False)
         daemon.wait(timeout=25)
+        if diagnostics is not None:
+            diagnostics.join(timeout=2)
         for record in (data / "quota").glob("[0-9]*"):
             allocation = json.loads(record.read_text())
             if not record.name.isdecimal() or not Path(allocation["Path"]).is_relative_to(data / "tasks"):
@@ -350,6 +379,7 @@ def exercise(data, runtime, model, gate):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gate", choices=("all", "interrupt", "pid-limit", "oom-recovery", "loaded-api"), default="all")
+    parser.add_argument("--trace-go-gc", action="store_true", help="emit diagnostic Go GC timing for the hosted daemon")
     args = parser.parse_args()
     hardware = os.environ.get("SBOX_HARDWARE_DIR")
     if os.geteuid() or not hardware or os.environ.get("SBOX_NETWORK_ENABLED") != "1":
@@ -369,7 +399,7 @@ def main():
             server.complete_turn = False
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
-                return exercise(Path(d), runtime, server, args.gate)
+                return exercise(Path(d), runtime, server, args.gate, args.trace_go_gc)
             finally:
                 server.shutdown()
 

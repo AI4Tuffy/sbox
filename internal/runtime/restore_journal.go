@@ -17,14 +17,17 @@ import (
 const (
 	restorePreparing  = "preparing"
 	restoreMovingOld  = "moving_original"
+	restoreProjects   = "switching_projects"
 	restoreInstalling = "installing"
 	restoreAccepted   = "committed"
 )
 
 type restoreRecord struct {
-	ID      string `json:"id"`
-	Phase   string `json:"phase"`
-	Managed bool   `json:"managed,omitempty"`
+	ID              string `json:"id"`
+	Phase           string `json:"phase"`
+	Managed         bool   `json:"managed,omitempty"`
+	OriginalProject uint32 `json:"original_project,omitempty"`
+	TargetProject   uint32 `json:"target_project,omitempty"`
 }
 
 type restoreJournal struct {
@@ -101,8 +104,16 @@ func beginRuntimeRestore(workspace, id string) (*restoreJournal, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := inheritRestoreProject(workspace, j.files.stage); err != nil {
+	stage, err := openDirectory(j.files.stage)
+	if err != nil {
 		return nil, errors.Join(err, j.cleanup())
+	}
+	attrs, err := xfsAttrs(stage)
+	if err = errors.Join(err, stage.Close()); err != nil {
+		return nil, errors.Join(err, j.cleanup())
+	}
+	if attrs.Project != 0 || attrs.Flags&projectInherit != 0 {
+		return nil, errors.Join(errors.New("restore staging requires a neutral XFS project outside the workspace"), j.cleanup())
 	}
 	return j, nil
 }
@@ -124,21 +135,35 @@ func inheritRestoreProject(workspace, stage string) error {
 		return err
 	}
 	defer dir.Close()
-	staging, err := xfsAttrs(dir)
+	return setRestoreProject(dir, attrs.Project)
+}
+
+func setRestoreProject(file *os.File, project uint32) error {
+	staging, err := xfsAttrs(file)
 	if err != nil {
 		return err
 	}
-	staging.Project = attrs.Project
-	staging.Flags |= projectInherit
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	flags := staging.Flags
+	if info.IsDir() {
+		flags |= projectInherit
+	}
+	if staging.Project == project && staging.Flags == flags {
+		return nil
+	}
+	staging.Project, staging.Flags = project, flags
 	const xfsSetXAttr = 0x401c5820
-	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, dir.Fd(), xfsSetXAttr, uintptr(unsafe.Pointer(&staging))); errno != 0 {
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, file.Fd(), xfsSetXAttr, uintptr(unsafe.Pointer(&staging))); errno != 0 {
 		return errno
 	}
-	current, err := xfsAttrs(dir)
-	if err != nil || current.Project != attrs.Project || current.Flags&projectInherit == 0 {
-		return errors.Join(err, errors.New("workspace restore staging lacks project inheritance"))
+	current, err := xfsAttrs(file)
+	if err != nil || current.Project != project || (info.IsDir() && current.Flags&projectInherit == 0) {
+		return errors.Join(err, errors.New("restore inode did not acquire the selected project"))
 	}
-	return nil
+	return file.Sync()
 }
 
 func (j *restoreJournal) advance(phase string) error {
@@ -182,7 +207,7 @@ func syncDirectories(paths ...string) error {
 	return nil
 }
 
-func (j *restoreJournal) place() error {
+func (j *restoreJournal) place(ctx context.Context) error {
 	w := &j.files
 	if err := os.Mkdir(w.old, 0700); err != nil {
 		return err
@@ -199,6 +224,14 @@ func (j *restoreJournal) place() error {
 	if err := syncDirectories(w.workspace, w.old); err != nil {
 		return err
 	}
+	if j.TargetProject != 0 {
+		if err := j.advance(restoreProjects); err != nil {
+			return err
+		}
+		if err := j.applyWorkspaceProject(ctx, j.TargetProject); err != nil {
+			return err
+		}
+	}
 	if err := j.advance(restoreInstalling); err != nil {
 		return err
 	}
@@ -208,7 +241,7 @@ func (j *restoreJournal) place() error {
 	return syncDirectories(w.workspace, w.next)
 }
 
-func (j *restoreJournal) rollback() error {
+func (j *restoreJournal) rollback(ctx context.Context) error {
 	w := &j.files
 	if j.Phase == restoreInstalling {
 		// Once installation began, every live entry is from the candidate.
@@ -218,6 +251,23 @@ func (j *restoreJournal) rollback() error {
 			return err
 		}
 		if err := syncDirectories(w.workspace, w.next); err != nil {
+			return err
+		}
+		phase := restoreMovingOld
+		if j.TargetProject != 0 {
+			phase = restoreProjects
+		}
+		if err := j.advance(phase); err != nil {
+			return err
+		}
+	}
+	if j.Phase == restoreProjects {
+		if j.Managed {
+			if err := j.finishPi(false); err != nil {
+				return err
+			}
+		}
+		if err := j.applyWorkspaceProject(ctx, j.OriginalProject); err != nil {
 			return err
 		}
 		if err := j.advance(restoreMovingOld); err != nil {
@@ -303,11 +353,20 @@ func loadRestoreJournal(workspace string) (*restoreJournal, error) {
 		return nil, errors.New("invalid persisted restore operation identifier")
 	}
 	switch record.Phase {
-	case restorePreparing, restoreMovingOld, restoreInstalling, restoreAccepted:
+	case restorePreparing, restoreMovingOld, restoreProjects, restoreInstalling, restoreAccepted:
 	default:
 		return nil, fmt.Errorf("invalid persisted restore phase %q", record.Phase)
 	}
-	return &restoreJournal{path: path, files: restoreFilePaths(workspace, record.ID), restoreRecord: record}, nil
+	if (record.OriginalProject == 0) != (record.TargetProject == 0) ||
+		(record.OriginalProject != 0 && record.OriginalProject == record.TargetProject) ||
+		(record.Phase == restoreProjects && record.TargetProject == 0) {
+		return nil, errors.New("invalid persisted restore project pair")
+	}
+	files := restoreFilePaths(workspace, record.ID)
+	if record.TargetProject != 0 {
+		files.next = filepath.Join(files.stage, "candidate")
+	}
+	return &restoreJournal{path: path, files: files, restoreRecord: record}, nil
 }
 
 func (j *restoreJournal) finishPi(committed bool) error {
@@ -393,6 +452,10 @@ func recoverWorkspaceRestores(ctx context.Context, data string, committed func(t
 		if !entry.IsDir() || !validID(entry.Name()) {
 			continue
 		}
+		// Every stale VMM has been reaped before opening task storage.
+		if err := os.RemoveAll(filepath.Join(tasks, entry.Name(), ".sbox-live-ram")); err != nil {
+			return err
+		}
 		workspace := filepath.Join(tasks, entry.Name(), "workspace")
 		j, err := loadRestoreJournal(workspace)
 		if errors.Is(err, os.ErrNotExist) {
@@ -404,14 +467,14 @@ func recoverWorkspaceRestores(ctx context.Context, data string, committed func(t
 		if err != nil {
 			return fmt.Errorf("read restore journal for %s: %w", entry.Name(), err)
 		}
-		if err := j.recover(entry.Name(), committed); err != nil {
+		if err := j.recover(ctx, entry.Name(), committed); err != nil {
 			return fmt.Errorf("recover workspace restore for %s: %w", entry.Name(), err)
 		}
 	}
 	return nil
 }
 
-func (j *restoreJournal) recover(task string, committed func(task, operation string) (bool, error)) error {
+func (j *restoreJournal) recover(ctx context.Context, task string, committed func(task, operation string) (bool, error)) error {
 	if err := requireSnapshotEntry(j.files.workspace, os.ModeDir); err != nil {
 		return err
 	}
@@ -433,7 +496,7 @@ func (j *restoreJournal) recover(task string, committed func(task, operation str
 		}
 	}
 	if !keep {
-		if err := j.rollback(); err != nil {
+		if err := j.rollback(ctx); err != nil {
 			return err
 		}
 	}

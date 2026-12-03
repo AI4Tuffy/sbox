@@ -319,8 +319,22 @@ run_hosted_gate() {
     esac
 }
 
+prepare_iperf() {
+    local work=$1 source="$1/iperf-2.2.2"
+    verified_download 'https://downloads.sourceforge.net/project/iperf2/iperf-2.2.2.tar.gz' \
+        "$work/iperf.tar.gz" 4008e1dc7cdeb68605747e11e954a5b25f4646ab6d71207d979acec5de7d385a || return 1
+    tar -xzf "$work/iperf.tar.gz" -C "$work" || return 1
+    (cd -- "$source" && ./configure --disable-dependency-tracking && make -j"$(nproc)") || return 1
+    install -m 0755 "$source/src/iperf" "$work/bin/iperf" || return 1
+    "$work/bin/iperf" --version || return 1
+    local help
+    help=$("$work/bin/iperf" --help 2>&1) || return 1
+    [[ $help == *--sendmmsg* && $help == *--recvmmsg* ]] || return 1
+    rm -rf -- "$source" "$work/iperf.tar.gz"
+}
+
 run_workloads() {
-    local label
+    local label traffic_tool=iperf
     if ! make build |& tee "$evidence/sboxd-build.log"; then
         record_status 'Hosted sboxd build' FAIL
         failed=true
@@ -346,8 +360,15 @@ run_workloads() {
             record_status "$label" 'UNAVAILABLE (Pi Agent image provisioning failed)'
             unavailable=true
         else
+            if [[ $label == loaded-api ]]; then
+                if prepare_iperf "$stage" |& tee "$evidence/iperf-build.log"; then
+                    traffic_tool="$stage/bin/iperf"
+                else
+                    printf 'Using distribution iperf2 after the pinned mmsg build was unavailable\n'
+                fi
+            fi
             run_hosted_gate "$label" sudo -n env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 \
-                "${runtime[@]}" "SBOX_QUALIFY_CONTROL_SLICE=$agent_slice" \
+                "${runtime[@]}" "SBOX_QUALIFY_CONTROL_SLICE=$agent_slice" "SBOX_QUALIFY_IPERF=$traffic_tool" \
                 timeout --signal=INT --kill-after=30s 8m python3 "$repo/scripts/verify-task-workloads.py" --gate "$label"
         fi
     done
@@ -454,9 +475,10 @@ full() {
     sudo -n rm -f -- "$mounts/data/ref-source" "$mounts/data/ref-copy"
     sudo -n xfs_info "$mounts/data"
     findmnt -n -o SOURCE,FSTYPE,OPTIONS -T "$mounts/data"
-    cpus=$(python3 -c 'import os; print(*sorted(os.sched_getaffinity(0))[:2])')
+    cpus=$(python3 -c 'import os; print(*sorted(os.sched_getaffinity(0)))')
     if [[ $cpus != *' '* ]]; then printf 'UNAVAILABLE two eligible cores are required\n' >&2; exit 2; fi
-    make_slice "$agent_slice" "${cpus% *}"
+    printf 'Hosted CPU assignments: control=%s, compute=%s\n' "${cpus%% *}" "${cpus#* }"
+    make_slice "$agent_slice" "${cpus%% *}"
     make_slice "$target_slice" "${cpus#* }"
     runtime=("SBOX_HARDWARE_DIR=$mounts/data" "SBOX_ROOTFS=$mounts/root" "SBOX_AGENT_ROOTFS=$mounts/agent"
         "SBOX_GUEST=$guest" "SBOX_SBX=$sbx" "SBOX_BASE_IMAGE=$stage/base.erofs"
@@ -489,7 +511,7 @@ full() {
         record_status VM 'UNAVAILABLE (KVM_CREATE_VM failed in the preflight)'
         unavailable=true
     fi
-    run_suite L1 '^(TestPhysical|TestPhysicalNetworkBoundaries|TestPhysicalInodeQuota|TestPhysicalCredentialCanary)$/^L1$'
+    run_suite L1 '^(TestPhysical|TestPhysicalNetworkBoundaries|TestPhysicalInodeQuota|TestPhysicalRestoreQuotaAccounting|TestPhysicalCredentialCanary)$/^L1$'
     run_workloads
     if [[ $failed == true ]]; then terminal_ret=1; elif [[ $unavailable == true ]]; then terminal_ret=2; fi
     exit "$terminal_ret"
