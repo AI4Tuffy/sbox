@@ -116,7 +116,15 @@ func (c *Core) HTTP(assets fs.FS) http.Handler {
 		http.SetCookie(w, &http.Cookie{Name: "sbox_session", Path: "/api/v1", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 		w.WriteHeader(204)
 	})
-	mux.HandleFunc("GET /api/v1/capabilities", func(w http.ResponseWriter, r *http.Request) { jsonOut(w, 200, c.Runtime.Capabilities()) })
+	usdBudgets := "configured"
+	if c.Proxy.Tariff.Unpriced() {
+		usdBudgets = "unpriced"
+	}
+	mux.HandleFunc("GET /api/v1/capabilities", func(w http.ResponseWriter, r *http.Request) {
+		capabilities := c.Runtime.Capabilities()
+		capabilities["usd_budget"] = usdBudgets
+		jsonOut(w, 200, capabilities)
+	})
 	mux.HandleFunc("GET /api/v1/tasks", func(w http.ResponseWriter, r *http.Request) {
 		payload, e := c.Store.TaskIndexJSON()
 		if e != nil {
@@ -124,6 +132,7 @@ func (c *Core) HTTP(assets fs.FS) http.Handler {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Sbox-USD-Budget", usdBudgets)
 		w.Write(payload)
 	})
 	mux.HandleFunc("POST /api/v1/tasks", func(w http.ResponseWriter, r *http.Request) {
@@ -255,7 +264,14 @@ func (c *Core) task(w http.ResponseWriter, r *http.Request) {
 			fail(w, err)
 			return
 		}
-		page, err := paginateTimeline(filepath.Join(filepath.Dir(c.workspace(id)), "agent-sessions"), r.URL.Query().Get("file"), offset)
+		workspace := c.workspace(id)
+		unlock, err := c.readWorkspace(id, workspace)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		page, err := paginateTimeline(filepath.Join(filepath.Dir(workspace), "agent-sessions"), r.URL.Query().Get("file"), offset)
+		unlock()
 		if err != nil {
 			fail(w, err)
 			return
@@ -331,6 +347,18 @@ func integer(r *http.Request, key string, def, minVal, maxVal int64) (int64, err
 	}
 	return n, nil
 }
+func (c *Core) readWorkspace(id, path string) (func(), error) {
+	b := c.box(id)
+	if !b.workspace.TryRLock() {
+		return nil, conflict("workspace restore in progress")
+	}
+	if err := rt.CheckRestoreResolved(path); err != nil {
+		b.workspace.RUnlock()
+		return nil, conflict(err.Error())
+	}
+	return b.workspace.RUnlock, nil
+}
+
 func (c *Core) read(w http.ResponseWriter, r *http.Request, id, name string) error {
 	if !fs.ValidPath(name) || name == "." {
 		return invalid("invalid artifact path")
@@ -343,12 +371,20 @@ func (c *Core) read(w http.ResponseWriter, r *http.Request, id, name string) err
 	if e != nil {
 		return e
 	}
-	root, e := os.OpenRoot(c.workspace(id))
+	workspace := c.workspace(id)
+	unlock, e := c.readWorkspace(id, workspace)
 	if e != nil {
 		return e
 	}
-	defer root.Close()
-	f, e := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	f, e := func() (*os.File, error) {
+		defer unlock()
+		root, err := os.OpenRoot(workspace)
+		if err != nil {
+			return nil, err
+		}
+		defer root.Close()
+		return root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	}()
 	if e != nil {
 		return fmt.Errorf("%w: unavailable file", fs.ErrNotExist)
 	}

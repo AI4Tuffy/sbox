@@ -132,7 +132,7 @@ def aggregate_load(api, prompt, execute, env, base):
             if any(process.poll() is not None for process in processes):
                 log.seek(0)
                 raise RuntimeError("one or more isolated UDP flows failed to start: " + log.read(8192))
-            result = subprocess.run([repo / "scripts/verify-loaded-api.py"], timeout=20,
+            result = subprocess.run([sys.executable, repo / "scripts/verify-loaded-api.py"], timeout=20,
                                     env=dict(env, SBOX_URL=base, SBOX_LOAD_CGROUP=str(targets / identity(task, senders[0], "L1")),
                                              SBOX_LOAD_RECEIVERS=json.dumps([endpoints[name][0] for name in receivers])))
             if any(client.poll() is not None for client in clients):
@@ -287,7 +287,7 @@ def exercise(data, runtime, model, gate):
             observer_env = dict(env, SBOX_OBSERVE_TARGET=str(group), SBOX_OBSERVE_AGENT=str(agent),
                                 SBOX_OBSERVE_CONTROL="/sys/fs/cgroup" + control)
             if gate in {"all", "pid-limit"}:
-                with subprocess.Popen([repo / "scripts/verify-isolation-window.py"], env=observer_env,
+                with subprocess.Popen([sys.executable, repo / "scripts/verify-isolation-window.py"], env=observer_env,
                                       stdout=subprocess.PIPE, text=True) as observer:
                     ready = observer.stdout.readline()
                     if "observing" not in ready:
@@ -305,7 +305,7 @@ def exercise(data, runtime, model, gate):
             if gate in {"all", "oom-recovery"}:
                 # The supervisor removes a dead node's cgroup. Its parent retains the OOM counter.
                 observer_env.update(SBOX_OBSERVE_TARGET=str(group.parent), SBOX_OBSERVE_EVENT="oom_kill")
-                with subprocess.Popen([repo / "scripts/verify-isolation-window.py"], env=observer_env,
+                with subprocess.Popen([sys.executable, repo / "scripts/verify-isolation-window.py"], env=observer_env,
                                       stdout=subprocess.PIPE, text=True) as observer:
                     ready = observer.stdout.readline()
                     if "observing" not in ready:

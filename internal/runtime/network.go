@@ -165,6 +165,25 @@ func (t *taskNetwork) rules() string {
 	return b.String()
 }
 
+func (t *taskNetwork) allocateSlot(preferred int) (int, error) {
+	var occupied [255]bool
+	for _, l := range t.links {
+		occupied[l.slot] = true
+	}
+	if preferred != 0 {
+		if preferred < 2 || preferred >= len(occupied) || occupied[preferred] {
+			return 0, errors.New("task network slot unavailable")
+		}
+		return preferred, nil
+	}
+	for slot := 2; slot < len(occupied); slot++ {
+		if !occupied[slot] {
+			return slot, nil
+		}
+	}
+	return 0, errors.New("task subnet full")
+}
+
 func (m *Manager) attachNetwork(ctx context.Context, n *Node) error {
 	if os.Getenv("SBOX_NETWORK_ENABLED") != "1" {
 		if n.spec.Network == "offline" || n.spec.Network == "" {
@@ -212,16 +231,9 @@ func (m *Manager) attachNetwork(ctx context.Context, n *Node) error {
 		t = &taskNetwork{ns: taskNS, group: group, links: map[string]*link{}}
 		m.networks[n.spec.TaskID] = t
 	}
-	used := map[int]bool{}
-	for _, l := range t.links {
-		used[l.slot] = true
-	}
-	slot := 2
-	for used[slot] {
-		slot++
-	}
-	if slot >= 255 {
-		return errors.New("task subnet full")
+	slot, err := t.allocateSlot(n.spec.NetworkSlot)
+	if err != nil {
+		return err
 	}
 	l := &link{manager: m, task: t, dev: fmt.Sprintf("port%d", slot), slot: slot, addr: fmt.Sprintf("10.82.0.%d", slot), mac: fmt.Sprintf("02:82:00:00:00:%02x", slot)}
 	p := n.spec.Network

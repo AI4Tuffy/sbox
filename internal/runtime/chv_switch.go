@@ -105,10 +105,10 @@ func (d *candidateLog) Write(p []byte) (int, error) {
 func (d *candidateLog) check(activate bool) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	for _, line := range d.pending.list() {
-		if strings.Contains(line, "Kernel panic - not syncing") {
-			return errors.New("candidate guest kernel panic")
-		}
+	// pending is private to this writer under d.mu. Keep panic state even
+	// when the last 200 console lines have already rolled past the signal.
+	if d.pending.panicked || strings.Contains(string(d.pending.pending), "Kernel panic - not syncing") {
+		return errors.New("candidate guest kernel panic")
 	}
 	if activate {
 		d.active = true
@@ -439,7 +439,7 @@ func runParallel(count int, op func(int) error) error {
 // Keep the original live VMM and RAM paused until the durable session commit.
 // Preparing a target reads only immutable snapshot files and can overlap the
 // old guest's unmount. All candidates are stopped before the old tree returns.
-func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source string, commit func() error) (err error) {
+func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source, operation string, commit func() error) (err error) {
 	task := nodes[0].spec.TaskID
 	committed := false
 	defer func() {
@@ -456,16 +456,15 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source strin
 			err = errors.Join(err, thaw())
 		}
 	}()
-	workspace := nodes[0].spec.Workspace
-	stage, err := os.MkdirTemp(workspace, ".restore-")
+	journal, err := beginRuntimeRestore(nodes[0].spec.Workspace, operation)
 	if err != nil {
 		return err
 	}
-	metadata, err := os.MkdirTemp(filepath.Dir(source), ".restore-vmm-")
-	if err != nil {
-		return errors.Join(err, os.Remove(stage))
+	files := &journal.files
+	metadata := filepath.Join(filepath.Dir(source), ".restore-vmm-"+journal.ID)
+	if err = os.Mkdir(metadata, 0700); err != nil {
+		return errors.Join(err, journal.cleanup())
 	}
-	files := restoreWorkspace{workspace: workspace, stage: stage, old: filepath.Join(stage, "old"), next: filepath.Join(stage, "next")}
 	switches := make([]*chvSwitch, len(nodes))
 	for i, n := range nodes {
 		switches[i] = newSwitch(n)
@@ -473,6 +472,12 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source strin
 	defer func() {
 		recovery, end := context.WithTimeout(context.Background(), 10*time.Second)
 		defer end()
+		if !committed && (errors.Is(err, ErrRestoreCommitUnknown) || journal.Phase == restoreAccepted) {
+			for _, n := range nodes {
+				n.fail(err)
+			}
+			return
+		}
 		var clean error
 		if committed {
 			clean = runParallel(len(switches), func(i int) error { return switches[i].retireOld(recovery) })
@@ -484,7 +489,7 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source strin
 				clean = runParallel(len(switches), func(i int) error { return switches[i].endCandidate(recovery) })
 			}
 			if clean == nil {
-				clean = files.rollback()
+				clean = journal.rollback()
 			}
 			if clean == nil {
 				clean = runParallel(len(switches), func(i int) error { return switches[i].resumeOld(recovery) })
@@ -496,14 +501,11 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source strin
 					n.fail(clean)
 				}
 			}
-			err = errors.Join(err, fmt.Errorf("restore cleanup retained %s and %s: %w", stage, metadata, clean))
+			err = errors.Join(err, fmt.Errorf("restore cleanup retained %s and %s: %w", files.stage, metadata, clean))
 		} else {
-			err = errors.Join(err, os.RemoveAll(stage), os.RemoveAll(metadata))
+			err = errors.Join(err, os.RemoveAll(metadata), journal.cleanup())
 		}
 	}()
-	if err = os.Mkdir(files.old, 0700); err != nil {
-		return err
-	}
 	for _, s := range switches {
 		headroom, e := restoreHeadroom(s.node)
 		if e != nil {
@@ -546,7 +548,7 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source strin
 	if err != nil {
 		return err
 	}
-	if err = files.place(); err != nil {
+	if err = journal.place(); err != nil {
 		return err
 	}
 	if err = runParallel(len(nodes), func(i int) error {
@@ -579,6 +581,9 @@ func (m *Manager) restoreParked(ctx context.Context, nodes []*Node, source strin
 		if err = commit(); err != nil {
 			return err
 		}
+	}
+	if err = journal.accept(); err != nil {
+		return err
 	}
 	committed = true
 	return nil

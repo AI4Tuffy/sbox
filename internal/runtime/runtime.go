@@ -68,6 +68,10 @@ func setting(key, fallback string) string {
 }
 
 type NodeSpec struct {
+	traceBoot bool // qualification-only boot outside the timed distribution
+	// NetworkSlot fixes the address to the node ordinal when a topology boots in parallel.
+	// Zero selects the next unused slot for standalone runtime callers.
+	NetworkSlot                             int
 	SourceReadOnly                          bool
 	TaskID, Name, Level, Workspace, Network string
 	// Kernel overrides the trusted L3 kernel. Do not populate from untrusted requests.
@@ -235,6 +239,7 @@ func (m *Manager) Capabilities() map[string]string {
 }
 
 type Node struct {
+	bootStart      time.Time
 	network        *link
 	spec           NodeSpec
 	dir, id, group string
@@ -250,6 +255,12 @@ type Node struct {
 	doneOnce       sync.Once
 	stopMu         sync.Mutex
 	diagnostics    lines
+}
+
+func (n *Node) bootPhase(name string) {
+	if !n.bootStart.IsZero() {
+		fmt.Fprintf(&n.diagnostics, "SBOX profile host %s: %s since Start\n", name, time.Since(n.bootStart))
+	}
 }
 
 func (n *Node) Done() <-chan struct{} { return n.done }
@@ -338,6 +349,13 @@ func groupPIDs(group string) ([]string, error) {
 }
 
 func (m *Manager) Start(ctx context.Context, spec NodeSpec) (*Node, error) {
+	var started time.Time
+	if spec.traceBoot {
+		started = time.Now()
+	}
+	if spec.NetworkSlot != 0 && (spec.NetworkSlot < 2 || spec.NetworkSlot >= 255) {
+		return nil, errors.New("invalid task network slot")
+	}
 	if !validID(spec.TaskID) || !validID(spec.Name) {
 		return nil, errors.New("invalid task ID or node name")
 	}
@@ -355,10 +373,11 @@ func (m *Manager) Start(ctx context.Context, spec NodeSpec) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	n := &Node{spec: spec, dir: dir, id: id, done: make(chan struct{}), processes: make(map[*exec.Cmd]*sandboxProcess)}
+	n := &Node{spec: spec, bootStart: started, dir: dir, id: id, done: make(chan struct{}), processes: make(map[*exec.Cmd]*sandboxProcess)}
 	if n.group, err = createGroup(m.cfg.TargetsCgroup, id, false); err != nil {
 		return nil, errors.Join(err, os.RemoveAll(dir))
 	}
+	n.bootPhase("workspace + resource domain")
 	boot, cancel := context.WithTimeout(ctx, m.cfg.BootTimeout)
 	defer cancel()
 	if spec.Level == "L2" {
@@ -366,6 +385,7 @@ func (m *Manager) Start(ctx context.Context, spec NodeSpec) (*Node, error) {
 	}
 	if err == nil {
 		err = m.attachNetwork(boot, n)
+		n.bootPhase("network ready")
 	}
 	if err == nil {
 		if spec.Level == "L1" {
@@ -376,6 +396,7 @@ func (m *Manager) Start(ctx context.Context, spec NodeSpec) (*Node, error) {
 	}
 	if err == nil {
 		err = n.awaitGuest(boot)
+		n.bootPhase("guest heartbeat")
 	}
 	if err != nil {
 		stop, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)

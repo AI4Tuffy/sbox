@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Qualify real Pi, CHV RAM, workspace and SQLite restore via production REST."""
+from contextlib import contextmanager
+from dataclasses import dataclass
+import http.server
+import json
+import math
+import os
+from pathlib import Path
+import re
+import secrets
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+REPO = Path(__file__).resolve().parents[1]
+SAMPLES = 20
+SEED = "sbox-qualification-original-context"
+MUTATION = "sbox-qualification-discarded-context"
+PROBE = "sbox-qualification-read-restored-state"
+MODEL_KEY = "private-local-test-fixture"
+
+
+@dataclass(frozen=True)
+class Turn:
+    prompt: str
+    command: str
+    result: str
+    require_seed: bool = True
+    reject_mutation: bool = False
+
+
+def fixture_turn(prompt, value, require_seed=True):
+    if value == "original":
+        command = "sbx exec worker -- sh -ec 'printf original > out/qualification.txt; printf ram-original > /tmp/sbox-qualification-ram; printf original:ram-original'"
+    else:
+        command = "sbx exec worker -- sh -ec 'printf changed > out/qualification.txt; printf ram-changed > /tmp/sbox-qualification-ram; printf changed:ram-changed'"
+    return Turn(prompt, command, f"{value}:ram-{value}", require_seed)
+
+
+SEED_TURN = fixture_turn(SEED, "original", False)
+MUTATION_TURN = fixture_turn(MUTATION, "changed")
+PROBE_TURN = Turn(PROBE, "sbx exec worker -- sh -ec 'cat out/qualification.txt; printf :; cat /tmp/sbox-qualification-ram'",
+                  "original:ram-original", reject_mutation=True)
+
+
+class Fixture(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        return
+
+    def do_POST(self):
+        try:
+            if urllib.parse.urlsplit(self.path).path != "/v1/messages" or self.headers.get("x-api-key") != MODEL_KEY:
+                raise RuntimeError("fixture credentials or route were not set by the production proxy")
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            with self.server.lock:
+                turn = self.server.turn
+                messages = body["messages"]
+                transcript = json.dumps(messages)
+                if turn.prompt not in transcript or (turn.require_seed and SEED not in transcript):
+                    raise RuntimeError("real Pi did not send the expected original conversation branch")
+                if turn.reject_mutation and MUTATION in transcript:
+                    raise RuntimeError("abandoned Pi branch remained in the provider request")
+                last = messages[-1]["content"]
+                tool_result = [part for part in last if part.get("type") == "tool_result"] if isinstance(last, list) else []
+                if tool_result:
+                    if tool_result[0].get("is_error") or turn.result not in json.dumps(tool_result):
+                        raise RuntimeError(f"real sbx tool result did not confirm {turn.result}: {tool_result[:1]}")
+                    self.server.confirmed += 1
+                    result = ("text", "completed " + turn.prompt)
+                else:
+                    if turn.prompt not in json.dumps(last):
+                        raise RuntimeError("fixture expected a fresh user prompt or its tool result")
+                    if not any(tool["name"] == "bash" for tool in body.get("tools", [])):
+                        raise RuntimeError("Pi did not advertise its native bash tool")
+                    result = ("tool", turn.command)
+            self.respond(body["model"], *result)
+        except (ValueError, KeyError, RuntimeError) as problem:
+            with self.server.lock:
+                self.server.error = str(problem)
+            self.send_error(400, "checkpoint fixture rejected the request")
+
+    def respond(self, model, kind, content):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+
+        def send(event_type, **event):
+            data = json.dumps({"type": event_type, **event})
+            self.wfile.write(f"event: {event_type}\ndata: {data}\n\n".encode())
+
+        send("message_start", message={"id": "msg_" + secrets.token_hex(5), "type": "message", "role": "assistant", "model": model,
+                                       "content": [], "usage": {"input_tokens": 23, "output_tokens": 0}})
+        if kind == "tool":
+            send("content_block_start", index=0, content_block={"type": "tool_use", "id": "toolu_" + secrets.token_hex(5), "name": "bash", "input": {}})
+            send("content_block_delta", index=0, delta={"type": "input_json_delta", "partial_json": json.dumps({"command": content})})
+        else:
+            send("content_block_start", index=0, content_block={"type": "text", "text": ""})
+            send("content_block_delta", index=0, delta={"type": "text_delta", "text": content})
+        send("content_block_stop", index=0)
+        send("message_delta", delta={"stop_reason": "tool_use" if kind == "tool" else "end_turn", "stop_sequence": None}, usage={"output_tokens": 11})
+        send("message_stop")
+
+
+@contextmanager
+def daemon(data, work, env):
+    token = env["SBOX_ADMIN_TOKEN"]
+    binary = Path(os.environ.get("SBOX_DAEMON_BIN", REPO / "bin/sboxd")).resolve()
+    slice_name = env.get("SBOX_QUALIFY_CONTROL_SLICE", Path(env.get("SBOX_AGENT_CGROUP", "/sys/fs/cgroup/sbox.slice/sbox-control.slice")).name)
+    unit = "sbox-checkpoint-" + secrets.token_hex(5) + ".scope"
+    with tempfile.TemporaryFile(dir=work) as log:
+        proc = subprocess.Popen(["systemd-run", "--scope", "--quiet", "--slice=" + slice_name, "--unit", unit,
+                                 binary, "-listen", "127.0.0.1:0", "-data", data], env=env, stdout=log, stderr=log, umask=0o077)
+        try:
+            deadline = time.monotonic() + 30
+            while True:
+                opening = os.pread(log.fileno(), 65536, 0).decode(errors="replace")
+                ready = re.search(r"workbench (http://127\.0\.0\.1:\d+)", opening)
+                if ready:
+                    break
+                if proc.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError("qualification daemon startup: " + opening)
+                time.sleep(.02)
+            base = ready[1]
+
+            def request(route, body=None, raw=False):
+                req = urllib.request.Request(base + "/api/v1/tasks" + route,
+                                             headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
+                                             data=None if body is None else json.dumps(body).encode())
+                with urllib.request.urlopen(req, timeout=180) as response:
+                    payload = response.read()
+                return payload if raw else json.loads(payload) if payload else None
+
+            yield request
+        except BaseException:
+            transcript = os.pread(log.fileno(), 65536, 0).decode(errors="replace")
+            if transcript:
+                print(transcript, file=sys.stderr, flush=True)
+            raise
+        finally:
+            if proc.poll() is None:
+                subprocess.run(["systemctl", "stop", unit], stdout=subprocess.DEVNULL, check=True, timeout=30)
+            proc.wait(timeout=30)
+
+
+def run_turn(api, route, server, turn):
+    before = {point["id"] for point in api(route + "/snapshots")}
+    with server.lock:
+        expected = server.confirmed + 1
+        server.turn = turn
+        server.error = None
+    api(route + "/prompt", {"text": turn.prompt})
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        task = api(route)
+        with server.lock:
+            if server.error:
+                raise RuntimeError(server.error)
+            verified = server.confirmed == expected
+        if task["state"] == "IDLE" and verified:
+            points = [point for point in api(route + "/snapshots") if point["id"] not in before]
+            if len(points) != 1 or not points[0].get("session_node_id"):
+                raise RuntimeError(f"expected one automatic Pi/L2 checkpoint for {turn.prompt}: {points}")
+            return points[0]
+        if task["state"] in {"FAILED", "PAUSED"}:
+            break
+        time.sleep(.03)
+    relevant = []
+    cursor = 0
+    for _ in range(256):
+        events = api(route + f"/events?since_seq={cursor}")
+        if not events:
+            break
+        cursor = events[-1]["seq"]
+        relevant.extend((ev["kind"], ev["data"].get("text", "")) for ev in events if ev["kind"] in {"runtime.error", "snapshot.error"})
+    raise RuntimeError(f"real Pi turn did not complete: {turn.prompt}; {task['state']}; {relevant}")
+
+
+def check_tree(api, route, checkpoint):
+    query = ""
+    for _ in range(256):
+        page = api(route + "/session-tree" + query)
+        for entry in page["entries"]:
+            if entry["id"] == checkpoint["session_node_id"] and SEED in entry["label"]:
+                return
+        if not page.get("next"):
+            break
+        query = "?" + page["next"]
+    raise RuntimeError("automatic checkpoint did not bind to the original Pi assistant leaf")
+
+
+def expect_file(api, route, expected):
+    result = api(route + "/artifacts/out/qualification.txt", raw=True)
+    if result != expected.encode():
+        raise RuntimeError(f"expected workspace witness {expected}, got {result!r}")
+
+
+def restore(api, route, point):
+    start = time.perf_counter_ns()
+    api(route + "/snapshots/" + urllib.parse.quote(point["id"], safe="") + "/restore", {})
+    elapsed = (time.perf_counter_ns() - start) / 1e6
+    task = api(route)
+    if task["state"] != "IDLE" or task.get("snapshot_id") != point["id"]:
+        raise RuntimeError("restored workspace and Pi branch did not reach IDLE at the selected checkpoint")
+    return elapsed
+
+
+def exercise(data, work, server):
+    env = dict(os.environ, SBOX_RUNTIME_STATE=str(work / "run"), SBOX_ADMIN_TOKEN=secrets.token_hex(32),
+               SBOX_QUOTA_REGISTRY=str(data / "quota"), SBOX_MODEL_ORIGIN=f"https://127.0.0.1:{server.server_port}",
+               SBOX_MODEL_KEY=MODEL_KEY, SBOX_MODEL="checkpoint-fixture", SBOX_MODEL_API="anthropic-messages",
+               SBOX_MODEL_INPUT_LIMIT="32768", SSL_CERT_FILE=str(work / "cert.pem"),
+               SBOX_INPUT_NUSD="0", SBOX_CACHED_NUSD="0", SBOX_CACHE_WRITE_NUSD="0", SBOX_OUTPUT_NUSD="0")
+    with daemon(data, work, env) as api:
+        task = api("", {"name": "Pi L2 checkpoint qualification", "nodes": [{"name": "worker", "level": "L2"}]})
+        route = "/" + task["id"]
+        original = run_turn(api, route, server, SEED_TURN)
+        check_tree(api, route, original)
+        expect_file(api, route, "original")
+        print(f"PASS real Pi automatically captured original leaf {original['session_node_id']} with an L2 workspace and RAM marker", flush=True)
+        warm = []
+        for _ in range(SAMPLES):
+            run_turn(api, route, server, MUTATION_TURN)
+            expect_file(api, route, "changed")
+            before = api(route)["used_tokens"]
+            warm.append(restore(api, route, original))
+            expect_file(api, route, "original")
+            if api(route)["used_tokens"] != before:
+                raise RuntimeError("warm restore altered confirmed model usage")
+            run_turn(api, route, server, PROBE_TURN)
+        p95 = sorted(warm)[math.ceil(.95 * SAMPLES) - 1]
+        print("MEASURE real Pi + L2 full REST warm restore samples (ms): " + ", ".join(f"{ms:.3f}" for ms in warm), flush=True)
+        print(f"MEASURE real Pi + L2 full REST warm restore n={SAMPLES} P95={p95:.3f} ms (gate <=80 ms)", flush=True)
+        run_turn(api, route, server, MUTATION_TURN)
+        expect_file(api, route, "changed")
+        used = api(route)["used_tokens"]
+    with daemon(data, work, env) as api:
+        if api(route)["state"] != "FAILED":
+            raise RuntimeError("restarted daemon did not reap the previous execution domains")
+        check_tree(api, route, original)
+        restart_ms = restore(api, route, original)
+        expect_file(api, route, "original")
+        if api(route)["used_tokens"] != used:
+            raise RuntimeError("cold restore altered confirmed model usage")
+        run_turn(api, route, server, PROBE_TURN)
+        print(f"PASS after real daemon restart: original workspace, original guest tmpfs, original Pi provider context and unchanged usage; cold REST restore={restart_ms:.3f} ms", flush=True)
+    return int(p95 > 80)
+
+
+def cleanup_quotas(data):
+    mount = subprocess.check_output(["findmnt", "-n", "-o", "TARGET", "-T", data], text=True).strip()
+    for record in (data / "quota").glob("[0-9]*"):
+        quota = json.loads(record.read_text())
+        path = Path(quota["Path"])
+        if not record.name.isdecimal() or not any(path.is_relative_to(data / name) for name in ("tasks", "snapshots")):
+            raise RuntimeError("refusing to reset an unrecognized quota project")
+        subprocess.run(["xfs_quota", "-x", "-c", f"limit -p bhard=0 ihard=0 {record.name}", mount], check=True, timeout=15)
+
+
+def main():
+    hardware = os.environ.get("SBOX_HARDWARE_DIR")
+    if os.geteuid() or not hardware or not os.access("/dev/kvm", os.R_OK | os.W_OK):
+        print("UNAVAILABLE real Pi checkpoint qualification requires the privileged XFS and KVM host", flush=True)
+        return 2
+    with tempfile.TemporaryDirectory(dir=hardware, prefix=".sbox-pi-restore-") as directory, tempfile.TemporaryDirectory(dir="/run", prefix="sbox-pr-") as runtime:
+        data, work = Path(directory), Path(runtime)
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost",
+                        "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", work / "key.pem", "-out", work / "cert.pem"],
+                       check=True, stderr=subprocess.DEVNULL, timeout=15)
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls.load_cert_chain(work / "cert.pem", work / "key.pem")
+            server.socket = tls.wrap_socket(server.socket, server_side=True)
+            server.lock = threading.Lock()
+            server.error = None
+            server.confirmed = 0
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                return exercise(data, work, server)
+            finally:
+                server.shutdown()
+                thread.join()
+                cleanup_quotas(data)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

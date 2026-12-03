@@ -7,8 +7,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: hosted-qualification-${{ github.ref }}
-  cancel-in-progress: true
+  group: hosted-qualification-${{ github.ref == 'refs/heads/qualification-full' && format('{0}-{1}', github.ref, github.sha) || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/qualification-full' }}
 
 jobs:
   qualification:

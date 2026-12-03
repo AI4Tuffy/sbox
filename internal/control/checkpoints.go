@@ -172,6 +172,11 @@ func (c *Core) checkpoint(ctx context.Context, id, tag, snapID string) error {
 	}
 	sn := ss[i]
 	checkpoint := filepath.Join(root, sn.ID)
+	b.workspace.Lock()
+	defer b.workspace.Unlock()
+	if e := rt.CheckRestoreResolved(c.workspace(id)); e != nil {
+		return conflict(e.Error())
+	}
 	if cold {
 		// Check the archive before booting a new compute topology after a restart.
 		file, err := archivedSession(checkpoint, sn.Session)
@@ -203,78 +208,75 @@ func (c *Core) restoreCheckpoint(ctx context.Context, id string, b *live, s *age
 	if err != nil {
 		return err
 	}
-	restored, e := copySession(checkpoint, filepath.Dir(c.workspace(id)), sn.Session)
-	if e != nil {
-		return e
-	}
-	newPath := sessionPrefix + restored
-	switchAttempted, cloneAttempted := false, false
-	var cloneName string
-	nameOfClone := func(path string) (string, error) {
-		if path == previous || path == newPath {
-			return "", errors.New("Pi clone did not create an independent session")
+	operation := state.ID()
+	stage, final := rt.RestoredSessionPaths(operation)
+	workspace := c.workspace(id)
+	switchAttempted := false
+	err = c.Runtime.RestoreWithJournal(ctx, nodes, checkpoint, operation, func() error {
+		dir, err := os.OpenRoot(filepath.Join(filepath.Dir(workspace), "agent-sessions"))
+		if err != nil {
+			return err
 		}
-		name, ok := checkpointSessionName(path)
-		if !ok {
-			return "", errors.New("unexpected Pi clone location")
+		defer dir.Close()
+		archive, err := stageSession(dir, stage, checkpoint, sn.Session)
+		if err != nil {
+			return err
 		}
-		return name, nil
-	}
-
-	e = c.Runtime.RestoreWithSession(ctx, nodes, checkpoint, func() error {
 		switchAttempted = true
-		if e := s.Switch(ctx, newPath); e != nil {
-			return e
+		if err := s.Switch(ctx, sessionPrefix+archive); err != nil {
+			return err
 		}
-		cloneAttempted = true
-		if e := s.Clone(ctx); e != nil {
-			return e
+		if err := s.Clone(ctx); err != nil {
+			return err
 		}
-		path, e := s.SessionPath(ctx)
-		if e != nil {
-			return e
+		path, err := s.SessionPath(ctx)
+		if err != nil {
+			return err
 		}
-		cloneName, e = nameOfClone(path)
-		if e != nil {
-			return e
+		if err := publishSession(dir, stage, path, final); err != nil {
+			return err
+		}
+		if err := s.Switch(ctx, sessionPrefix+final); err != nil {
+			return err
 		}
 		b.mu.Lock()
 		defer b.mu.Unlock()
-		if e = ctx.Err(); e != nil {
-			return e
+		if err = ctx.Err(); err != nil {
+			return err
 		}
 		if b.agent != s || b.stopping != nil || len(b.nodes) != len(nodes) {
 			return conflict("task changed during restore")
 		}
-		return c.Store.RecordSnapshot(id, sn, true)
+		if err := c.Store.CommitRestore(id, sn, operation); err != nil {
+			committed, checkErr := c.Store.RestoreIsCommitted(id, operation)
+			if checkErr != nil {
+				return errors.Join(rt.ErrRestoreCommitUnknown, err, checkErr)
+			}
+			if !committed {
+				return err
+			}
+		}
+		return nil
 	})
-	if e != nil {
-		if rt.RestoreCommitted(e) {
-			c.event(id, "runtime.error", textData("restore committed with a cleanup error: "+e.Error()))
-			return e
-		}
-		sessions := filepath.Join(filepath.Dir(c.workspace(id)), "agent-sessions")
-		if switchAttempted {
-			recoverCtx, end := context.WithTimeout(context.Background(), 3*time.Second)
-			defer end()
-			if cloneAttempted && cloneName == "" {
-				// Pi may have processed the clone before the HTTP/RPC deadline.
-				path, err := s.SessionPath(recoverCtx)
-				if err == nil && path != previous && path != newPath {
-					cloneName, err = nameOfClone(path)
-				}
-				e = errors.Join(e, err)
-			}
-			if !cold {
-				if err := s.Switch(recoverCtx, previous); err != nil {
-					e = errors.Join(e, err, c.release(id, b, true), c.set(id, "FAILED"))
-				}
-			}
-			if cloneName != "" {
-				e = errors.Join(e, os.Remove(filepath.Join(sessions, cloneName)))
-			}
-		}
-		return errors.Join(e, os.Remove(filepath.Join(sessions, restored)))
+	if errors.Is(err, rt.ErrRestoreCommitUnknown) {
+		return errors.Join(err, c.release(id, b, true), c.set(id, "FAILED"))
 	}
-	return nil
+	committed := err == nil || rt.RestoreCommitted(err)
+	if !committed && switchAttempted && !cold {
+		recoverCtx, end := context.WithTimeout(context.Background(), 3*time.Second)
+		defer end()
+		if switchErr := s.Switch(recoverCtx, previous); switchErr != nil {
+			return errors.Join(err, switchErr, c.release(id, b, true), c.set(id, "FAILED"))
+		}
+	}
+	if finishErr := rt.FinalizeManagedRestore(workspace, operation, committed); finishErr != nil {
+		err = errors.Join(err, finishErr)
+		if !committed && !cold {
+			err = errors.Join(err, c.release(id, b, true), c.set(id, "FAILED"))
+		}
+	}
+	if rt.RestoreCommitted(err) {
+		c.event(id, "runtime.error", textData("restore committed with a cleanup error: "+err.Error()))
+	}
+	return err
 }

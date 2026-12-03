@@ -3,7 +3,7 @@
 已勾选表示代码与对应的本地检查已经交付。物理主机验收有单独条目。
 
 - [x] `cmd/sboxd`、`internal/state`、`internal/control`。鉴权、任务、并发预算、SQLite WAL、WebSocket 有序重放、工程工作台嵌入、断电重启时未结算预留处理。
-- [x] `cmd/sbox-guest`、`cmd/sbx`、`cmd/sbox-mcp`。有界日志、PTY、进程组取消、范围读取、任务专属 socket 和八个 MCP 工具。
+- [x] `cmd/sbox-guest`、`cmd/sbx`、`cmd/sbox-mcp`。静态 Rust/musl Guest、有界日志、PTY、进程组取消、范围读取、任务专属 socket 和八个 MCP 工具。
 - [x] `internal/runtime`、`deploy/`。crun、CHV、QEMU 启动适配器，EROFS/pmem、virtio-fs、XFS 配额、cgroup 回收、快照恢复实现和硬件测试入口。
 - [x] `internal/egress`、`internal/runtime/network.go`。离线、实验室网段、受限拉取、审计出口。规则和代理单元测试。
 - [x] `internal/agent`、`internal/proxy`。双引擎协议、任务假令牌、有界 SSE 解析、预留与结算。真实 Pi/Claude 命令行控制协议以及本地 TLS 上游夹具测试。
@@ -14,8 +14,9 @@
 - [ ] L2 冷启动与恢复时延、500k PPS 满载控制面、故障窗口控制域内存波动。各项读数及完成标准见[阶段验收报告](verification/STAGE-2.md)。
 - [x] 日志可视窗口优化后三次集成测试分别达到 60.002606、60.002280、60.003187 FPS，均无长任务，CLS 为 0。
 - [ ] 物理 GPU 长时间端到端实测，当前 Chromium 使用软件 WebGL。
-- [x] 原生 Pi 会话树按父 ID 和游标分页浏览。恢复后的会话使用原生 clone 获得独立身份。已验证真实 Pi 的 switch、clone 和 fork 序列。
-- [ ] 未建立快照的会话条目的三元回滚。现有可恢复点是已保存快照，未保存 guest RAM 的历史条目缺少对应内存映像。
+- [x] 原生 Pi 会话树按父 ID 和游标分页浏览。Pi 成功结束后在全 L2 拓扑空闲时自动保存恢复点。恢复后原生 clone 获得独立身份。真实 Pi 验证归档叶、暂存分叉和重新打开。
+- [ ] 没有保存 guest RAM 的历史条目仍可浏览，无法回到该条历史状态。
+- [x] 恢复日志不挂载给来宾，暂存树继承任务 XFS 配额。实际 SIGKILL 覆盖移动旧文件、部分新文件安装、回滚和 SQLite 提交前后，并对每个状态重放两次。
 
 - [x] 真实 Pi、受控 TLS 上游、REST、Supervisor、SQLite 与命名空间 Guest 联调。覆盖用户 Interrupt 和预算 429 两条回收路径。
 - [x] 多节点恢复失败回退测试；浏览器注销持久化及 WebSocket 回收；MCP 并发打断和取消。
