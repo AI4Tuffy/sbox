@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"time"
 )
@@ -16,6 +18,8 @@ const maxGuestRequest = 64 << 10
 const maxGuestResponse = 256 << 10
 
 type request struct {
+	Cols      uint16   `json:"cols,omitempty"`
+	Rows      uint16   `json:"rows,omitempty"`
 	Op        string   `json:"op"`
 	ID        string   `json:"id,omitempty"`
 	Argv      []string `json:"argv,omitempty"`
@@ -27,19 +31,20 @@ type guestFailure string
 func (e guestFailure) Error() string { return string(e) }
 
 type Result struct {
-	OK         bool   `json:"ok"`
-	Error      string `json:"error,omitempty"`
-	ID         string `json:"id,omitempty"`
-	ExitCode   int    `json:"exit_code"`
-	DurationMS int64  `json:"duration_ms"`
-	Bytes      int64  `json:"bytes"`
-	TailOffset int64  `json:"tail_offset"`
-	LogPath    string `json:"log_path,omitempty"`
-	Cancelled  bool   `json:"cancelled"`
-	TimedOut   bool   `json:"timed_out"`
-	Truncated  bool   `json:"truncated"`
-	Head       string `json:"head"`
-	Tail       string `json:"tail"`
+	OK           bool   `json:"ok"`
+	Error        string `json:"error,omitempty"`
+	ID           string `json:"id,omitempty"`
+	ExitCode     int    `json:"exit_code"`
+	DurationMS   int64  `json:"duration_ms"`
+	Bytes        int64  `json:"bytes"`
+	TailOffset   int64  `json:"tail_offset"`
+	LogTruncated bool   `json:"log_truncated,omitempty"`
+	LogPath      string `json:"log_path,omitempty"`
+	Cancelled    bool   `json:"cancelled"`
+	TimedOut     bool   `json:"timed_out"`
+	Truncated    bool   `json:"truncated"`
+	Head         string `json:"head"`
+	Tail         string `json:"tail"`
 }
 
 // Most control replies fit in one small read. A noisy command can still return
@@ -66,6 +71,17 @@ func guestLine(conn io.Reader) ([]byte, error) {
 var pingFrame = []byte("{\"op\":\"ping\"}\n")
 
 func (n *Node) request(ctx context.Context, message request) (Result, error) {
+	if n.spec.Workspace != "" {
+		switch message.Op {
+		case "exec":
+			return n.loggedExec(ctx, message)
+		case "cancel", "resize":
+			message.ID = n.guestJobID(message.ID)
+		}
+	}
+	return n.exchange(ctx, message, nil)
+}
+func (n *Node) exchange(ctx context.Context, message request, logFile *os.File) (Result, error) {
 	var result Result
 	select {
 	case <-n.done:
@@ -100,6 +116,38 @@ func (n *Node) request(ctx context.Context, message request) (Result, error) {
 	if _, err := conn.Write(frame); err != nil {
 		return result, fmt.Errorf("send guest %s request: %w", message.Op, err)
 	}
+	var saved int64
+	if logFile != nil {
+		var header [4]byte
+		buf := make([]byte, 32<<10)
+		for {
+			if _, err := io.ReadFull(conn, header[:]); err != nil {
+				return result, fmt.Errorf("read command log header: %w", err)
+			}
+			if string(header[:]) == "{\"ok" {
+				reply, err := guestLine(io.MultiReader(bytes.NewReader(header[:]), conn))
+				var rejected Result
+				if err == nil && json.Unmarshal(reply, &rejected) == nil && !rejected.OK && rejected.Error == "invalid operation or arguments" {
+					return result, errLegacyLog
+				}
+				return result, errors.New("unexpected guest log protocol response")
+			}
+			size := int64(binary.BigEndian.Uint32(header[:]))
+			if size == 0 {
+				break
+			}
+			if size > int64(len(buf)) || saved+size > 64<<20 {
+				return result, errors.New("invalid guest log frame: the base image must support exec-stream")
+			}
+			if _, err := io.ReadFull(conn, buf[:size]); err != nil {
+				return result, err
+			}
+			if _, err := logFile.Write(buf[:size]); err != nil {
+				return result, err
+			}
+			saved += size
+		}
+	}
 	line, err := guestLine(conn)
 	if err != nil {
 		return result, fmt.Errorf("read guest %s response: %w", message.Op, err)
@@ -122,8 +170,11 @@ func (n *Node) request(ctx context.Context, message request) (Result, error) {
 		}
 		return result, guestFailure(result.Error)
 	}
-	if message.Op == "exec" && (result.ID != message.ID || result.Bytes < 0 || result.TailOffset < 0 || result.TailOffset > result.Bytes) {
+	if (message.Op == "exec" || message.Op == "exec-stream") && (result.ID != message.ID || result.Bytes < 0 || result.TailOffset < 0 || result.TailOffset > result.Bytes) {
 		return Result{}, errors.New("guest execution response violated the protocol")
+	}
+	if logFile != nil && saved != min(result.Bytes, 64<<20) {
+		return Result{}, errors.New("host log size differs from guest receipt")
 	}
 	return result, nil
 }

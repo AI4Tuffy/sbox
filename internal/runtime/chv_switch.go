@@ -175,6 +175,9 @@ func (d *candidateLog) check(activate bool) error {
 // Charge both generations to the same node cap. A tighter memory.max on the
 // provisional subtree confines a target-restore OOM away from the parked RAM.
 func (n *Node) initVMMemoryDomain() error {
+	if err := os.WriteFile(filepath.Join(n.group, "memory.oom.group"), []byte("0"), 0); err != nil {
+		return err
+	}
 	if err := os.WriteFile(filepath.Join(n.group, "cgroup.subtree_control"), []byte("+memory"), 0); err != nil {
 		return err
 	}

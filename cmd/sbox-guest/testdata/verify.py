@@ -54,6 +54,8 @@ def check_terminal(socket_path):
         with conn.makefile("rb") as wire:
             assert json.loads(wire.readline()) == {"ok": True}
             assert wire.readline().strip() == b"isolated PTY"
+            assert request(socket_path, op="resize", id="terminal", cols=121, rows=37)["ok"]
+            assert not request(socket_path, op="resize", id="terminal", cols=0, rows=37)["ok"]
             conn.sendall(b"terminal fixture\n")
             assert b"received terminal fixture" in wire.read()
     print("PASS binary PTY input and output")

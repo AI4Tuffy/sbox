@@ -162,6 +162,7 @@ async function restorePiCheckpoint(page, point) {
   assert.equal(await before.text(), 'changed', 'loading or refreshing a checkpoint link must not restore it')
   const restored = page.waitForResponse((response) => new URL(response.url()).pathname === resource + `/snapshots/${point.snapshot}/restore`
     && response.request().method() === 'POST', { timeout: 25000 })
+    page.once("dialog", dialog => dialog.accept())
   await restore.click()
   const response = await restored
   if (response.status() !== 204) assert.fail(`Restore returned HTTP ${response.status()}: ${await response.text()}`)

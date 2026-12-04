@@ -434,7 +434,7 @@ pub fn reap_group(pid: pid_t, status: &mut Option<c_int>) -> io::Result<bool> {
             Err(error) => return Err(error),
         }
     }
-    match check(unsafe { libc::kill(-pid, 0) }) {
+    match check(unsafe { libc::kill(-pid, libc::SIGKILL) }) {
         Ok(_) => Ok(false),
         Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(true),
         Err(error) => Err(error),

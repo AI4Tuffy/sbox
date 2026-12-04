@@ -60,8 +60,12 @@ func (m *Manager) oci(rootfs, workspace, hostname string, args, environment []st
 		{"names": denied, "action": "SCMP_ACT_ERRNO", "errnoRet": 1},
 		{"names": []string{"clone3"}, "action": "SCMP_ACT_ERRNO", "errnoRet": 38},
 	}
-	for _, domain := range []int{17, 40} {
-		filters = append(filters, map[string]any{"names": []string{"socket"}, "action": "SCMP_ACT_ERRNO", "errnoRet": 1, "args": []map[string]any{{"index": 0, "value": domain, "op": "SCMP_CMP_EQ"}}})
+	// AF_UNIX, AF_INET and AF_INET6 are the only supported socket domains.
+	for _, cmp := range []struct {
+		op    string
+		value int
+	}{{"SCMP_CMP_LT", 1}, {"SCMP_CMP_GT", 10}, {"SCMP_CMP_EQ", 3}, {"SCMP_CMP_EQ", 4}, {"SCMP_CMP_EQ", 5}, {"SCMP_CMP_EQ", 6}, {"SCMP_CMP_EQ", 7}, {"SCMP_CMP_EQ", 8}, {"SCMP_CMP_EQ", 9}} {
+		filters = append(filters, map[string]any{"names": []string{"socket"}, "action": "SCMP_ACT_ERRNO", "errnoRet": 1, "args": []map[string]any{{"index": 0, "value": cmp.value, "op": cmp.op}}})
 	}
 	for _, flag := range []int{0x80, 0x20000, 0x2000000, 0x4000000, 0x8000000, 0x10000000, 0x20000000, 0x40000000} {
 		filters = append(filters, map[string]any{"names": []string{"clone"}, "action": "SCMP_ACT_ERRNO", "errnoRet": 1, "args": []map[string]any{{"index": 0, "value": flag, "valueTwo": flag, "op": "SCMP_CMP_MASKED_EQ"}}})
@@ -70,7 +74,7 @@ func (m *Manager) oci(rootfs, workspace, hostname string, args, environment []st
 		"namespaces": namespaces, "uidMappings": mapping(m.cfg.HostUID), "gidMappings": mapping(m.cfg.HostGID),
 		"maskedPaths":   []string{"/proc/acpi", "/proc/kcore", "/proc/keys", "/proc/latency_stats", "/proc/sched_debug", "/proc/scsi", "/proc/timer_list"},
 		"readonlyPaths": []string{"/proc/asound", "/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"},
-		"seccomp":       map[string]any{"defaultAction": "SCMP_ACT_ALLOW", "syscalls": filters},
+		"seccomp":       map[string]any{"defaultAction": "SCMP_ACT_ALLOW", "architectures": []string{"SCMP_ARCH_X86_64"}, "syscalls": filters},
 	}
 	return map[string]any{
 		"ociVersion": "1.1.0", "hostname": hostname,
@@ -165,7 +169,7 @@ func (m *Manager) AgentCommand(ctx context.Context, spec AgentSpec) (*launch.Com
 	if err != nil {
 		return nil, err
 	}
-	if _, e := m.sessionDir(ctx, spec.Workspace); e != nil {
+	if _, e := m.sessionDir(ctx, spec.TaskID, spec.Workspace); e != nil {
 		return nil, errors.Join(e, os.RemoveAll(dir))
 	}
 	if err := m.writeAgentBundle(spec, dir, id); err != nil {

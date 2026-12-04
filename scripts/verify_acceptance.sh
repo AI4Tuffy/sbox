@@ -17,6 +17,7 @@ if [[ $mode != --physical ]]; then
     make build || exit 1
     run go test -race -count=1 ./...
     run go vet ./...
+    run cargo test --locked --release --manifest-path cmd/sbox-guest/Cargo.toml --target x86_64-unknown-linux-musl
     run go test -v -count=1 -run 'Test(ExplicitFreeTariff|StreamBudgetPrefixAndCredentialBoundary)$' ./internal/proxy
     for name in sboxd sbox-guest sbx sbox-mcp; do
         bytes=$(stat -c %s "bin/$name") || exit 1
@@ -46,6 +47,7 @@ if [[ $mode != --portable ]]; then
     run deploy/verify-physical.sh
     if [[ ${SBOX_QUALIFY_TASK_WORKLOADS:-1} == 1 ]]; then
         run python3 scripts/verify-task-workloads.py
+        run python3 scripts/verify-task-workloads.py --gate interrupt-l2
         run python3 scripts/verify-pi-checkpoints.py
     else
         run scripts/verify-loaded-api.py

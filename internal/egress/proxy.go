@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,9 +37,46 @@ func permitted(ip netip.Addr) bool {
 	}
 	return true
 }
+
+var hostName = regexp.MustCompile(`^(?i:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.(?i:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?))+$`)
+var byteRange = regexp.MustCompile(`^bytes=(?:[0-9]+-[0-9]*|-[0-9]+)(?:, *(?:[0-9]+-[0-9]*|-[0-9]+))*$`)
+var entityTags = regexp.MustCompile(`^(?:\*|(?:W/)?"[!#-~]*"(?:, *(?:W/)?"[!#-~]*")*)$`)
+
+func validConditions(h http.Header) bool {
+	for _, key := range []string{"Range", "If-Range", "If-None-Match", "If-Match", "If-Modified-Since", "If-Unmodified-Since"} {
+		values := h.Values(key)
+		if len(values) == 0 {
+			continue
+		}
+		v := values[0]
+		if len(values) != 1 || len(v) > 1024 {
+			return false
+		}
+		switch key {
+		case "Range":
+			if !byteRange.MatchString(v) {
+				return false
+			}
+		case "If-Match", "If-None-Match":
+			if !entityTags.MatchString(v) {
+				return false
+			}
+		case "If-Range":
+			if strings.HasPrefix(v, "\"") && strings.HasSuffix(v, "\"") && strings.Count(v, "\"") == 2 && entityTags.MatchString(v) {
+				continue
+			}
+			fallthrough
+		default:
+			if _, err := http.ParseTime(v); err != nil {
+				return false
+			}
+		}
+	}
+	return true
+}
 func dial(ctx context.Context, network, addr string) (net.Conn, error) {
 	h, p, e := net.SplitHostPort(addr)
-	if e != nil || p != "443" {
+	if e != nil || p != "443" || len(h) > 253 || !hostName.MatchString(h) || net.ParseIP(h) != nil {
 		return nil, errors.New("HTTPS port 443 required")
 	}
 	ips, e := net.DefaultResolver.LookupNetIP(ctx, "ip4", h)
@@ -56,7 +94,32 @@ func dial(ctx context.Context, network, addr string) (net.Conn, error) {
 	return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp4", net.JoinHostPort(ips[0].String(), p))
 }
 
+type TaskLimits struct {
+	mu           sync.Mutex
+	active       int
+	since        time.Time
+	requests     int
+	nextTransfer [2]time.Time
+}
+
+func (l *TaskLimits) enter() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if time.Since(l.since) >= time.Second {
+		l.since = time.Now()
+		l.requests = 0
+	}
+	if l.active >= 16 || l.requests >= 64 {
+		return false
+	}
+	l.active++
+	l.requests++
+	return true
+}
+func (l *TaskLimits) leave() { l.mu.Lock(); l.active--; l.mu.Unlock() }
+
 type Proxy struct {
+	Limits          *TaskLimits
 	Task, Node, Dir string
 	Allowed         map[string]bool
 	policy          func() string
@@ -72,7 +135,7 @@ func New(task, node, dir string, allow []string, policy func() string) *Proxy {
 			allowed[h] = true
 		}
 	}
-	return &Proxy{Task: task, Node: node, Dir: dir, Allowed: allowed, policy: policy, slots: make(chan struct{}, 4), client: &http.Client{Timeout: 45 * time.Second, Transport: &http.Transport{DialContext: dial, DisableCompression: true, MaxIdleConnsPerHost: 2, ResponseHeaderTimeout: 8 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	return &Proxy{Limits: &TaskLimits{}, Task: task, Node: node, Dir: dir, Allowed: allowed, policy: policy, slots: make(chan struct{}, 4), client: &http.Client{Timeout: 45 * time.Second, Transport: &http.Transport{DialContext: dial, DisableCompression: true, MaxIdleConnsPerHost: 2, ResponseHeaderTimeout: 8 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	select {
@@ -82,6 +145,11 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "busy", 429)
 		return
 	}
+	if !p.Limits.enter() {
+		http.Error(w, "task egress limit reached", 429)
+		return
+	}
+	defer p.Limits.leave()
 	policy := p.policy()
 	if policy != "pull-only" && policy != "audited" {
 		http.Error(w, "network policy denied", 403)
@@ -122,7 +190,15 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid destination", 403)
 		return
 	}
+	if !validConditions(r.Header) {
+		http.Error(w, "invalid conditional request headers", 400)
+		return
+	}
 	host := strings.ToLower(target.Hostname())
+	if len(host) > 253 || !hostName.MatchString(host) || net.ParseIP(host) != nil {
+		http.Error(w, "DNS hostname required", 403)
+		return
+	}
 	if policy == "pull-only" && !p.Allowed[host] {
 		http.Error(w, "registry denied", 403)
 		return
@@ -218,6 +294,31 @@ func (p *Proxy) trim(limit int64) error {
 	}
 	return nil
 }
+
+// Share a 16 Mbit/s budget per direction across this task's CONNECT streams.
+func (l *TaskLimits) transfer(dst io.Writer, src io.Reader, direction int) {
+	const bytesPerSecond = 2_000_000
+	var buf [16 << 10]byte
+	for {
+		n, err := src.Read(buf[:])
+		if n > 0 {
+			l.mu.Lock()
+			at := l.nextTransfer[direction]
+			if now := time.Now(); at.Before(now) {
+				at = now
+			}
+			l.nextTransfer[direction] = at.Add(time.Duration(n) * time.Second / bytesPerSecond)
+			l.mu.Unlock()
+			time.Sleep(time.Until(at))
+			if _, writeErr := dst.Write(buf[:n]); writeErr != nil {
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
 func (p *Proxy) tunnel(w http.ResponseWriter, r *http.Request) {
 	h, port, e := net.SplitHostPort(r.Host)
 	if e != nil || port != "443" {
@@ -249,8 +350,8 @@ func (p *Proxy) tunnel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	done := make(chan struct{})
-	go func() { defer close(done); io.Copy(peer, buf); peer.Close() }()
-	io.Copy(client, peer)
+	go func() { defer close(done); p.Limits.transfer(peer, buf, 0); peer.Close() }()
+	p.Limits.transfer(client, peer, 1)
 	client.Close()
 	<-done
 }

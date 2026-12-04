@@ -27,6 +27,7 @@ func (c *Core) monitor(id string, b *live, exit <-chan struct{}) {
 	nodes := map[string]*runtime.Node{}
 	pss := map[string]*int64{}
 	workspace := c.workspace(id)
+	var quotaError string
 	last := time.Now()
 	for {
 		select {
@@ -69,7 +70,15 @@ func (c *Core) monitor(id string, b *live, exit <-chan struct{}) {
 				memory += m.Memory
 				limit += m.Limit
 			}
-			used, maxQ, _ := c.Runtime.Quota(workspace)
+			used, maxQ, quotaErr := c.Runtime.Quota(workspace)
+			if quotaErr != nil {
+				if msg := quotaErr.Error(); msg != quotaError {
+					c.event(id, "runtime.error", textData("read workspace quota: "+msg))
+					quotaError = msg
+				}
+			} else {
+				quotaError = ""
+			}
 			data := telemetrySample{Quota: used, QuotaLimit: maxQ, PSS: pss}
 			if measured {
 				data.RAM = &memory

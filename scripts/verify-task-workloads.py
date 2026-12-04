@@ -85,7 +85,7 @@ def verify_live_log(pool, execute, api, base, route, task, workspace, token):
 def verify_web_stream(directory, **options):
     node = os.environ.get("SBOX_QUALIFY_NODE", "node")
     subprocess.run([node, repo / "web/scripts/verify-live-workload-log.mjs"], cwd=directory,
-                   input=json.dumps(options), text=True, check=True, timeout=20)
+                   input=json.dumps(options), text=True, check=True, timeout=35)
 
 
 def verify_terminal(api, base, token, tasks):
@@ -175,9 +175,10 @@ def observe_mesh_uplinks(bridge):
     with contextlib.ExitStack() as stack:
         captures = []
         for dev in sorted(interfaces):
-            process = subprocess.Popen(["tcpdump", "-i", dev, "-p", "-Q", "out", "-n", "-s", "64", "-c", "1",
+            capture = stack.enter_context(tempfile.TemporaryFile())
+            process = subprocess.Popen(["tcpdump", "-U", "-w", "-", "-i", dev, "-p", "-Q", "out", "-n", "-s", "64", "-c", "1",
                                         "net", "10.82.0.0/24"],
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                                       stdout=capture, stderr=subprocess.PIPE, text=True,
                                        env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
             def stop(p):
                 if p.poll() is None:
@@ -201,18 +202,19 @@ def observe_mesh_uplinks(bridge):
                 startup.extend(chunk)
             if b"listening on " not in startup:
                 raise RuntimeError(f"default uplink capture did not arm on {dev}: {startup.decode(errors='replace').strip()}")
-            captures.append((dev, process))
+            captures.append((dev, process, capture))
         initial = tracked()
         yield
         final = tracked()
         print(f"MEASURE loaded br-lab conntrack entries {initial} -> {final}", flush=True)
-        for dev, process in captures:
+        for dev, process, capture in captures:
             if process.poll() is None:
                 process.send_signal(signal.SIGINT)
             _, summary = process.communicate(timeout=5)
             print(f"MEASURE default host uplink {dev} outgoing mesh packets: {summary.strip()}", flush=True)
-            if process.returncode != 0 or not all(re.search(r"(?m)^0 packets? " + item, summary)
-                                                   for item in ("captured", "received by filter", "dropped by kernel")):
+            pcap_bytes = capture.tell()
+            print(f"MEASURE {dev} capture bytes={pcap_bytes} (empty pcap header=24)", flush=True)
+            if process.returncode != 0 or pcap_bytes != 24 or not re.search(r"(?m)^0 packets? dropped by kernel", summary):
                 raise RuntimeError(f"mesh containment failed on {dev}")
         if final != initial:
             raise RuntimeError("conntrack changed during the isolated mesh load")
@@ -323,7 +325,8 @@ class Model(http.server.BaseHTTPRequestHandler):
         self.server.started.set()
         if self.server.complete_turn:
             if self.server.release.wait(10):
-                usage = {"prompt_tokens": 32768, "completion_tokens": request.get("max_tokens") or request["max_completion_tokens"]}
+                output = request.get("max_tokens") or request["max_completion_tokens"]
+                usage = {"prompt_tokens": self.server.expected_total - output, "completion_tokens": output}
                 with contextlib.suppress(OSError):
                     self.wfile.write(b"data: " + json.dumps({"choices": [], "usage": usage}).encode() + b"\n\ndata: [DONE]\n\n")
             return
@@ -378,9 +381,10 @@ def exercise(data, runtime, model, gate, trace_go_gc):
                 raise RuntimeError(f"{req.get_method()} {route or '/'} returned {error.code}: {detail}") from error
 
         task = route = directory = None
+        level = "L2" if gate == "interrupt-l2" else "L1"
         if gate != "loaded-api":
             task = api("", {"name": "local workload qualification", "network": "lab-mesh", "token_limit": 3000000,
-                            "nodes": [{"name": name, "level": "L1"} for name in ("worker", "peer")]})["id"]
+                            "nodes": [{"name": name, "level": level} for name in ("worker", "peer")]})["id"]
             route = "/" + task
             directory = data / "tasks" / task
 
@@ -405,7 +409,7 @@ def exercise(data, runtime, model, gate, trace_go_gc):
                 raise RuntimeError("production Pi did not reach the local model fixture")
 
         status = []
-        if gate in {"all", "interrupt"}:
+        if gate in {"all", "interrupt", "interrupt-l2"}:
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
                 samples = []
                 for i in range(24):
@@ -425,9 +429,11 @@ def exercise(data, runtime, model, gate, trace_go_gc):
                         raise RuntimeError("task did not quiesce after interrupt")
                     samples.append((time.perf_counter() - start) * 1000)
                 p95 = sorted(samples)[math.ceil(.95 * len(samples)) - 1]
-                print(f"MEASURE production REST/Pi/crun/Guest interrupt n=24 P95={p95:.3f} ms", flush=True)
+                print(f"MEASURE production REST/Pi/{level}/Guest interrupt n=24 P95={p95:.3f} ms", flush=True)
                 status.append(int(p95 > 50))
 
+                if gate == "interrupt-l2":
+                    return int(p95 > 50)
                 model.complete_turn = True
                 prompt()
                 job = pool.submit(execute, ["sh", "-c", "touch out/limit-ready; sleep 15 & wait"])
@@ -438,6 +444,7 @@ def exercise(data, runtime, model, gate, trace_go_gc):
                     time.sleep(.005)
                 current = api(route)
                 reserved = current["reserved_tokens"]
+                model.expected_total = reserved
                 cap = current["used_tokens"] + current.get("estimated_tokens", 0) + reserved
                 api(route, {"token_limit": cap}, "PATCH")
                 model.release.set()
@@ -458,6 +465,26 @@ def exercise(data, runtime, model, gate, trace_go_gc):
                 model.complete_turn = False
                 prompt()
                 verify_live_log(pool, execute, api, base, route, task, directory / "workspace", token)
+                benchmark = """import os, time
+end = time.monotonic() + 20
+while not os.path.exists("out/browser-log-start"):
+    if time.monotonic() > end: raise TimeoutError("browser did not subscribe")
+    time.sleep(.02)
+start = time.monotonic()
+for i in range(1000):
+    print("SBOX_BROWSER_LOG_RUN", i, "x"*128, flush=True)
+    time.sleep(max(0, start + (i + 1) / 250 - time.monotonic()))
+"""
+                measured_job = pool.submit(execute, ["python3", "-c", benchmark], 25)
+                try:
+                    verify_web_stream(directory / "workspace", base=base, token=token, task=task, benchmark=True)
+                except (subprocess.SubprocessError, OSError) as error:
+                    print(f"FAIL production browser log: {error}", flush=True)
+                    status.append(1)
+                finally:
+                    (directory / "workspace/out/browser-log-start").touch(exist_ok=True)
+                if measured_job.result(timeout=8)["exit_code"] != 0:
+                    status.append(1)
                 api(route + "/interrupt", {})
 
         if gate in {"all", "pid-limit", "oom-recovery"}:
@@ -488,8 +515,24 @@ def exercise(data, runtime, model, gate, trace_go_gc):
             time.sleep(ISOLATION_WARMUP_SECONDS)
             if gate in {"all", "pid-limit"}:
                 observer_env["SBOX_OBSERVE_EVENT"] = "pid_limit"
-                command = ["true"]
-                reference_window(command, 3)
+                # One parent, at most 40 children, all inside the admitted compute node.
+                program = """import errno, subprocess, sys
+children = []
+limited = False
+try:
+    for _ in range(40):
+        try:
+            children.append(subprocess.Popen(["sleep", "1"]))
+        except OSError as failure:
+            if failure.errno != errno.EAGAIN: raise
+            limited = True
+            break
+finally:
+    for child in children: child.wait()
+print(f"children={len(children)}/40 admission_limited={limited}")
+sys.exit(0 if limited == (sys.argv[1] == "limited") else 1)
+"""
+                reference_window(["python3", "-c", program, "reference"], 6)
                 with subprocess.Popen(observer_args, env=observer_env,
                                       stdout=subprocess.PIPE, text=True) as observer:
                     ready = observer.stdout.readline()
@@ -497,10 +540,15 @@ def exercise(data, runtime, model, gate, trace_go_gc):
                         raise RuntimeError("isolation observer failed to arm: " + ready)
                     limit = group / "pids.max"
                     initial = limit.read_text()
+                    current = int((group / "pids.current").read_text())
+                    if initial.strip() == "max" or int(initial) < current + 42:
+                        raise RuntimeError("PID qualification requires an isolated node with room for its bounded reference")
                     try:
-                        limit.write_text((group / "pids.current").read_text())
-                        with contextlib.suppress(RuntimeError):
-                            execute(command, 3)
+                        limit.write_text(str(current + 24))
+                        measured = execute(["python3", "-c", program, "limited"], 6)
+                        print("MEASURE bounded child admission", measured["head"], flush=True)
+                        if measured["exit_code"] != 0:
+                            raise RuntimeError("guest child admission did not report its PID limit")
                     finally:
                         limit.write_text(initial)
                     print(ready + observer.communicate(timeout=18)[0], end="", flush=True)
@@ -558,7 +606,7 @@ def exercise(data, runtime, model, gate, trace_go_gc):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--gate", choices=("all", "interrupt", "pid-limit", "oom-recovery", "loaded-api"), default="all")
+    parser.add_argument("--gate", choices=("all", "interrupt", "interrupt-l2", "pid-limit", "oom-recovery", "loaded-api"), default="all")
     parser.add_argument("--trace-go-gc", action="store_true", help="emit diagnostic Go GC timing for the hosted daemon")
     args = parser.parse_args()
     hardware = os.environ.get("SBOX_HARDWARE_DIR")

@@ -11,7 +11,7 @@ import type { Branch, Feed } from './stream'
 const rowHeight = 40
 const overscan = 6
 
-type TimelineRow = { key: string; label: string; at?: string; depth: number; snapshot?: Snapshot }
+type TimelineRow = { key: string; label: string; at?: string; depth: number; parentLane?: number; snapshot?: Snapshot }
 type NativePage = { entries: Branch[]; next?: string }
 
 function useHistoryWindow(count: number) {
@@ -96,29 +96,27 @@ function arrangeTimeline(native: ReadonlyMap<string, Branch>, events: readonly B
   }
   const snapshotsById = new Map(snapshots.map((snapshot) => [snapshot.id, snapshot]))
   const snapshotsByLeaf = new Map(snapshots.filter((snapshot) => snapshot.session_node_id).map((snapshot) => [snapshot.session_node_id, snapshot]))
-  const seen = new Set<string>()
-  const depthOf = (parent?: string) => {
-    seen.clear()
-    let depth = 0
-    for (let id = parent; id && !seen.has(id) && depth < 8; depth++) {
-      seen.add(id)
-      const branch = branches.get(id)
-      const snapshot = snapshotsById.get(id)
-      if (!branch && !snapshot) break
-      id = branch?.parent ?? snapshot?.parent_id
-    }
-    return depth
+  const lanes = new Map<string, number>()
+  const continued = new Set<string>()
+  let nextLane = 0
+  function track(id: string, parent?: string) {
+    const parentLane = parent ? lanes.get(parent) : undefined
+    const lane = parent && parentLane !== undefined && !continued.has(parent) ? parentLane : nextLane++
+    if (parent) continued.add(parent)
+    lanes.set(id, lane)
+    return { depth: Math.min(lane, 8), parentLane: parentLane === undefined ? undefined : Math.min(parentLane, 8) }
   }
   const linked = new Set<string>()
   const rows: TimelineRow[] = []
   for (const branch of branches.values()) {
     const possible = (branch.snapshot ? snapshotsById.get(branch.snapshot) : undefined) ?? snapshotsByLeaf.get(branch.id)
     const snapshot = possible && !linked.has(possible.id) ? possible : undefined
-    if (snapshot) linked.add(snapshot.id)
-    rows.push({ key: snapshot ? `snapshot:${snapshot.id}` : `branch:${branch.id}`, label: branch.label, at: branch.at, depth: depthOf(branch.parent), snapshot })
+    const position = track(branch.id, branch.parent)
+    if (snapshot) { linked.add(snapshot.id); lanes.set(snapshot.id, position.depth) }
+    rows.push({ key: snapshot ? `snapshot:${snapshot.id}` : `branch:${branch.id}`, label: branch.label, at: branch.at, ...position, snapshot })
   }
   for (const snapshot of snapshots) {
-    if (!linked.has(snapshot.id)) rows.push({ key: `snapshot:${snapshot.id}`, label: snapshot.tag, at: snapshot.at ?? snapshot.created_at, depth: depthOf(snapshot.parent_id), snapshot })
+    if (!linked.has(snapshot.id)) rows.push({ key: `snapshot:${snapshot.id}`, label: snapshot.tag, at: snapshot.at ?? snapshot.created_at, ...track(snapshot.id, snapshot.parent_id), snapshot })
   }
   return rows.sort((left, right) => {
     const a = left.at ?? ''
@@ -127,7 +125,7 @@ function arrangeTimeline(native: ReadonlyMap<string, Branch>, events: readonly B
   })
 }
 
-export function Timeline({ taskId, visible, snapshots, loaded, feed, error, pending, linkedSnapshot, restore, navigate }: {
+export function Timeline({ taskId, visible, snapshots, loaded, feed, error, pending, linkedSnapshot, head, restore, navigate }: {
   taskId: string
   visible: boolean
   snapshots: readonly Snapshot[]
@@ -135,6 +133,7 @@ export function Timeline({ taskId, visible, snapshots, loaded, feed, error, pend
   feed: Feed
   error: string
   pending: boolean
+  head?: string
   linkedSnapshot?: string
   restore: (snapshot: Snapshot) => void
   navigate: (location: WorkbenchLocation) => void
@@ -192,7 +191,7 @@ export function Timeline({ taskId, visible, snapshots, loaded, feed, error, pend
       <div className="timeline-list" role="list" aria-label="Session history and snapshots" aria-busy={loading} style={{ height: rows.length * rowHeight }}>
         {indices.map((index) => {
           const row = rows[index]!
-          return <TimelineItem key={row.key} row={row} index={index} size={next ? -1 : rows.length} taskId={taskId} selected={index === selected} pending={pending} navigate={navigate} restore={restore} />
+          return <TimelineItem key={row.key} row={row} head={!!head && row.snapshot?.id === head} index={index} size={next ? -1 : rows.length} taskId={taskId} selected={index === selected} pending={pending} navigate={navigate} restore={restore} />
         })}
       </div>
       {!rows.length && !loading && !failed && !error && <div className="empty-state"><Copy size={25} /><h2>No history or snapshots</h2></div>}
@@ -208,17 +207,21 @@ export function Timeline({ taskId, visible, snapshots, loaded, feed, error, pend
   </div>
 }
 
-const TimelineItem = memo(function TimelineItem({ row, index, size, taskId, selected, pending, navigate, restore }: {
-  row: TimelineRow; index: number; size: number; taskId: string; selected: boolean; pending: boolean
+const TimelineItem = memo(function TimelineItem({ row, head, index, size, taskId, selected, pending, navigate, restore }: {
+  row: TimelineRow; head: boolean; index: number; size: number; taskId: string; selected: boolean; pending: boolean
   navigate: (location: WorkbenchLocation) => void; restore: (snapshot: Snapshot) => void
 }) {
   const snapshot = row.snapshot
   const target = snapshot ? { task: taskId, view: 'Timeline' as const, snapshot: snapshot.id } : undefined
-  const details = <><span className="timeline-thread" aria-hidden="true" /><span className="timeline-name" title={row.label}>{row.label}</span><time className="numeric" dateTime={row.at}>{clock(row.at)}</time></>
+  const details = <><svg aria-hidden="true" width={Math.max(row.depth, row.parentLane ?? 0)*9+12} height="40" className="history-lanes">
+    {row.parentLane !== undefined && <path d={`M ${row.parentLane*9+5} 0 L ${row.depth*9+5} 20`} stroke="currentColor" fill="none" />}
+    <circle cx={row.depth*9+5} cy="20" r="3" fill="currentColor" />
+  </svg><span className="timeline-name" title={row.label}>{row.label}</span>{head && <small>HEAD</small>}<time className="numeric" dateTime={row.at}>{clock(row.at)}</time></>
   return <div className="history-item" role="listitem" aria-posinset={index + 1} aria-setsize={size} tabIndex={-1} data-history-index={index}
     style={{ top: index * rowHeight, '--depth': row.depth } as CSSProperties}>
     {snapshot && target ? <>
-      <button type="button" className="timeline-row" aria-label={`Restore ${snapshot.tag}`} onClick={() => restore(snapshot)} disabled={pending}>{details}<span className="timeline-action"><RotateCcw size={13} /> Restore</span></button>
+      <button type="button" className="timeline-row" aria-label={`Select ${snapshot.tag}`} onClick={() => navigate(target)}>{details}</button>
+      <button className="button" type="button" aria-label={`Restore ${snapshot.tag}`} onClick={() => restore(snapshot)} disabled={pending}><RotateCcw size={13} /> Restore</button>
       <a className="icon-button timeline-link" href={workbenchUrl(target)} title={`Link to ${snapshot.tag}`} aria-label={`Link to ${snapshot.tag}`} aria-current={selected ? 'location' : undefined} onClick={(event) => {
         if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
         event.preventDefault()
@@ -231,6 +234,8 @@ const TimelineItem = memo(function TimelineItem({ row, index, size, taskId, sele
 export function SnapshotPicker({ snapshots, loaded, error, pending, restore }: {
   snapshots: readonly Snapshot[]; loaded: boolean; error: string; pending: boolean; restore: (snapshot: Snapshot) => void
 }) {
+  const [selected, select] = useState<string>()
+  const choice = snapshots.find((item) => item.id === selected)
   const { scroller, indices, measure, handleKey, setFocused } = useHistoryWindow(snapshots.length)
   return <div className="dialog-form snapshot-picker">
     <div className="snapshot-list" ref={scroller} tabIndex={snapshots.length ? 0 : -1} role="region" aria-label="Available snapshots" onScroll={measure} onKeyDown={handleKey} {...rowFocus(scroller, setFocused)}>
@@ -238,10 +243,12 @@ export function SnapshotPicker({ snapshots, loaded, error, pending, restore }: {
         {indices.map((index) => {
           const snapshot = snapshots[index]!
           return <div className="history-item" key={snapshot.id} role="listitem" aria-posinset={index + 1} aria-setsize={snapshots.length} data-history-index={index} tabIndex={-1} style={{ top: index * rowHeight }}>
-            <button className="button snapshot-option" type="button" onClick={() => restore(snapshot)} disabled={pending}><RotateCcw size={14} /><span>{snapshot.tag}</span><time className="numeric" dateTime={snapshot.at ?? snapshot.created_at}>{clock(snapshot.at ?? snapshot.created_at)}</time></button>
+            <button className="button snapshot-option" aria-pressed={snapshot.id === selected} type="button" onClick={() => select(snapshot.id)} disabled={pending}><RotateCcw size={14} /><span>{snapshot.tag}</span><time className="numeric" dateTime={snapshot.at ?? snapshot.created_at}>{clock(snapshot.at ?? snapshot.created_at)}</time></button>
           </div>
         })}
       </div> : <p className={error ? 'form-error' : 'muted'} role={error ? 'alert' : 'status'}>{error || (loaded ? 'No snapshots' : 'Loading snapshots…')}</p>}
     </div>
+    {choice && <p>{choice.tag} · {choice.at ?? choice.created_at}</p>}
+    <button className="button" type="button" disabled={!choice || pending} onClick={() => choice && restore(choice)}>Restore selected snapshot</button>
   </div>
 }

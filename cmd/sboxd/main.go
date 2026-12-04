@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -180,6 +181,28 @@ func run() error {
 		return e
 	}
 	cfg := proxy.Config{Origin: os.Getenv("SBOX_MODEL_ORIGIN"), Key: key, Tariff: proxy.Tariff{Model: os.Getenv("SBOX_MODEL"), MaxInput: price("MODEL_INPUT_LIMIT"), Input: price("INPUT_NUSD"), Cached: price("CACHED_NUSD"), CacheWrite: price("CACHE_WRITE_NUSD"), Output: price("OUTPUT_NUSD")}}
+	if raw := os.Getenv("SBOX_MODEL_TARIFFS"); raw != "" {
+		var tariffs []json.RawMessage
+		if err := json.Unmarshal([]byte(raw), &tariffs); err != nil {
+			log.Fatal("SBOX_MODEL_TARIFFS must be a JSON tariff array")
+		}
+		cfg.Models = make(map[string]proxy.Tariff, len(tariffs))
+		for _, raw := range tariffs {
+			price := proxy.Tariff{Input: -1, Cached: -1, CacheWrite: -1, Output: -1}
+			if err := json.Unmarshal(raw, &price); err != nil {
+				return fmt.Errorf("invalid additional model tariff: %w", err)
+			}
+			check := cfg
+			check.Tariff = price
+			if err := check.Check(); err != nil {
+				log.Fatal(err)
+			}
+			if _, ok := cfg.Models[price.Model]; ok || price.Model == cfg.Tariff.Model {
+				log.Fatal("duplicate model tariff")
+			}
+			cfg.Models[price.Model] = price
+		}
+	}
 	if cfg.Key != "" {
 		if e = cfg.Check(); e != nil {
 			return e

@@ -29,12 +29,24 @@ type Tariff struct {
 type Config struct {
 	Origin, Key string
 	Tariff      Tariff
+	Models      map[string]Tariff
 }
 
 func (p Tariff) Unpriced() bool {
 	return p.Input == -1 && p.Output == -1 && p.Cached == -1 && p.CacheWrite == -1
 }
 
+func (c Config) SupportsUSDBudget() bool {
+	if c.Tariff.Unpriced() {
+		return false
+	}
+	for _, tariff := range c.Models {
+		if tariff.Unpriced() {
+			return false
+		}
+	}
+	return true
+}
 func (c Config) Check() error {
 	u, e := url.Parse(c.Origin)
 	p := c.Tariff
@@ -73,6 +85,7 @@ func reject(w http.ResponseWriter, code int, msg string) {
 }
 
 type request struct {
+	Messages    []struct{ Content json.RawMessage }
 	Tools       []struct{ Type string }
 	WebSearch   json.RawMessage `json:"web_search_options"`
 	ServiceTier string          `json:"service_tier"`
@@ -111,9 +124,21 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	raw, e := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<20))
 	var in request
-	if e != nil || json.Unmarshal(raw, &in) != nil || in.Model != c.Tariff.Model || in.N > 1 || in.N < 0 {
+	if e != nil || json.Unmarshal(raw, &in) != nil || in.N > 1 || in.N < 0 {
 		reject(w, 400, "invalid request or unpriced model")
 		return
+	}
+	if in.Model != c.Tariff.Model {
+		price, ok := c.Models[in.Model]
+		if !ok || price.Model != in.Model {
+			reject(w, 400, "model is not enabled")
+			return
+		}
+		c.Tariff = price
+		if err := c.Check(); err != nil {
+			reject(w, 503, err.Error())
+			return
+		}
 	}
 	if !in.tokenPriced() {
 		reject(w, 400, "unpriced provider service or tool")
@@ -130,9 +155,19 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	p := c.Tariff
 	if p.Unpriced() {
+		task, err := h.Store.Get(h.Task)
+		if err != nil {
+			reject(w, 503, "accounting unavailable")
+			return
+		}
+		if task.Budget > 0 {
+			reject(w, 409, "USD budget requires a priced model")
+			return
+		}
 		p.Input, p.Output, p.CacheWrite, p.Cached = 0, 0, 0, 0
 	}
-	held := state.Usage{Tokens: p.MaxInput + maxOutput, NUSD: p.MaxInput*max(p.Cached, p.CacheWrite, p.Input) + maxOutput*p.Output}
+	input := in.reserveInput(int64(len(raw)), p.MaxInput)
+	held := state.Usage{Tokens: input + maxOutput, NUSD: input*max(p.Cached, p.CacheWrite, p.Input) + maxOutput*p.Output}
 	pause := sync.OnceFunc(h.Pause)
 	if e = h.Store.Reserve(h.Task, held); e != nil {
 		if errors.Is(e, state.ErrBudget) {
@@ -187,7 +222,14 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	upstream.Header.Set("Content-Type", "application/json")
 	if r.URL.Path == "/v1/messages" {
 		upstream.Header.Set("x-api-key", c.Key)
-		upstream.Header.Set("anthropic-version", "2023-06-01")
+		version := r.Header.Get("anthropic-version")
+		if version == "" {
+			version = "2023-06-01"
+		}
+		upstream.Header.Set("anthropic-version", version)
+		for _, beta := range r.Header.Values("anthropic-beta") {
+			upstream.Header.Add("anthropic-beta", beta)
+		}
 	} else {
 		upstream.Header.Set("Authorization", "Bearer "+c.Key)
 	}
@@ -348,6 +390,29 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // Provider-run tools and non-token tariffs require separate pricing. User-defined
 // functions execute inside the task and do not introduce a provider-side fee.
+// Plain text has a bounded wire representation. Remote media and unknown
+// content blocks retain the configured maximum regardless of their URL length.
+func (r request) reserveInput(size, ceiling int64) int64 {
+	if len(r.Messages) == 0 {
+		return ceiling
+	}
+	for _, m := range r.Messages {
+		if len(m.Content) > 0 && m.Content[0] == '"' {
+			continue
+		}
+		var parts []struct{ Type string }
+		if json.Unmarshal(m.Content, &parts) != nil || len(parts) == 0 {
+			return ceiling
+		}
+		for _, part := range parts {
+			if part.Type != "text" {
+				return ceiling
+			}
+		}
+	}
+	return min(ceiling, 2*size+512+32*int64(len(r.Messages)))
+}
+
 func (r request) tokenPriced() bool {
 	if len(r.WebSearch) > 0 {
 		return false

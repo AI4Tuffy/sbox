@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"sbox/internal/agent"
+	"sbox/internal/proxy"
 	rt "sbox/internal/runtime"
 	"sbox/internal/state"
 )
@@ -452,4 +453,67 @@ func assertRealPiMigratesArchive(t *testing.T, ctx context.Context, s *agent.Ses
 		t.Fatalf("Pi migration modified the immutable source: %v", err)
 	}
 	t.Log("real Pi opened a migrated v2 archive as an independent v3 session")
+}
+
+func TestSnapshotRetentionPreservesPiAndRestoredBranch(t *testing.T) {
+	dir := t.TempDir()
+	db, err := state.Open(filepath.Join(dir, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	c := New(db, rt.New(rt.ConfigFromEnv()), dir, "test", proxy.Config{})
+	defer c.Close()
+	task, err := c.create(createInput{Name: "retention"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(dir, "snapshots", task.ID)
+	old := time.Now().AddDate(0, 0, -32).Format(time.RFC3339Nano)
+	for _, id := range []string{"first", "second", "third", "latest"} {
+		if err := os.MkdirAll(filepath.Join(root, id), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.RecordSnapshot(task.ID, state.Snapshot{ID: id, At: old}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.RecordSnapshot(task.ID, state.Snapshot{ID: "second", At: old}, true); err != nil {
+		t.Fatal(err)
+	}
+	sessions := filepath.Join(filepath.Dir(c.workspace(task.ID)), "agent-sessions")
+	if err := os.Mkdir(sessions, 0700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(sessions, "user.jsonl")
+	if err := os.WriteFile(file, []byte("Pi"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RetireSnapshot(task.ID, "first"); err != nil {
+		t.Fatal(err)
+	} // crash before unlink
+	if err := c.pruneSnapshots(task.ID, time.Now().AddDate(0, 0, -30), ""); err != nil {
+		t.Fatal(err)
+	}
+	points, err := db.Snapshots(task.ID)
+	if err != nil || len(points) != 2 || points[0].ID != "second" || points[1].ID != "latest" {
+		t.Fatalf("points %v %v", points, err)
+	}
+	for _, id := range []string{"first", "third"} {
+		if _, err := os.Stat(filepath.Join(root, id)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(id, err)
+		}
+	}
+	if err := c.pruneSnapshots(task.ID, time.Time{}, "second"); err == nil {
+		t.Fatal("retired selected snapshot")
+	}
+	if b, err := os.ReadFile(file); err != nil || string(b) != "Pi" {
+		t.Fatal("automated cleanup changed the Pi file")
+	}
+	if err := c.deletePiSession(task.ID, "user.jsonl"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
 }

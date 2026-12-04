@@ -13,8 +13,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
+	"text/template"
 	"time"
 
 	"sbox/internal/agent"
@@ -77,7 +79,9 @@ func (b *live) finishTurn() {
 
 func New(store *state.Store, m *rt.Manager, data, token string, p proxy.Config) *Core {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Core{Store: store, Runtime: m, Data: data, Token: token, Proxy: p, lives: map[string]*live{}, ctx: ctx, cancel: cancel}
+	core := &Core{Store: store, Runtime: m, Data: data, Token: token, Proxy: p, lives: map[string]*live{}, ctx: ctx, cancel: cancel}
+	core.workers.Go(core.retainSnapshots)
+	return core
 }
 func (c *Core) box(id string) *live {
 	c.mu.Lock()
@@ -105,7 +109,8 @@ func validConfig(engine, network string) bool {
 
 type nodeInput struct {
 	Name, Level    string
-	SourceReadOnly bool `json:"source_read_only"`
+	KernelProfile  string `json:"kernel_profile,omitempty"`
+	SourceReadOnly bool   `json:"source_read_only"`
 }
 type createInput struct {
 	Name, Engine, Network string
@@ -128,7 +133,7 @@ func (c *Core) create(in createInput) (state.Task, error) {
 	if in.TokenLimit != nil {
 		t.TokenLimit = *in.TokenLimit
 	}
-	if t.Budget > 0 && c.Proxy.Tariff.Unpriced() {
+	if t.Budget > 0 && !c.Proxy.SupportsUSDBudget() {
 		return t, invalid("USD budget requires configured prices; use token_limit for this model")
 	}
 	if t.Name == "" || len(t.Name) > 120 || !validConfig(t.Engine, t.Network) || t.TokenLimit < 1 || t.TokenLimit > state.MaxTokenLimit || t.Budget < 0 || t.Budget > 1e6 || len(in.Nodes) > 64 {
@@ -142,8 +147,11 @@ func (c *Core) create(in createInput) (state.Task, error) {
 		if seen[n.Name] || !safeName.MatchString(n.Name) || (n.Level != "L1" && n.Level != "L2" && n.Level != "L3") {
 			return t, invalid("invalid or duplicate node")
 		}
+		if n.KernelProfile != "" && (n.Level != "L3" || !safeName.MatchString(n.KernelProfile) || !filepath.IsAbs(os.Getenv("SBOX_L3_PROFILE_"+n.KernelProfile))) {
+			return t, invalid("unknown L3 kernel profile")
+		}
 		seen[n.Name] = true
-		t.Nodes = append(t.Nodes, state.Node{Name: n.Name, Level: n.Level, SourceReadOnly: n.SourceReadOnly, State: "STOPPED"})
+		t.Nodes = append(t.Nodes, state.Node{Name: n.Name, Level: n.Level, KernelProfile: n.KernelProfile, SourceReadOnly: n.SourceReadOnly, State: "STOPPED"})
 	}
 	dir := filepath.Dir(c.workspace(t.ID))
 	if e := os.MkdirAll(c.workspace(t.ID), 0700); e != nil {
@@ -259,7 +267,7 @@ func (c *Core) stopNode(ctx context.Context, b *live, name string, n *rt.Node) e
 	}
 	return nil
 }
-func (c *Core) unix(b *live, path string, h http.Handler) error {
+func (c *Core) unix(id string, b *live, path string, h http.Handler) error {
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -279,11 +287,23 @@ func (c *Core) unix(b *live, path string, h http.Handler) error {
 	b.mu.Lock()
 	b.servers = append(b.servers, srv)
 	b.mu.Unlock()
-	go func() {
-		if e := srv.Serve(ln); e != nil && !errors.Is(e, http.ErrServerClosed) {
-			panic(e)
+	c.workers.Go(func() {
+		err := srv.Serve(ln)
+		if err == nil || errors.Is(err, http.ErrServerClosed) {
+			return
 		}
-	}()
+		b.op.Lock()
+		defer b.op.Unlock()
+		b.mu.Lock()
+		current := slices.Contains(b.servers, srv)
+		b.mu.Unlock()
+		if current {
+			c.event(id, "runtime.error", textData(fmt.Sprintf("serve task socket %s: %v", filepath.Base(path), err)))
+			if failure := errors.Join(c.release(id, b, true), c.set(id, "FAILED")); failure != nil {
+				log.Printf("task %s socket cleanup: %v", id, failure)
+			}
+		}
+	})
 	return nil
 }
 func (c *Core) start(ctx context.Context, t state.Task, b *live, restoring bool) error {
@@ -292,7 +312,9 @@ func (c *Core) start(ctx context.Context, t state.Task, b *live, restoring bool)
 		return conflict(err.Error())
 	}
 	var piSession string
-	if t.Engine == "pi" && !restoring {
+	if t.Engine == "pi" && restoring {
+		piSession = sessionPrefix + "restore-bootstrap-" + state.ID() + ".jsonl"
+	} else if t.Engine == "pi" {
 		var err error
 		piSession, err = c.selectedPiSession(t.ID, workspace)
 		if err != nil {
@@ -305,10 +327,10 @@ func (c *Core) start(ctx context.Context, t state.Task, b *live, restoring bool)
 	dir := filepath.Dir(workspace)
 	ctl, model := filepath.Join(dir, "control.sock"), filepath.Join(dir, "model.sock")
 	fake := state.ID() + state.ID()
-	if e := c.unix(b, ctl, c.local(t.ID)); e != nil {
+	if e := c.unix(t.ID, b, ctl, c.local(t.ID)); e != nil {
 		return e
 	}
-	if e := c.unix(b, model, proxy.Handler{Store: c.Store, Task: t.ID, Token: fake, Config: c.Proxy, Client: proxy.Client(), Pause: func() { c.workers.Go(func() { c.pause(t.ID) }) }}); e != nil {
+	if e := c.unix(t.ID, b, model, proxy.Handler{Store: c.Store, Task: t.ID, Token: fake, Config: c.Proxy, Client: proxy.Client(), Pause: func() { c.workers.Go(func() { c.pause(t.ID) }) }}); e != nil {
 		return e
 	}
 	if e := c.instructions(t); e != nil {
@@ -325,7 +347,11 @@ func (c *Core) start(ctx context.Context, t state.Task, b *live, restoring bool)
 		} else if api != "anthropic-messages" {
 			return errors.New("invalid SBOX_MODEL_API")
 		}
-		config := map[string]any{"providers": map[string]any{"sbox": map[string]any{"baseUrl": base, "api": api, "apiKey": "SBOX_TASK_TOKEN", "models": []any{map[string]any{"id": c.Proxy.Tariff.Model, "contextWindow": c.Proxy.Tariff.MaxInput, "maxTokens": min(8192, c.Proxy.Tariff.MaxInput)}}}}}
+		models := []map[string]any{}
+		for _, p := range append([]proxy.Tariff{c.Proxy.Tariff}, slices.SortedFunc(maps.Values(c.Proxy.Models), func(a, b proxy.Tariff) int { return strings.Compare(a.Model, b.Model) })...) {
+			models = append(models, map[string]any{"id": p.Model, "contextWindow": p.MaxInput, "maxTokens": min(8192, p.MaxInput)})
+		}
+		config := map[string]any{"providers": map[string]any{"sbox": map[string]any{"baseUrl": base, "api": api, "apiKey": "SBOX_TASK_TOKEN", "models": models}}}
 		encoded, err := json.Marshal(config)
 		if err != nil {
 			return err
@@ -335,7 +361,21 @@ func (c *Core) start(ctx context.Context, t state.Task, b *live, restoring bool)
 		}
 	}
 	life, cancel := context.WithCancel(c.ctx)
-	cmd, e := c.Runtime.AgentCommand(life, rt.AgentSpec{TaskID: t.ID, Workspace: workspace, ControlSocket: ctl, ModelSocket: model, Argv: agent.Argv(t.Engine, c.Proxy.Tariff.Model, piSession), Env: []string{"PI_CODING_AGENT_DIR=/tmp/sbox-pi", "SBOX_TASK_TOKEN=" + fake, "ANTHROPIC_BASE_URL=http://127.0.0.1:8174", "OPENAI_BASE_URL=http://127.0.0.1:8174/v1", "ANTHROPIC_API_KEY=" + fake, "OPENAI_API_KEY=" + fake}})
+	argv := agent.Argv(t.Engine, c.Proxy.Tariff.Model, piSession)
+	if t.Engine == "claude" {
+		project := filepath.Join(dir, "agent-sessions", "claude", "projects", "-workspace")
+		entries, err := os.ReadDir(project)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		for _, entry := range entries {
+			if entry.Type().IsRegular() && strings.HasSuffix(entry.Name(), ".jsonl") {
+				argv = append(argv, "--continue")
+				break
+			}
+		}
+	}
+	cmd, e := c.Runtime.AgentCommand(life, rt.AgentSpec{TaskID: t.ID, Workspace: workspace, ControlSocket: ctl, ModelSocket: model, Argv: argv, Env: []string{"CLAUDE_CONFIG_DIR=/workspace/.sbox/sessions/claude", "PI_CODING_AGENT_DIR=/tmp/sbox-pi", "SBOX_TASK_TOKEN=" + fake, "ANTHROPIC_BASE_URL=http://127.0.0.1:8174", "OPENAI_BASE_URL=http://127.0.0.1:8174/v1", "ANTHROPIC_API_KEY=" + fake, "OPENAI_API_KEY=" + fake}})
 	if e != nil {
 		cancel()
 		return e
@@ -420,7 +460,7 @@ func (c *Core) startNodes(ctx context.Context, t state.Task, b *live, workspace 
 
 func taskNodeSpec(t state.Task, index int, workspace string) rt.NodeSpec {
 	node := t.Nodes[index]
-	return rt.NodeSpec{TaskID: t.ID, Name: node.Name, Level: node.Level, SourceReadOnly: node.SourceReadOnly,
+	return rt.NodeSpec{TaskID: t.ID, Name: node.Name, Level: node.Level, KernelProfile: node.KernelProfile, SourceReadOnly: node.SourceReadOnly,
 		Network: t.Network, NetworkSlot: index + 2, Workspace: workspace}
 }
 
@@ -433,14 +473,28 @@ func (c *Core) trackNodeLocked(id, name string, b *live, node *rt.Node) {
 func (c *Core) instructions(t state.Task) error {
 	dir := filepath.Dir(c.workspace(t.ID))
 	nodes := make([]string, 0, len(t.Nodes))
-	for _, n := range t.Nodes {
+	for i, n := range t.Nodes {
 		properties := n.Level
+		if t.Network == "lab-mesh" {
+			properties += ", " + rt.MeshAddress(i+2)
+		}
 		if n.SourceReadOnly {
 			properties += ", /workspace/src is read-only; write build outputs outside src"
 		}
 		nodes = append(nodes, n.Name+" ("+properties+")")
 	}
 	body := fmt.Sprintf("# SBOX task\n\nNodes: %s\nNetwork: %s\nRuntime layers: /opt/runtimes\nToken quota: %d of %d accounted at launch. For current values run sbx status.\nRun target commands with sbx exec NODE -- PROGRAM [ARGS...].\n", strings.Join(nodes, ", "), t.Network, t.AccountedTokens(), t.TokenLimit)
+	if path := os.Getenv("SBOX_INSTRUCTIONS_TEMPLATE"); path != "" {
+		tmpl, err := template.ParseFiles(path)
+		if err != nil {
+			return err
+		}
+		var rendered strings.Builder
+		if err = tmpl.Execute(&rendered, t); err != nil {
+			return err
+		}
+		body += "\n" + rendered.String()
+	}
 	return writeAgentInput(filepath.Join(dir, "instructions.md"), []byte(body))
 }
 
@@ -475,13 +529,14 @@ func (c *Core) watchNode(id, name string, b *live, n *rt.Node) {
 		session := b.agent
 		encoded, e := json.Marshal(diagnostic)
 		if e != nil {
-			panic(e)
+			c.event(id, "runtime.error", textData(e.Error()))
+		} else {
+			c.workers.Go(func() {
+				if e := session.Diagnostic("Node failure. The following JSON contains diagnostic output from the node.\n" + string(encoded)); e != nil {
+					c.event(id, "runtime.error", textData(e.Error()))
+				}
+			})
 		}
-		c.workers.Go(func() {
-			if e := session.Steer("Node failure. The following JSON contains diagnostic output from the node.\n" + string(encoded)); e != nil {
-				c.event(id, "runtime.error", textData(e.Error()))
-			}
-		})
 	}
 	c.workers.Go(func() {
 		ctx, end := context.WithTimeout(context.Background(), 5*time.Second)
@@ -650,6 +705,7 @@ func (c *Core) message(ctx context.Context, id, kind, msg string) error {
 		return conflict("steering requires a running turn")
 	}
 	s := b.agent
+	rebuild := t.State == "FAILED" || (kind == "prompt" && s != nil && len(b.nodes) != len(t.Nodes))
 	boot, stop := context.WithCancel(ctx)
 	endBoot := context.AfterFunc(c.ctx, stop)
 	defer endBoot()
@@ -663,13 +719,11 @@ func (c *Core) message(ctx context.Context, id, kind, msg string) error {
 	if e != nil {
 		return e
 	}
-	if t.State == "FAILED" {
-		if e = c.release(id, b, true); e != nil {
-			return e
-		}
+	if rebuild {
+		e = c.release(id, b, true)
 		s = nil
 	}
-	if s == nil {
+	if e == nil && s == nil {
 		e = c.start(boot, t, b, false)
 		b.mu.Lock()
 		s = b.agent
@@ -684,26 +738,29 @@ func (c *Core) message(ctx context.Context, id, kind, msg string) error {
 			b.mu.Unlock()
 			return conflict("interrupt in progress")
 		}
+		if b.checkpointing {
+			b.mu.Unlock()
+			return conflict("task is saving a checkpoint")
+		}
 		// A steering request can arrive on the boundary between two agent turns.
 		// Admit it as a new prompt if the previous turn finished during dispatch.
 		latest, readErr := c.Store.Get(id)
-		if readErr != nil {
-			b.mu.Unlock()
-			return readErr
-		}
-		if latest.State == "IDLE" {
+		e = readErr
+		if e == nil && latest.State == "IDLE" {
 			kind = "prompt"
-			if err := c.set(id, "RUNNING"); err != nil {
-				b.mu.Unlock()
-				return err
-			}
+			e = c.set(id, "RUNNING")
 		}
-		if latest.State == "FAILED" {
-			b.mu.Unlock()
-			return conflict("agent exited during startup")
+		if e == nil && latest.State == "FAILED" {
+			e = conflict("agent exited during startup")
 		}
-		b.running = true
-		e = c.Store.Append(id, "user."+kind, textData(msg))
+		if e == nil {
+			b.running = true
+			e = c.Store.Append(id, "user."+kind, textData(msg))
+		}
+		if e == nil && b.turnDone == nil {
+			b.turnDone = make(chan struct{})
+		}
+		b.mu.Unlock()
 		if e == nil {
 			switch kind {
 			case "prompt":
@@ -714,10 +771,6 @@ func (c *Core) message(ctx context.Context, id, kind, msg string) error {
 				e = s.FollowUp(msg)
 			}
 		}
-		if e == nil && b.turnDone == nil {
-			b.turnDone = make(chan struct{})
-		}
-		b.mu.Unlock()
 	}
 	if e != nil {
 		e = errors.Join(e, c.release(id, b, true))
@@ -841,7 +894,12 @@ func (c *Core) stopActive(ctx context.Context, id string, b *live) error {
 	}
 	// Keep a quiescent Pi process, including its current branch, warm.
 	check, endCheck := context.WithTimeout(ctx, 80*time.Millisecond)
-	keep := e == nil && s != nil && s.Quiescent(check)
+	b.mu.Lock()
+	task, stateErr := c.Store.Get(id)
+	complete := stateErr == nil && len(b.nodes) == len(task.Nodes) && len(b.cleanup) == 0
+	b.mu.Unlock()
+	e = errors.Join(e, stateErr)
+	keep := complete && e == nil && s != nil && s.Quiescent(check)
 	if keep && turn != nil {
 		// Pi can acknowledge abort before the supervisor consumes its terminal event.
 		select {
@@ -852,7 +910,7 @@ func (c *Core) stopActive(ctx context.Context, id string, b *live) error {
 	}
 	endCheck()
 	if !keep {
-		e = errors.Join(e, c.release(id, b, e != nil))
+		e = errors.Join(e, c.release(id, b, !complete || e != nil))
 	} else {
 		b.mu.Lock()
 		b.running = false
@@ -882,7 +940,7 @@ func (c *Core) exec(ctx context.Context, id, name string, argv []string, timeout
 		c.event(id, "runtime.error", map[string]string{"text": e.Error(), "exec_id": jid})
 		return res, e
 	}
-	e = c.Store.Append(id, "exec.finished", map[string]any{"exec_id": jid, "node": name, "argv": argv, "exit_code": res.ExitCode, "duration_ms": res.DurationMS, "output": res.Head + res.Tail, "bytes": res.Bytes, "tail_offset": res.TailOffset, "truncated": res.Truncated, "log_path": res.LogPath})
+	e = c.Store.Append(id, "exec.finished", map[string]any{"exec_id": jid, "node": name, "argv": argv, "exit_code": res.ExitCode, "duration_ms": res.DurationMS, "output": res.Head + res.Tail, "bytes": res.Bytes, "tail_offset": res.TailOffset, "truncated": res.Truncated, "log_path": res.LogPath, "log_truncated": res.LogTruncated, "timed_out": res.TimedOut, "cancelled": res.Cancelled})
 	return res, e
 }
 func equal(a, b string) bool { return a != "" && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }

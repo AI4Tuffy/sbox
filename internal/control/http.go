@@ -118,7 +118,7 @@ func (c *Core) HTTP(assets fs.FS) http.Handler {
 		w.WriteHeader(204)
 	})
 	usdBudgets := "configured"
-	if c.Proxy.Tariff.Unpriced() {
+	if !c.Proxy.SupportsUSDBudget() {
 		usdBudgets = "unpriced"
 	}
 	mux.HandleFunc("GET /api/v1/capabilities", func(w http.ResponseWriter, r *http.Request) {
@@ -204,7 +204,16 @@ func (c *Core) local(id string) http.Handler {
 				fail(w, e)
 				return
 			}
-			jsonOut(w, 200, t)
+			addrs := map[string]string{}
+			if t.Network == "lab-mesh" {
+				for i, n := range t.Nodes {
+					addrs[n.Name] = rt.MeshAddress(i + 2)
+				}
+			}
+			jsonOut(w, 200, struct {
+				state.Task
+				Mesh map[string]string `json:"mesh_ipv4,omitempty"`
+			}{t, addrs})
 		case "POST /exec":
 			var in struct {
 				Node    string
@@ -263,6 +272,18 @@ func (c *Core) task(w http.ResponseWriter, r *http.Request) {
 		if e = body(w, r, &in); e == nil {
 			e = c.message(r.Context(), id, rest, in.Text)
 		}
+	case "POST release":
+		b := c.box(id)
+		b.op.Lock()
+		defer b.op.Unlock()
+		b.mu.Lock()
+		active := b.running || b.stopping != nil || len(b.jobs) > 0 || b.checkpointing
+		b.mu.Unlock()
+		if active {
+			e = conflict("interrupt active work before releasing resources")
+		} else {
+			e = c.release(id, b, true)
+		}
 	case "POST interrupt":
 		ctx, end := context.WithTimeout(c.ctx, 15*time.Second)
 		defer end()
@@ -287,6 +308,21 @@ func (c *Core) task(w http.ResponseWriter, r *http.Request) {
 		}
 		jsonOut(w, 200, page)
 		return
+	case "GET sessions":
+		dir := filepath.Join(filepath.Dir(c.workspace(id)), "agent-sessions")
+		entries, err := os.ReadDir(dir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			fail(w, err)
+			return
+		}
+		names := []string{}
+		for _, entry := range entries {
+			if _, ok := checkpointSessionName(sessionPrefix + entry.Name()); ok && entry.Type().IsRegular() {
+				names = append(names, entry.Name())
+			}
+		}
+		jsonOut(w, http.StatusOK, names)
+		return
 	case "GET snapshots":
 		ss, err := c.Store.Snapshots(id)
 		if err != nil {
@@ -298,7 +334,12 @@ func (c *Core) task(w http.ResponseWriter, r *http.Request) {
 	case "POST snapshots":
 		var in struct{ Tag string }
 		if e = body(w, r, &in); e == nil {
-			e = c.checkpoint(r.Context(), id, in.Tag, "")
+			snapshotID := state.ID()
+			e = c.checkpoint(r.Context(), id, in.Tag, snapshotID, true)
+			if e == nil {
+				jsonOut(w, http.StatusCreated, map[string]string{"snapshot_id": snapshotID})
+				return
+			}
 		}
 	case "GET events", "GET stream":
 		after, err := integer(r, "since_seq", 0, 0, 1<<62)
@@ -332,6 +373,10 @@ func (c *Core) task(w http.ResponseWriter, r *http.Request) {
 			if e == nil {
 				return
 			}
+		} else if name, ok := strings.CutPrefix(rest, "sessions/"); ok && r.Method == http.MethodDelete {
+			e = c.deletePiSession(id, name)
+		} else if name, ok := strings.CutPrefix(rest, "snapshots/"); ok && r.Method == http.MethodDelete && safeName.MatchString(name) {
+			e = c.pruneSnapshots(id, time.Time{}, name)
 		} else if path, ok := strings.CutPrefix(rest, "snapshots/"); ok && r.Method == "POST" && strings.HasSuffix(path, "/restore") {
 			ctx := r.Context()
 			if r.Header.Get("X-Sbox-Restore-Profile") == "1" && os.Getenv("SBOX_QUALIFY_RESTORE_PROFILE") == "1" {
@@ -341,7 +386,7 @@ func (c *Core) task(w http.ResponseWriter, r *http.Request) {
 				})
 				defer rt.ObserveRestorePhase(ctx, "HTTP response written")
 			}
-			e = c.checkpoint(ctx, id, "", strings.TrimSuffix(path, "/restore"))
+			e = c.checkpoint(ctx, id, "", strings.TrimSuffix(path, "/restore"), false)
 		} else {
 			jsonOut(w, 404, map[string]string{"error": "unknown task operation"})
 			return
@@ -467,7 +512,7 @@ func (c *Core) patch(w http.ResponseWriter, r *http.Request, t state.Task) (resu
 	if in.TokenLimit != nil && (*in.TokenLimit < 1 || *in.TokenLimit > state.MaxTokenLimit || *in.TokenLimit < t.AccountedTokens()+t.HeldTokens) {
 		return invalid("token limit below committed usage or outside range")
 	}
-	if in.Budget != nil && (*in.Budget < 0 || *in.Budget > 1e6 || (*in.Budget > 0 && (c.Proxy.Tariff.Unpriced() || *in.Budget < t.Spent+t.Held))) {
+	if in.Budget != nil && (*in.Budget < 0 || *in.Budget > 1e6 || (*in.Budget > 0 && (!c.Proxy.SupportsUSDBudget() || *in.Budget < t.Spent+t.Held))) {
 		return invalid("budget below committed spending or outside range")
 	}
 	if engine != t.Engine {
@@ -478,6 +523,7 @@ func (c *Core) patch(w http.ResponseWriter, r *http.Request, t state.Task) (resu
 			return e
 		}
 	}
+	savedConfig := false
 	if network != t.Network {
 		if c.Runtime.Capabilities()[network] != "configured" {
 			return fmt.Errorf("%w: %s network adapter unavailable", rt.ErrUnavailable, network)
@@ -490,7 +536,7 @@ func (c *Core) patch(w http.ResponseWriter, r *http.Request, t state.Task) (resu
 		b.mu.Unlock()
 		var changed []*rt.Node
 		defer func() {
-			if result == nil {
+			if result == nil || savedConfig {
 				return
 			}
 			rollback, end := context.WithTimeout(context.Background(), 5*time.Second)
@@ -511,7 +557,8 @@ func (c *Core) patch(w http.ResponseWriter, r *http.Request, t state.Task) (resu
 			}
 		}
 	}
-	return c.Store.Update(t.ID, "task.updated", func(v *state.Task) error {
+	var saved state.Task
+	err := c.Store.Update(t.ID, "task.updated", func(v *state.Task) error {
 		replenished := false
 		if in.TokenLimit != nil {
 			if *in.TokenLimit < v.AccountedTokens()+v.HeldTokens {
@@ -530,13 +577,30 @@ func (c *Core) patch(w http.ResponseWriter, r *http.Request, t state.Task) (resu
 		if in.Resume && (v.State != "PAUSED" || !v.CanResumeBudget()) {
 			return conflict("the paused request still exceeds available budget or the task is not paused")
 		}
-		if (replenished || in.Resume) && v.State == "PAUSED" && v.CanResumeBudget() {
-			v.State, v.Blocked = "IDLE", nil
+		if (replenished || in.Resume) && v.CanResumeBudget() {
+			v.Blocked = nil
+			if v.State == "PAUSED" {
+				v.State = "IDLE"
+			}
 		}
 		v.Engine = engine
 		v.Network = network
+		saved = *v
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	savedConfig = true
+	b.mu.Lock()
+	active := b.agent != nil
+	b.mu.Unlock()
+	if active {
+		if err = c.instructions(saved); err != nil {
+			return errors.Join(err, c.release(t.ID, b, true), c.set(t.ID, "FAILED"))
+		}
+	}
+	return nil
 }
 
 var upgrade = websocket.Upgrader{CheckOrigin: sameOrigin, HandshakeTimeout: 4 * time.Second}
@@ -545,7 +609,7 @@ func cwrite(ws *websocket.Conn, typ int, b []byte) error {
 	ws.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	return ws.WriteMessage(typ, b)
 }
-func watchPeer(ctx context.Context, ws *websocket.Conn, write io.Writer) context.Context {
+func watchPeer(ctx context.Context, ws *websocket.Conn, write io.Writer, resize func(uint16, uint16) error) context.Context {
 	life, end := context.WithCancel(ctx)
 	go func() {
 		defer end()
@@ -554,6 +618,13 @@ func watchPeer(ctx context.Context, ws *websocket.Conn, write io.Writer) context
 			typ, b, e := ws.ReadMessage()
 			if e != nil {
 				return
+			}
+			if resize != nil && typ == websocket.TextMessage {
+				var size struct{ Cols, Rows uint16 }
+				if len(b) > 128 || json.Unmarshal(b, &size) != nil || size.Cols == 0 || size.Rows == 0 || resize(size.Cols, size.Rows) != nil {
+					return
+				}
+				continue
 			}
 			if write == nil || typ != websocket.BinaryMessage {
 				return
@@ -571,11 +642,24 @@ func (c *Core) stream(w http.ResponseWriter, r *http.Request, id string, after i
 		return
 	}
 	defer ws.Close()
-	ctx := watchPeer(r.Context(), ws, nil)
+	_ = ws.SetReadDeadline(time.Now().Add(time.Minute))
+	ws.SetPongHandler(func(string) error { return ws.SetReadDeadline(time.Now().Add(time.Minute)) })
+	ctx := watchPeer(r.Context(), ws, nil, nil)
 	keep := time.NewTicker(20 * time.Second)
 	defer keep.Stop()
 	batchFrames := r.URL.Query().Get("format") == "batch-v1"
 	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-c.ctx.Done():
+			return
+		case <-keep.C:
+			if cwrite(ws, websocket.PingMessage, nil) != nil {
+				return
+			}
+		default:
+		}
 		wake := c.Store.Wait(id)
 		events, more, e := c.Store.EventPage(id, after)
 		if e != nil {
@@ -669,7 +753,11 @@ func (c *Core) terminal(w http.ResponseWriter, r *http.Request, id string) {
 	defer ws.Close()
 	closeOnRevocation := context.AfterFunc(ctx, func() { ws.Close() })
 	defer closeOnRevocation()
-	peer := watchPeer(ctx, ws, conn)
+	var resize func(uint16, uint16) error
+	if conn != nil {
+		resize = func(cols, rows uint16) error { return n.ResizeTerminal(ctx, jid, cols, rows) }
+	}
+	peer := watchPeer(ctx, ws, conn, resize)
 	if conn != nil {
 		closed := context.AfterFunc(peer, func() { conn.Close() })
 		defer closed()

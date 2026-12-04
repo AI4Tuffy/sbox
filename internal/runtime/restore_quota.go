@@ -43,7 +43,7 @@ func (m *Manager) prepareRestoreTree(ctx context.Context, task, source string, j
 	}
 	// Check the private Pi store before moving any live workspace entry. The
 	// agent is frozen, so no regular session inode can acquire another alias.
-	protected, err := inspectRestoreSessions(j.sessionDirectory())
+	protected, err := j.sharedSessions(attrs.Project, 0)
 	if err != nil {
 		return errors.Join(firstErr, err)
 	}
@@ -309,6 +309,26 @@ func inspectRestoreSessions(path string) (restoreSessionTree, error) {
 	return tree, nil
 }
 
+func (j *restoreJournal) sharedSessions(original, alternate uint32) (restoreSessionTree, error) {
+	path := j.sessionDirectory()
+	dir, err := openDirectory(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return restoreSessionTree{}, nil
+	}
+	if err != nil {
+		return restoreSessionTree{}, err
+	}
+	defer dir.Close()
+	attrs, err := xfsAttrs(dir)
+	if err != nil {
+		return restoreSessionTree{}, err
+	}
+	if attrs.Project != original && attrs.Project != alternate {
+		return restoreSessionTree{}, nil
+	}
+	return inspectRestoreSessions(path)
+}
+
 func (j *restoreJournal) applyWorkspaceProject(ctx context.Context, project uint32) error {
 	if project != j.OriginalProject && project != j.TargetProject {
 		return errors.New("restore project does not match its durable journal")
@@ -318,7 +338,7 @@ func (j *restoreJournal) applyWorkspaceProject(ctx context.Context, project uint
 		return err
 	}
 	defer workspace.Close()
-	sessions, err := inspectRestoreSessions(j.sessionDirectory())
+	sessions, err := j.sharedSessions(j.OriginalProject, j.TargetProject)
 	if err != nil {
 		return err
 	}

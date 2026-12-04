@@ -22,6 +22,7 @@ import (
 )
 
 type Node struct {
+	KernelProfile  string `json:"kernel_profile,omitempty"`
 	SourceReadOnly bool   `json:"source_read_only,omitempty"`
 	Name           string `json:"name"`
 	Level          string `json:"level"`
@@ -108,16 +109,17 @@ type taskDocument struct {
 var statusHash = maphash.MakeSeed()
 
 type Store struct {
-	status       [16]atomic.Pointer[taskDocument]
-	sessions     browserSessions
-	indexMu      sync.Mutex
-	generation   atomic.Uint64
-	index        atomic.Pointer[taskIndex]
-	inserts      [3]*sql.Stmt
-	streamInsert *sql.Stmt
-	db           *sql.DB
-	mu           sync.Mutex
-	wake         map[string]chan struct{}
+	lastTelemetryPrune atomic.Int64
+	status             [16]atomic.Pointer[taskDocument]
+	sessions           browserSessions
+	indexMu            sync.Mutex
+	generation         atomic.Uint64
+	index              atomic.Pointer[taskIndex]
+	inserts            [3]*sql.Stmt
+	streamInsert       *sql.Stmt
+	db                 *sql.DB
+	mu                 sync.Mutex
+	wake               map[string]chan struct{}
 }
 
 func Open(path string) (*Store, error) {
@@ -134,7 +136,9 @@ func Open(path string) (*Store, error) {
  CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, body BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL REFERENCES tasks(id), kind TEXT NOT NULL, at TEXT NOT NULL, data BLOB NOT NULL);
  CREATE INDEX IF NOT EXISTS task_seq ON events(task,seq);
+ CREATE INDEX IF NOT EXISTS telemetry_age ON events(at) WHERE kind='telemetry';
  CREATE TABLE IF NOT EXISTS revoked_sessions(digest BLOB PRIMARY KEY, expires INTEGER NOT NULL);
+ CREATE TABLE IF NOT EXISTS retired_snapshots(task TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(task,id));
  CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id), body BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS restore_commits(task TEXT PRIMARY KEY REFERENCES tasks(id), operation TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS pi_active_sessions(task TEXT PRIMARY KEY REFERENCES tasks(id), file TEXT NOT NULL);
@@ -385,6 +389,16 @@ func (s *Store) Append(id, kind string, data any) error {
 		return err
 	}
 	// A standalone INSERT is already one durable SQLite transaction.
+	if kind == "telemetry" {
+		now := time.Now().UTC()
+		last := s.lastTelemetryPrune.Load()
+		if now.Unix()-last >= 3600 && s.lastTelemetryPrune.CompareAndSwap(last, now.Unix()) {
+			if _, err := s.db.Exec("DELETE FROM events WHERE kind='telemetry' AND at < ?", now.Add(-24*time.Hour).Format(time.RFC3339Nano)); err != nil {
+				s.lastTelemetryPrune.CompareAndSwap(now.Unix(), last)
+				return err
+			}
+		}
+	}
 	_, err = s.inserts[0].Exec(id, Now(), kind, raw)
 	if err == nil {
 		s.signal(id)
@@ -590,6 +604,69 @@ func (s *Store) Snapshot(task, id string) (sn Snapshot, err error) {
 	}
 	err = json.Unmarshal(body, &sn)
 	return sn, err
+}
+
+// Retire metadata before unlinking its archive. A crash leaves a retryable row.
+func (s *Store) RetireSnapshot(task, id string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Link surviving children to the nearest retained ancestor.
+	_, err = tx.Exec(`UPDATE snapshots SET body=json_replace(body,'$.parent_id',
+		COALESCE((SELECT json_extract(body,'$.parent_id') FROM snapshots WHERE task=? AND id=?),''))
+		WHERE task=? AND json_extract(body,'$.parent_id')=?`, task, id, task, id)
+	if err != nil {
+		return err
+	}
+	result, err := tx.Exec("DELETE FROM snapshots WHERE task=? AND id=?", task, id)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return sql.ErrNoRows
+	}
+	if _, err = tx.Exec("INSERT INTO retired_snapshots(task,id) VALUES(?,?)", task, id); err != nil {
+		return err
+	}
+	if err = emit(tx, task, "snapshot.deleted", map[string]string{"id": id}); err != nil {
+		return err
+	}
+	if err = tx.Commit(); err == nil {
+		s.signal(task)
+	}
+	return err
+}
+func (s *Store) SnapshotTasks() ([]string, error) {
+	return s.snapshotIDs("SELECT task FROM snapshots UNION SELECT task FROM retired_snapshots")
+}
+func (s *Store) RetiredSnapshots(task string) ([]string, error) {
+	return s.snapshotIDs("SELECT id FROM retired_snapshots WHERE task=?", task)
+}
+func (s *Store) snapshotIDs(query string, args ...any) ([]string, error) {
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err = rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+func (s *Store) FinishRetirement(task, id string) error {
+	_, err := s.db.Exec("DELETE FROM retired_snapshots WHERE task=? AND id=?", task, id)
+	return err
 }
 
 func (s *Store) Snapshots(id string) ([]Snapshot, error) {

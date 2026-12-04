@@ -103,10 +103,11 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 		vm.fsGroup = filepath.Join(primaryGroup, "virtiofs")
 	}
 	n.vm = vm
-	n.diagnostics.onPanic = func() {
-		failure := errors.New("guest kernel panicked")
-		if n.spec.traceBoot || n.spec.traceInitcalls {
-			n.failAfterSerialDrain(failure, 30*time.Millisecond)
+	n.diagnostics.l3 = n.spec.Level == "L3"
+	n.diagnostics.onPanic = func(marker string) {
+		failure := fmt.Errorf("guest kernel diagnostic: %s", marker)
+		if n.spec.Level == "L3" || n.spec.traceBoot || n.spec.traceInitcalls {
+			n.failAfterSerialDrain(failure, 300*time.Millisecond)
 			return
 		}
 		n.fail(failure)
@@ -146,6 +147,9 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 		}
 	}
 	cmdline := "console=ttyS0 quiet devtmpfs.mount=0 root=/dev/pmem0 rootfstype=erofs rootflags=dax=always rootwait ro init=/sbin/sbox-guest panic=-1 pci=realloc"
+	if n.spec.Level == "L3" {
+		cmdline = strings.Replace(cmdline, " quiet ", " ", 1)
+	}
 	if n.spec.traceBoot || n.spec.traceInitcalls {
 		// x86 reports user-mode general-protection traps at KERN_INFO.
 		cmdline += " loglevel=7 printk.time=1"

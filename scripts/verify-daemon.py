@@ -54,10 +54,10 @@ with tempfile.TemporaryDirectory() as folder:
         result = subprocess.run([ROOT / "bin/sbox-mcp"], env={**env, "SBOX_URL": base},
             input="".join(json.dumps(x) + "\n" for x in frames), text=True, capture_output=True, timeout=10, check=True)
         messages = [json.loads(line)["result"] for line in result.stdout.splitlines()]
-        assert len(messages[1]["tools"]) == 8 and not messages[2]["isError"]
+        assert {"task_patch", "task_resume", "snapshot_list", "snapshot_create", "snapshot_restore", "task_prompt", "task_interrupt", "task_steer", "task_create", "task_status", "artifact_read"} == {v["name"] for v in messages[1]["tools"]} and not messages[2]["isError"]
         actual = json.loads(messages[2]["content"][0]["text"])
         assert actual["name"] == "mcp-smoke" and actual["network"] == "offline"
-        print("PASS eight-tool MCP discovery and task creation via running daemon", flush=True)
+        print("PASS eleven-tool MCP discovery and task creation via running daemon", flush=True)
         if not args.api_only:
             sessions = data / "tasks" / actual["id"] / "agent-sessions"
             sessions.mkdir(parents=True, exist_ok=True)

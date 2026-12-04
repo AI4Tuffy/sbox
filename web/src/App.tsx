@@ -150,6 +150,7 @@ function Workbench({ task, tasks, route, navigate, onCreate, onUpdate, onLogin }
         if (next) { event.preventDefault(); setView(next) }
         return
       }
+      if (event.key === 'Escape' && event.target instanceof Element && event.target.closest('.terminal-screen,input,textarea,select,[contenteditable=true]')) return
       if (event.key === 'Escape' && task) { event.preventDefault(); event.stopPropagation(); settings.current.interrupt?.() }
     }
     document.addEventListener('keydown', keys, true)
@@ -186,16 +187,17 @@ function Workbench({ task, tasks, route, navigate, onCreate, onUpdate, onLogin }
             {views.map((item) => <button id={`tab-${item}`} key={item} role="tab" aria-selected={view === item} aria-controls={task ? `view-${item}` : undefined} tabIndex={view === item ? 0 : -1} onClick={() => setView(item)}>{item}</button>)}
           </div>
           <div className="snapshot-actions">
+            {task && <button className="button" disabled={task.state==="RUNNING" || task.state==="INTERRUPTING"} onClick={() => { void write(taskPath(task.id,"release")).then(() => setNotice({text:"Released task resources",error:false}), err=>setNotice({text:errorMessage(err),error:true})) }}>Release resources</button>}
             <button className="button" disabled={!!checkpointReason} title={checkpointReason} onClick={() => open('snapshot')}><Copy size={14} /> <span>Snapshot</span></button>
             <button className="button" disabled={!!checkpointReason} title={checkpointReason} onClick={() => open('restore')}><RotateCcw size={14} /> <span>Restore</span></button>
           </div>
         </div>
         {task ? <TaskView key={task.id} task={task} view={view} linkedSnapshot={route.snapshot} navigate={navigate} dialog={dialog} close={close} completeDialog={completeDialog} node={node} selectNode={selectNode} onUpdate={onUpdate} onLogin={onLogin} notify={notify} report={report} settings={settings} feed={feed} right={right} error={notice?.error ? notice.text : undefined} /> :
           <div className="view-area"><div className="empty-state"><Box size={29} /><h1>{route.task ? 'Task unavailable' : 'Create a task'}</h1>{route.task && tasks[0] ? <button className="button" onClick={() => changeTask(tasks[0]!.id)}>Open latest task</button> : <button className="button primary" onClick={newTask}><Plus size={15} /> New task</button>}</div></div>}
+    {notice && !(dialog && notice.error) && <div className={`toast ${notice.error ? 'toast-error' : ''}`} role={notice.error ? 'alert' : 'status'}><span>{notice.text}</span><button className="icon-button" onClick={() => setNotice(null)} aria-label="Dismiss notification">×</button></div>}
       </main>
     </div>
     {!task && <div className={`right-drawer empty-inspector ${right ? 'open' : ''}`} inert={!right}><Inspector feed={feed} pending={false} onConfig={() => {}} onTemplate={() => {}} /></div>}
-    {notice && !(dialog && notice.error) && <div className={`toast ${notice.error ? 'toast-error' : ''}`} role={notice.error ? 'alert' : 'status'}><span>{notice.text}</span><button className="icon-button" onClick={() => setNotice(null)} aria-label="Dismiss notification">×</button></div>}
     {dialog === 'create' && <Modal title="New task" onClose={close} error={notice?.error ? notice.text : undefined}><NewTaskForm pending={pendingCreate} onCreate={(options) => {
       if (pendingCreate) return
       setPendingCreate(true)
@@ -249,6 +251,7 @@ function TaskView({ task, view, linkedSnapshot, navigate, dialog, close, complet
   const [pending, setPending] = useState<string | null>(null)
   const currentAction = useRef<string | null>(null)
   const mounted = useRef(false)
+  const [collapseComposer, setCollapseComposer] = useState(false)
   const composer = useRef<HTMLTextAreaElement>(null)
   const taskId = task.id
   const version = useStore(feed, (item) => item.snapshotsVersion)
@@ -340,6 +343,7 @@ function TaskView({ task, view, linkedSnapshot, navigate, dialog, close, complet
     })
   }
   const restore = (snapshot: Snapshot, fromPicker = false) => {
+    if (!window.confirm(`Restore “${snapshot.tag}” and replace the current workspace, session and node memory?`)) return
     void action('restore', async () => {
       await write(taskPath(taskId, `snapshots/${encodeURIComponent(snapshot.id)}/restore`))
       if (!mounted.current) return
@@ -356,12 +360,12 @@ function TaskView({ task, view, linkedSnapshot, navigate, dialog, close, complet
         {visitedTerminal && <Suspense fallback={<div className="empty-state">Loading terminal…</div>}><Terminal task={taskId} nodes={task.nodes} node={node} onSelect={selectNode} /></Suspense>}
       </div>
       <div className={`view-layer ${view === 'Timeline' ? 'active' : ''}`} role="tabpanel" aria-labelledby="tab-Timeline" id="view-Timeline" inert={view !== 'Timeline'}>
-        {(visitedTimeline || view === 'Timeline') && <Timeline taskId={taskId} visible={view === 'Timeline'} snapshots={snapshots} loaded={snapshotsLoaded} feed={feed} error={snapshotError || checkpointError} pending={!!pending || task.engine !== 'pi' || !task.nodes.length || task.nodes.some((item) => item.level !== 'L2') || state === 'RUNNING' || state === 'INTERRUPTING' || state === 'PAUSED'} linkedSnapshot={linkedSnapshot} restore={restore} navigate={navigate} />}
+        {(visitedTimeline || view === 'Timeline') && <Timeline taskId={taskId} visible={view === 'Timeline'} snapshots={snapshots} loaded={snapshotsLoaded} feed={feed} error={snapshotError || checkpointError} pending={!!pending || task.engine !== 'pi' || !task.nodes.length || task.nodes.some((item) => item.level !== 'L2') || state === 'RUNNING' || state === 'INTERRUPTING' || state === 'PAUSED'} head={task.snapshot_id} linkedSnapshot={linkedSnapshot} restore={restore} navigate={navigate} />}
       </div>
     </div>
     <form className="composer" onSubmit={(event) => { event.preventDefault(); send() }}>
-      <div className="composer-toolbar"><Segments label="Message mode" options={composeModes} value={mode} onChange={setMode} /><ConnectionStatus feed={feed} /></div>
-      <div className="input-shell">
+      <div className="composer-toolbar"><Segments label="Message mode" options={composeModes} value={mode} onChange={setMode} />{view !== 'Session' && <button type="button" className="composer-toggle" aria-expanded={!collapseComposer} onClick={() => setCollapseComposer(!collapseComposer)}>{collapseComposer ? 'Show composer' : 'Hide composer'}</button>}<ConnectionStatus feed={feed} /></div>
+      <div style={view !== 'Session' && collapseComposer ? {display:"none"} : undefined} className="input-shell">
         <textarea ref={composer} aria-label="Message agent" placeholder="Message agent…" rows={1} value={draft} onChange={(event) => setDraft(event.target.value)} />
         <button className="icon-button send" aria-label="Send message" title="Send message (Ctrl+Enter)" type="submit" disabled={!draft.trim() || !!pending || reached || state === 'INTERRUPTING'}><ArrowUp size={16} /></button>
         {resumeFunded && <button type="button" className="button replenish" disabled={!!pending} onClick={() => config({ resume: true })}>Resume</button>}

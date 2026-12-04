@@ -181,8 +181,19 @@ def daemon(data, work, env, crash_at_exit=False):
         finally:
             try:
                 if proc.poll() is None:
-                    shutdown = ["kill", "--signal=SIGKILL"] if crash_at_exit and completed else ["stop"]
-                    subprocess.run(["systemctl", *shutdown, unit], stdout=subprocess.DEVNULL, check=True, timeout=30)
+                    if crash_at_exit and completed:
+                        group = subprocess.check_output(["systemctl", "show", "-p", "ControlGroup", "--value", unit], text=True).strip()
+                        if not group.startswith("/") or Path(group).name != unit:
+                            raise RuntimeError(f"unexpected checkpoint scope {group!r}")
+                        directory = Path("/sys/fs/cgroup") / group.lstrip("/")
+                        pids = (directory / "cgroup.procs").read_text().split()
+                        if not any(os.path.realpath(f"/proc/{pid}/exe") == str(binary) for pid in pids):
+                            raise RuntimeError("qualified daemon is absent from its checkpoint scope")
+                        (directory / "cgroup.kill").write_text("1")
+                        if proc.wait(timeout=30) not in (-9, 137):
+                            raise RuntimeError(f"expected SIGKILL exit, got {proc.returncode}")
+                    else:
+                        subprocess.run(["systemctl", "stop", unit], stdout=subprocess.DEVNULL, check=True, timeout=30)
                 proc.wait(timeout=30)
             finally:
                 if proc.poll() is None:
@@ -283,9 +294,10 @@ def verify_browser_restore(api, base, route, server, env, point):
     if chrome == "unavailable":
         print("UNAVAILABLE real Pi/L2 browser smoke needs the runner's preinstalled Chromium", flush=True)
         return
-    owner = pwd.getpwuid(REPO.stat().st_uid)
+    browser_user = os.environ.get("SBOX_QUALIFY_BROWSER_USER")
+    owner = pwd.getpwnam(browser_user) if browser_user else pwd.getpwuid(REPO.stat().st_uid)
     if owner.pw_uid == 0 or not Path(chrome).is_absolute() or not os.access(chrome, os.X_OK):
-        raise RuntimeError("the real Pi browser check requires an unprivileged checkout owner and an executable Chromium path")
+        raise RuntimeError("the real Pi browser check requires an unprivileged browser user and an executable Chromium path")
     run_turn(api, route, server, MUTATION_TURN)
     expect_file(api, route, "changed")
     used = api(route)["used_tokens"]

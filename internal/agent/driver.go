@@ -3,6 +3,7 @@ package agent
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -36,6 +37,7 @@ type Session struct {
 	writer      sync.Mutex
 	mu          sync.Mutex
 	follow      []string
+	claudeBusy  bool
 	followBytes int
 	pending     map[string]chan reply
 	seq         uint64
@@ -113,7 +115,16 @@ func (s *Session) Start() error {
 		defer readers.Done()
 		defer r.Close()
 		scanner := bufio.NewScanner(r)
-		scanner.Buffer(make([]byte, 4096), 4<<20)
+		scanner.Buffer(make([]byte, 4096), 32<<20)
+		scanner.Split(func(data []byte, eof bool) (int, []byte, error) {
+			if n := bytes.IndexByte(data, '\n'); n >= 0 {
+				return n + 1, data[:n], nil
+			}
+			if eof && len(data) > 0 {
+				return len(data), data, nil
+			}
+			return 0, nil, nil
+		})
 		for scanner.Scan() {
 			line := scanner.Bytes()
 			if len(line) == 0 {
@@ -130,6 +141,11 @@ func (s *Session) Start() error {
 					return
 				}
 				data = append(json.RawMessage(nil), line...)
+				if s.engine == "claude" && res.Type == "result" {
+					s.mu.Lock()
+					s.claudeBusy = false
+					s.mu.Unlock()
+				}
 				ended = res.Type == "agent_end" || res.Type == "result"
 				failed = (res.Type == "result" && res.IsError) || (res.Type == "response" && res.Command == "prompt" && !res.Success)
 				if s.engine == "pi" && res.Type == "agent_end" {
@@ -206,7 +222,8 @@ func completedPiTurn(data []byte) int64 {
 	}
 	return 0
 }
-func (s *Session) write(v any) error {
+func (s *Session) write(v any) error { return s.writeWithin(v, time.Second) }
+func (s *Session) writeWithin(v any, timeout time.Duration) error {
 	b, e := json.Marshal(v)
 	if e != nil {
 		return e
@@ -214,18 +231,23 @@ func (s *Session) write(v any) error {
 	s.writer.Lock()
 	defer s.writer.Unlock()
 	if f, ok := s.input.(interface{ SetWriteDeadline(time.Time) error }); ok {
-		if e = f.SetWriteDeadline(time.Now().Add(time.Second)); e != nil {
+		if e = f.SetWriteDeadline(time.Now().Add(timeout)); e != nil {
 			return e
 		}
 	}
 	_, e = s.input.Write(append(b, '\n'))
 	return e
 }
-func (s *Session) send(kind, text string) error {
+func (s *Session) send(kind, text string) error { return s.sendWithin(kind, text, time.Second) }
+func (s *Session) Diagnostic(text string) error { return s.sendWithin("steer", text, 5*time.Second) }
+func (s *Session) sendWithin(kind, text string, timeout time.Duration) error {
 	if s.engine == "pi" {
-		return s.write(map[string]string{"type": kind, "message": text})
+		return s.writeWithin(map[string]string{"type": kind, "message": text}, timeout)
 	}
-	return s.write(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": text}})
+	s.mu.Lock()
+	s.claudeBusy = true
+	s.mu.Unlock()
+	return s.writeWithin(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": text}}, timeout)
 }
 func (s *Session) Prompt(text string) error { return s.send("prompt", text) }
 func (s *Session) Steer(text string) error  { return s.send("steer", text) }
@@ -369,8 +391,15 @@ func (s *Session) moveSession(ctx context.Context, command string, fields map[st
 }
 
 func (s *Session) Quiescent(ctx context.Context) bool {
-	if s.engine != "pi" {
-		return false
+	if s.engine == "claude" {
+		select {
+		case <-s.done:
+			return false
+		default:
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return !s.claudeBusy && len(s.follow) == 0
 	}
 	st, e := s.piState(ctx)
 	return e == nil && st.quiescent()

@@ -7,3 +7,5 @@ MemoryAccounting=yes
 TasksAccounting=yes
 CPUWeight=10000
 MemoryLow=64M
+MemoryMax=2G
+TasksMax=2048

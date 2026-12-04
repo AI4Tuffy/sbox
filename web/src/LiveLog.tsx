@@ -5,28 +5,43 @@ import { taskPath, webSocket } from './api'
 const previewBytes = 32 * 1024
 const frameBytes = 8 * 1024
 
-type LogBuffer = { bytes: Uint8Array; position: number; length: number; next?: number }
+type LogBlock = { bytes: Uint8Array; text: string }
+type LogBuffer = { blocks: LogBlock[]; pending: Uint8Array; length: number; next?: number }
+const blockSize = 1024
+const decoder = new TextDecoder()
 
 function append(buffer: LogBuffer, chunk: Uint8Array) {
-  const first = Math.min(chunk.length, previewBytes - buffer.position)
-  buffer.bytes.set(chunk.subarray(0, first), buffer.position)
-  buffer.bytes.set(chunk.subarray(first), 0)
-  buffer.position = (buffer.position + chunk.length) % previewBytes
-  buffer.length = Math.min(previewBytes, buffer.length + chunk.length)
+  const data = new Uint8Array(buffer.pending.length + chunk.length)
+  data.set(buffer.pending)
+  data.set(chunk, buffer.pending.length)
+  buffer.length += chunk.length
+  let start = 0
+  while (data.length - start >= blockSize + 4) {
+    let end = start + blockSize
+    // A valid code point spans at most four bytes at a block boundary.
+    while (end < start + blockSize + 3 && (data[end]! & 0xc0) === 0x80) end++
+    const bytes = data.slice(start, end)
+    buffer.blocks.push({ bytes, text: decoder.decode(bytes) })
+    start = end
+  }
+  buffer.pending = data.slice(start)
+  while (buffer.blocks.length && buffer.length - buffer.blocks[0]!.bytes.length >= previewBytes) {
+    buffer.length -= buffer.blocks.shift()!.bytes.length
+  }
 }
 
 function preview(buffer: LogBuffer) {
-  const start = (buffer.position - buffer.length + previewBytes) % previewBytes
-  const first = Math.min(buffer.length, previewBytes - start)
-  const bytes = new Uint8Array(buffer.length)
-  bytes.set(buffer.bytes.subarray(start, start + first))
-  bytes.set(buffer.bytes.subarray(0, buffer.length - first), first)
-  // The start of a clipped byte window can be inside a UTF-8 character.
-  let boundary = 0
-  if ((buffer.next ?? 0) > buffer.length) {
-    while (boundary < bytes.length && ((bytes[boundary] ?? 0) & 0xc0) === 0x80) boundary++
-  }
-  return new TextDecoder().decode(bytes.subarray(boundary), { stream: true })
+  let trim = Math.max(0, buffer.length - previewBytes)
+  const clipped = (buffer.next ?? 0) > Math.min(buffer.length, previewBytes)
+  const parts = buffer.blocks.map((block, i) => {
+    if (i || !clipped) return block.text
+    while (trim < block.bytes.length && (block.bytes[trim]! & 0xc0) === 0x80) trim++
+    return decoder.decode(block.bytes.subarray(trim))
+  })
+  let start = 0
+  if (!parts.length && clipped) while (start < buffer.pending.length && (buffer.pending[start]! & 0xc0) === 0x80) start++
+  parts.push(new TextDecoder().decode(buffer.pending.subarray(start), { stream: true }))
+  return parts.join('')
 }
 
 export function LiveLog({ task, execution, enabled, render }: {
@@ -37,7 +52,7 @@ export function LiveLog({ task, execution, enabled, render }: {
   const [foreground, setForeground] = useState(() => document.visibilityState === 'visible')
   const [text, setText] = useState('')
   const [status, setStatus] = useState('Waiting for command output')
-  const buffer = useMemo<LogBuffer>(() => ({ bytes: new Uint8Array(previewBytes), position: 0, length: 0 }), [task, execution])
+  const buffer = useMemo<LogBuffer>(() => ({ blocks: [], pending: new Uint8Array(), length: 0 }), [task, execution])
 
   useEffect(() => {
     const element = root.current
@@ -82,7 +97,9 @@ export function LiveLog({ task, execution, enabled, render }: {
           try { offset = JSON.parse(data)?.offset } catch { channel.close(); return }
           if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) { channel.close(); return }
           if (buffer.next !== offset) {
-            buffer.position = buffer.length = 0
+            buffer.length = 0
+            buffer.blocks = []
+            buffer.pending = new Uint8Array()
           }
           anchored = true
           buffer.next = offset
@@ -111,5 +128,5 @@ export function LiveLog({ task, execution, enabled, render }: {
     }
   }, [buffer, enabled, execution, foreground, intersects, task])
 
-  return <div ref={root}>{text ? render(text) : <div className="log-feedback" role="status">{status}</div>}</div>
+  return <div className="live-command-output" ref={root}>{text ? render(text) : <div className="log-feedback" role="status">{status}</div>}</div>
 }

@@ -52,6 +52,11 @@ func (c Command) Start() error {
 		return err
 	}
 	defer dir.Close()
-	c.Cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(dir.Fd()), Pdeathsig: syscall.SIGKILL}
+	attr := syscall.SysProcAttr{}
+	if c.Cmd.SysProcAttr != nil {
+		attr = *c.Cmd.SysProcAttr
+	}
+	attr.UseCgroupFD, attr.CgroupFD, attr.Pdeathsig = true, int(dir.Fd()), syscall.SIGKILL
+	c.Cmd.SysProcAttr = &attr
 	return Start(c.Cmd)
 }

@@ -7,6 +7,7 @@ RequiresMountsFor=/var/lib/sbox /opt/sbox/rootfs /opt/sbox/agent-rootfs
 [Service]
 Type=exec
 Slice=sbox-control.slice
+Environment=GOMEMLIMIT=64MiB
 EnvironmentFile=-/etc/sbox/runtime.env
 StateDirectory=sbox
 StateDirectoryMode=0700
@@ -16,6 +17,8 @@ RuntimeDirectory=sbox
 RuntimeDirectoryMode=0700
 UMask=0077
 LimitCORE=0
+Delegate=yes
+CapabilityBoundingSet=~CAP_SYS_BOOT CAP_SYS_MODULE CAP_SYS_TIME CAP_SYS_PACCT CAP_SYS_RAWIO CAP_WAKE_ALARM CAP_BLOCK_SUSPEND CAP_MAC_ADMIN CAP_MAC_OVERRIDE
 NoNewPrivileges=yes
 KillMode=control-group
 Restart=on-failure

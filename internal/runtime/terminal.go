@@ -20,6 +20,13 @@ func (t *terminalConn) Close() error               { t.stop(); return t.Conn.Clo
 
 // Terminal opens a binary PTY session inside the node. Close the stream to reap
 // the terminal session, or pass its ID to Cancel for an acknowledged interrupt.
+func (n *Node) ResizeTerminal(ctx context.Context, id string, cols, rows uint16) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	_, err := n.request(ctx, request{Op: "resize", ID: id, Cols: cols, Rows: rows})
+	return err
+}
+
 func (n *Node) Terminal(ctx context.Context, id string) (net.Conn, error) {
 	if !validID(id) {
 		return nil, errors.New("invalid terminal ID")
@@ -45,7 +52,7 @@ func (n *Node) Terminal(ctx context.Context, id string) (net.Conn, error) {
 	if err := conn.SetDeadline(deadline); err != nil {
 		return nil, err
 	}
-	data, err := json.Marshal(request{Op: "term", ID: id})
+	data, err := json.Marshal(request{Op: "term", ID: n.guestJobID(id)})
 	if err != nil {
 		return nil, err
 	}

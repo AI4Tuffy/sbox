@@ -95,7 +95,7 @@ func sessionLeaf(checkpoint, path string, expectedAssistant int64) (string, erro
 	}
 	return leaf, nil
 }
-func stageSession(dir *os.Root, stage, checkpoint, path string) (string, error) {
+func stageSession(dir *os.Root, stage, checkpoint, path string, leaf ...string) (string, error) {
 	from, err := archivedSession(checkpoint, path)
 	if err != nil {
 		return "", err
@@ -117,7 +117,32 @@ func stageSession(dir *os.Root, stage, checkpoint, path string) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	_, err = io.Copy(dst, from)
+	if len(leaf) > 0 && leaf[0] != "" {
+		scan := archivePiScanner(from)
+		found := false
+		for scan.Scan() {
+			line := scan.Bytes()
+			var row struct{ Type, ID string }
+			if err = json.Unmarshal(line, &row); err != nil {
+				break
+			}
+			if _, err = dst.Write(append(line, '\n')); err != nil {
+				break
+			}
+			if row.Type != "session" && row.ID == leaf[0] {
+				found = true
+				break
+			}
+		}
+		if err == nil {
+			err = scan.Err()
+		}
+		if err == nil && !found {
+			err = errors.New("snapshot leaf missing in legacy session")
+		}
+	} else {
+		_, err = io.Copy(dst, from)
+	}
 	if err == nil {
 		err = dst.Chown(int(owner.Uid), int(owner.Gid))
 	}

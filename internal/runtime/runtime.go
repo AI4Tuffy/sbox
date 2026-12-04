@@ -78,7 +78,8 @@ type NodeSpec struct {
 	SourceReadOnly                          bool
 	TaskID, Name, Level, Workspace, Network string
 	// Kernel overrides the trusted L3 kernel. Do not populate from untrusted requests.
-	Kernel string
+	Kernel        string
+	KernelProfile string
 }
 
 type AgentSpec struct {
@@ -362,6 +363,15 @@ func (m *Manager) Start(ctx context.Context, spec NodeSpec) (*Node, error) {
 	if spec.traceBoot || spec.traceInitcalls {
 		started = time.Now()
 	}
+	if spec.KernelProfile != "" {
+		if !validID(spec.KernelProfile) || spec.Level != "L3" {
+			return nil, errors.New("kernel profiles require an L3 node and a valid profile name")
+		}
+		spec.Kernel = os.Getenv("SBOX_L3_PROFILE_" + spec.KernelProfile)
+		if !filepath.IsAbs(spec.Kernel) {
+			return nil, fmt.Errorf("configure an absolute kernel path for profile %q", spec.KernelProfile)
+		}
+	}
 	if spec.NetworkSlot != 0 && (spec.NetworkSlot < 2 || spec.NetworkSlot >= 255) {
 		return nil, errors.New("invalid task network slot")
 	}
@@ -545,12 +555,12 @@ func (n *Node) failAfterSerialDrain(err error, drain time.Duration) {
 	n.stateMu.Lock()
 	n.err = errors.Join(n.err, err)
 	n.stateMu.Unlock()
-	n.doneOnce.Do(func() { close(n.done) })
 	if drain > 0 {
 		// Failed diagnostic boots have no user session. Leave the device alive
 		// briefly so a split UART write retains the kernel's panic reason.
 		time.Sleep(drain)
 	}
+	n.doneOnce.Do(func() { close(n.done) })
 	killErr := os.WriteFile(filepath.Join(n.group, "cgroup.kill"), []byte("1"), 0)
 	if killErr != nil && !errors.Is(killErr, os.ErrNotExist) {
 		n.stateMu.Lock()
@@ -652,46 +662,46 @@ func dialUnix(path string) func(context.Context) (net.Conn, error) {
 }
 
 type lines struct {
-	mu          sync.Mutex
-	ring        [200][]byte
-	count       uint64
-	pending     []byte
-	subscribers map[chan []byte]struct{}
-	panicked    bool
-	panicPrefix int
-	onPanic     func()
+	mu            sync.Mutex
+	ring          [200][]byte
+	count         uint64
+	pending       []byte
+	subscribers   map[chan []byte]struct{}
+	panicked      bool
+	fatalPrefixes [len(fatalMarkers)]int
+	l3            bool
+	onPanic       func(string)
 }
 
-const kernelPanic = "Kernel panic - not syncing"
+var fatalMarkers = [...]string{"Kernel panic - not syncing", "Oops:", "Out of memory: Killed process"}
 
-// Detect across writes even when a long console line exceeds its replay cap.
+// Keep only a prefix length for markers split across serial writes.
 func (l *lines) detectPanic(p []byte) {
-	if l.panicked || len(p) == 0 {
+	if l.panicked {
 		return
 	}
-	if l.panicPrefix > 0 {
-		n := min(len(p), len(kernelPanic)-l.panicPrefix)
-		if bytes.Equal(p[:n], []byte(kernelPanic[l.panicPrefix:l.panicPrefix+n])) {
-			l.panicPrefix += n
-			if l.panicPrefix != len(kernelPanic) {
+	for i, marker := range fatalMarkers {
+		if i != 0 && !l.l3 {
+			continue
+		}
+		for _, b := range p {
+			prefix := l.fatalPrefixes[i]
+			if b == marker[prefix] {
+				prefix++
+			} else if b == marker[0] {
+				prefix = 1
+			} else {
+				prefix = 0
+			}
+			if prefix == len(marker) {
+				l.panicked = true
+				if l.onPanic != nil {
+					go l.onPanic(marker)
+				}
 				return
 			}
-			l.panicked = true
+			l.fatalPrefixes[i] = prefix
 		}
-		l.panicPrefix = 0
-	}
-	if !l.panicked {
-		l.panicked = bytes.Contains(p, []byte(kernelPanic))
-	}
-	if l.panicked {
-		if l.onPanic != nil {
-			go l.onPanic()
-		}
-		return
-	}
-	end := p[max(0, len(p)-len(kernelPanic)+1):]
-	if start := bytes.LastIndexByte(end, kernelPanic[0]); start >= 0 && bytes.HasPrefix([]byte(kernelPanic), end[start:]) {
-		l.panicPrefix = len(end) - start
 	}
 }
 

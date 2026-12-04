@@ -49,13 +49,12 @@ export function Sidebar({ tasks, task, node, feed, onTask, onNode, onCreate }: {
   const budget = task?.budget_usd ?? 0
   const tokens = (task?.used_tokens ?? 0) + (task?.estimated_tokens ?? 0)
   const tokenLimit = task?.token_limit ?? 0
-  const percent = tokenLimit ? 100 * tokens / tokenLimit : budget ? 100 * spent / budget : 0
+  const percent = Math.max(tokenLimit ? 100 * tokens / tokenLimit : 0, budget ? 100 * spent / budget : 0)
   const ChevronProjects = projects ? ChevronDown : ChevronRight
   const ChevronCompute = compute ? ChevronDown : ChevronRight
   return <nav className="sidebar" aria-label="Projects and compute">
     <div className="sidebar-scroll">
-      <div className="section-label sidebar-heading">Projects <button className="icon-button" onClick={onCreate} aria-label="New task" title="New task"><Plus size={15} /></button></div>
-      <button className="tree-heading" onClick={() => setProjects(!projects)} aria-expanded={projects}><Folder size={16} /> <span>Projects</span><ChevronProjects size={13} /></button>
+      <div className="section-label sidebar-heading"><button className="tree-heading" onClick={() => setProjects(!projects)} aria-expanded={projects}><Folder size={16} /> Projects <ChevronProjects size={13}/></button><button className="icon-button" onClick={onCreate} aria-label="New task" title="New task"><Plus size={15}/></button></div>
       <div className={`disclosure ${projects ? 'open' : ''}`} inert={!projects}>
         <div className="disclosure-inner">
           {tasks.length ? tasks.map((item) => <button className={`tree-row project-row ${task?.id === item.id ? 'selected' : ''}`} key={item.id} onClick={() => onTask(item.id)} aria-pressed={task?.id === item.id}>

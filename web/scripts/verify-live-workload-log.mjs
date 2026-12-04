@@ -2,10 +2,11 @@ import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { writeFile } from 'node:fs/promises'
 import WebSocket from 'ws'
+import { chromium } from '@playwright/test'
 
 const input = []
 for await (const chunk of process.stdin) input.push(chunk)
-const { base, token, task, execution } = JSON.parse(Buffer.concat(input))
+const { base, token, task, execution, benchmark } = JSON.parse(Buffer.concat(input))
 const control = new URL(base)
 assert.equal(control.hostname, '127.0.0.1')
 assert.match(task, /^[0-9a-f]{24}$/)
@@ -146,5 +147,49 @@ async function verifyTerminal() {
   assert.equal(stale.status, 401)
 }
 
-if (execution === undefined) await verifyTerminal()
+async function measureBrowserLog() {
+  const browser = await chromium.launch({ executablePath: process.env.SBOX_CHROMIUM || undefined })
+  try {
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
+    await page.context().addCookies([{ name: 'sbox_session', value: cookie.slice('sbox_session='.length), url: control.origin, httpOnly: true }])
+    let frames = 0
+    let receivedLines = 0
+    const subscribed = page.waitForEvent('websocket', ws => ws.url().includes('/logs/') && ws.url().includes('/stream'))
+    await page.goto(control.origin + '/?task=' + task)
+    await page.locator('.block-toggle').filter({ hasText: 'browser-log-start' }).last().click({timeout: 12000})
+    const ws = await subscribed
+    ws.on('framereceived', ({payload}) => {
+      if (Buffer.isBuffer(payload)) {
+        frames++
+        for (const byte of payload) if (byte === 10) receivedLines++
+      }
+    })
+    await page.evaluate(() => {
+      window.logSample = { times: [], longTasks: 0, cls: 0, active: true }
+      const sample = window.logSample
+      new PerformanceObserver(list => { if (sample.active) sample.longTasks += list.getEntries().length }).observe({type:'longtask'})
+      new PerformanceObserver(list => { if (sample.active) for (const item of list.getEntries()) if (!item.hadRecentInput) sample.cls += item.value }).observe({type:'layout-shift'})
+      function tick(t) { if (sample.active) { sample.times.push(t); requestAnimationFrame(tick) } }
+      requestAnimationFrame(tick)
+    })
+    const captureStart = performance.now()
+    await writeFile('out/browser-log-start', '', { flag: 'wx' })
+    await page.getByLabel('Live command output').waitFor({state:'visible', timeout: 8000})
+    await new Promise(resolve => setTimeout(resolve, 2500))
+    const receivedSeconds = (performance.now() - captureStart) / 1000
+    const linesPerSecond = receivedLines / receivedSeconds
+    const result = await page.evaluate(() => {
+      const s = window.logSample
+      s.active = false
+      const durationMs = s.times.at(-1) - s.times[0]
+      return { frames: s.times.length, durationMs, fps: (s.times.length-1)*1000/durationMs, longTasks: s.longTasks, cls: s.cls }
+    })
+    console.log('MEASURE Chromium production live_log', JSON.stringify({ ...result, websocketFrames: frames, receivedLines, receivedSeconds, linesPerSecond }))
+    assert.ok(frames > 1 && result.durationMs >= 2000 && linesPerSecond >= 200, 'real browser must receive 200 log lines/s')
+    assert.ok(result.fps >= 60 && result.longTasks === 0 && result.cls === 0, 'production live-log browser target')
+  } finally { await browser.close() }
+}
+
+if (benchmark) await measureBrowserLog()
+else if (execution === undefined) await verifyTerminal()
 else await verifyWorkloadLog()

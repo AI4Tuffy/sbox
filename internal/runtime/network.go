@@ -59,6 +59,7 @@ func (m *Manager) unlockNetwork(id string, slot *networkSlot) {
 // A task has its own network namespace, bridge, ARP domain and no uplink.
 // A trusted Unix socket is the only interface between its proxy and the host.
 type taskNetwork struct {
+	limits    egress.TaskLimits
 	ns, group string
 	links     map[string]*link
 	bridged   bool
@@ -75,6 +76,8 @@ type link struct {
 	retiring               bool
 	attached               bool
 }
+
+func MeshAddress(slot int) string { return fmt.Sprintf("10.82.0.%d", slot) }
 
 func (l *link) port() string { return strconv.Itoa(8100 + l.slot) }
 func networkReady() error {
@@ -284,7 +287,7 @@ func (m *Manager) attachNetwork(ctx context.Context, n *Node) error {
 	if err != nil {
 		return err
 	}
-	l := &link{manager: m, task: t, dev: fmt.Sprintf("port%d", slot), slot: slot, addr: fmt.Sprintf("10.82.0.%d", slot), mac: fmt.Sprintf("02:82:00:00:00:%02x", slot)}
+	l := &link{manager: m, task: t, dev: fmt.Sprintf("port%d", slot), slot: slot, addr: MeshAddress(slot), mac: fmt.Sprintf("02:82:00:00:00:%02x", slot)}
 	p := n.spec.Network
 	if p == "" {
 		p = "offline"
@@ -347,13 +350,6 @@ func (l *link) preparePort(ctx context.Context) error {
 		if err == nil {
 			err = t.nft(ctx, bridgePolicy)
 		}
-		if err == nil {
-			// The native bridge hooks enforce firewall policy before any port
-			// is attached. Avoid running the legacy routed hooks a second time
-			// for transit frames in this private, uplink-free namespace.
-			_, err = t.command(ctx, "", "netns", "exec", t.ns, "sh", "-ec",
-				`for name in iptables ip6tables arptables; do f=/proc/sys/net/bridge/bridge-nf-call-$name; if [ -e "$f" ]; then printf '0\n' > "$f"; fi; done`)
-		}
 		if err != nil {
 			cleanup, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
@@ -372,6 +368,12 @@ func (l *link) preparePort(ctx context.Context) error {
 	if err := t.ip(ctx, "netns", "exec", t.ns, "tc", "qdisc", "replace", "dev", l.dev, "root", "tbf", "rate", "16mbit", "burst", "32kb", "latency", "40ms"); err != nil {
 		return err
 	}
+	if err := t.ip(ctx, "netns", "exec", t.ns, "tc", "qdisc", "replace", "dev", l.dev, "clsact"); err != nil {
+		return err
+	}
+	if err := t.ip(ctx, "netns", "exec", t.ns, "tc", "filter", "replace", "dev", l.dev, "ingress", "pref", "1", "protocol", "all", "matchall", "action", "police", "rate", "16mbit", "burst", "32kb", "conform-exceed", "drop/ok"); err != nil {
+		return err
+	}
 	l.attached = true
 	return nil
 }
@@ -380,12 +382,23 @@ func (l *link) ensureGateway(ctx context.Context, n *Node, policy string) error 
 	if l.gateway != nil || (policy != "pull-only" && policy != "audited") {
 		return nil
 	}
-	cache := filepath.Join(n.dir, "pull-cache")
+	cacheRoot := filepath.Join(filepath.Dir(n.spec.Workspace), "pull-cache")
+	cache := filepath.Join(cacheRoot, n.spec.Name)
 	if e := os.MkdirAll(cache, 0700); e != nil {
 		return e
 	}
 	sock := filepath.Join(n.dir, "egress.sock")
-	g, e := newGateway(sock, egress.New(n.spec.TaskID, n.spec.Name, cache, strings.Split(os.Getenv("SBOX_PULL_HOSTS"), ","), func() string { return l.policy.Load().(string) }))
+	dir, e := openDirectory(cacheRoot)
+	if e != nil {
+		return e
+	}
+	e = errors.Join(l.manager.configureQuota(ctx, n.spec.TaskID+"/pull-cache", cacheRoot, dir, 256<<20, 8192), dir.Close())
+	if e != nil {
+		return e
+	}
+	handler := egress.New(n.spec.TaskID, n.spec.Name, cache, strings.Split(os.Getenv("SBOX_PULL_HOSTS"), ","), func() string { return l.policy.Load().(string) })
+	handler.Limits = &l.task.limits
+	g, e := newGateway(sock, handler)
 	if e != nil {
 		return e
 	}

@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -334,5 +335,24 @@ func TestSettlementRejectionKeepsReservation(t *testing.T) {
 				t.Fatalf("response=%d %s, task=%+v, pauses=%d, err=%v", out.Code, out.Body, task, pauses, err)
 			}
 		})
+	}
+}
+
+func TestPlainTextReservationAndUnknownContent(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		want int64
+	}{
+		{`{"messages":[{"content":"hi"}]}`, 744},
+		{`{"messages":[{"content":[{"type":"text","text":"hi"}]}]}`, 744},
+		{`{"messages":[{"content":[{"type":"image_url"}]}]}`, 200000},
+	} {
+		var in request
+		if err := json.Unmarshal([]byte(tc.body), &in); err != nil {
+			t.Fatal(err)
+		}
+		if got := in.reserveInput(100, 200000); got != tc.want {
+			t.Fatalf("reserveInput(%s)=%d, want %d", tc.body, got, tc.want)
+		}
 	}
 }

@@ -16,11 +16,13 @@ done
 if grep -q 'config CPU_MITIGATIONS' "$source_dir/arch/x86/Kconfig"; then
     grep -qx CONFIG_CPU_MITIGATIONS=y "$build_dir/.config"
 fi
-if grep -q '^config CPU_SRSO$' "$source_dir/arch/x86/Kconfig"; then
-    for option in CPU_SUP_AMD RETPOLINE RETHUNK CPU_SRSO; do
+kconfig="$source_dir/arch/x86/Kconfig"
+if grep -Eq '^config (CPU_SRSO|MITIGATION_SRSO)$' "$kconfig"; then
+    for candidates in "CPU_SUP_AMD" "MITIGATION_RETPOLINE RETPOLINE" "MITIGATION_RETHUNK RETHUNK" "MITIGATION_SRSO CPU_SRSO"; do
+        for option in $candidates; do
+            if grep -qx "config $option" "$kconfig"; then break; fi
+        done
         grep -qx "CONFIG_${option}=y" "$build_dir/.config" || { echo "missing required SRSO feature: $option" >&2; exit 1; }
     done
-elif grep -q '^config MITIGATION_SRSO$' "$source_dir/arch/x86/Kconfig"; then
-    grep -qx CONFIG_MITIGATION_SRSO=y "$build_dir/.config" || { echo 'missing required SRSO feature: MITIGATION_SRSO' >&2; exit 1; }
 fi
 make -C "$source_dir" O="$build_dir" -j"${SBOX_KERNEL_JOBS:-4}" CFLAGS_security.o=-Wno-error=missing-prototypes CFLAGS_cpufreq.o=-Wno-error=address bzImage

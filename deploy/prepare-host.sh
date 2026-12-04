@@ -30,26 +30,31 @@ probe=$(mktemp -d --tmpdir="$data_dir" .sbox-probe.XXXXXXXX)
 trap 'rm -rf -- "$probe"' EXIT
 printf 'probe\n' > "$probe/source"
 cp --reflink=always "$probe/source" "$probe/copy"
-first_cpu=$(awk '/^Cpus_allowed_list:/ {split($2,a,/[,-]/);print a[1]}' /proc/self/status)
-all_cpus=$(awk '/^Cpus_allowed_list:/ {print $2}' /proc/self/status)
-compute_cpus=$(python3 - "$all_cpus" "$first_cpu" <<'PY'
-import sys
-first = int(sys.argv[2])
-for item in sys.argv[1].split(','):
-    limits = [int(n) for n in item.split('-')]
-    for n in range(limits[0], limits[-1] + 1):
-        if n != first:
-            print(n, end=' ')
+control_cpu=$(python3 - "${SBOX_CONTROL_CPU:-}" <<'PY'
+import os, sys
+cpus = sorted(os.sched_getaffinity(0))
+if len(cpus) < 2:
+    sys.exit("At least two eligible CPUs are required")
+chosen = int(sys.argv[1]) if sys.argv[1] else next(cpu for cpu in cpus if cpu != 0)
+if chosen not in cpus:
+    sys.exit("SBOX_CONTROL_CPU is outside the allowed CPU set")
+print(chosen)
 PY
 )
-[[ -n $compute_cpus ]] || { printf 'At least two eligible CPUs are required to separate control and compute\n' >&2; exit 1; }
+compute_cpus=$(python3 - "$control_cpu" <<'PY'
+import os, sys
+print(" ".join(map(str, sorted(os.sched_getaffinity(0) - {int(sys.argv[1])}))))
+PY
+)
+target_memory=${SBOX_TARGETS_MEMORY_MAX:-70%}
+[[ $target_memory =~ ^([1-9][0-9]*[KMGT]?|[1-9][0-9]?%|100%|infinity)$ ]] || { echo "Invalid SBOX_TARGETS_MEMORY_MAX" >&2; exit 1; }
 
 install -d -m 0700 /etc/sbox /opt/sbox/bin "$data_dir/project-ids"
 for name in sboxd sbx sbox-guest sbox-mcp; do install -m 0755 "$bin_dir/$name" "/opt/sbox/bin/$name"; done
 for unit in sbox-control.slice sbox-targets.slice sboxd.service; do install -m 0644 "$repo_dir/$unit" "/etc/systemd/system/$unit"; done
 install -d /etc/systemd/system/sbox-control.slice.d /etc/systemd/system/sbox-targets.slice.d
-printf '[Slice]\nAllowedCPUs=%s\n' "$first_cpu" > /etc/systemd/system/sbox-control.slice.d/cpus.conf
-printf '[Slice]\nAllowedCPUs=%s\n' "$compute_cpus" > /etc/systemd/system/sbox-targets.slice.d/cpus.conf
+printf '[Slice]\nAllowedCPUs=%s\n' "$control_cpu" > /etc/systemd/system/sbox-control.slice.d/cpus.conf
+printf '[Slice]\nAllowedCPUs=%s\nMemoryMax=%s\n' "$compute_cpus" "$target_memory" > /etc/systemd/system/sbox-targets.slice.d/cpus.conf
 # The daemon validates and locks the exact XFS directory the installer probed.
 # Encode path words for the unit parser; ExecStart also expands dollars.
 python3 - "$data_dir" > "$probe/data-path.conf" <<'UNIT'
@@ -84,4 +89,4 @@ for unit in sbox-control.slice sbox-targets.slice; do
     [[ $group == /sbox.slice/"$unit" ]] || { printf 'Unexpected systemd cgroup %s\n' "$group" >&2; exit 1; }
     printf '+cpu +memory +pids\n' > "/sys/fs/cgroup$group/cgroup.subtree_control"
 done
-printf 'SBOX host slices prepared on CPU %s and CPUs %s\n' "$first_cpu" "$compute_cpus"
+printf 'SBOX host slices prepared on CPU %s and CPUs %s\n' "$control_cpu" "$compute_cpus"

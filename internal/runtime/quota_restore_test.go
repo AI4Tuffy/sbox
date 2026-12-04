@@ -183,8 +183,9 @@ func testPhysicalAlternateQuotaFallback(t *testing.T) {
 		require(err)
 		mountInodes[i] = info
 	}
-	sessions, err := m.sessionDir(t.Context(), spec.Workspace)
-	require(err)
+	// Exercise recovery of the shared-project layout used by older releases.
+	sessions := filepath.Join(filepath.Dir(spec.Workspace), "agent-sessions")
+	require(os.MkdirAll(sessions, 0700))
 	root, err := openDirectory(spec.Workspace)
 	require(err)
 	defer root.Close()
@@ -192,6 +193,10 @@ func testPhysicalAlternateQuotaFallback(t *testing.T) {
 	require(err)
 	attrs, err := xfsAttrs(root)
 	require(err)
+	legacyDir, err := openDirectory(sessions)
+	require(err)
+	require(setRestoreProject(legacyDir, attrs.Project))
+	require(legacyDir.Close())
 	quota := diskQuota{Version: 1, Flags: 2, Fields: quotaBlockHard | quotaInodeHard, ID: attrs.Project, BlockHard: (16 << 20) / 512, InodeHard: 23}
 	require(quotaCall(root, quotaSet, uintptr(attrs.Project), unsafe.Pointer(&quota)))
 	session := filepath.Join(sessions, "seed.jsonl")
@@ -315,6 +320,17 @@ func testPhysicalAlternateQuotaFallback(t *testing.T) {
 	if info, err := os.Stat(filepath.Join(old, "payload")); err != nil || !os.SameFile(oldInfo, info) {
 		t.Fatalf("rollback lost the original file inode: %v", err)
 	}
+	_, err = m.sessionDir(t.Context(), spec.TaskID, spec.Workspace)
+	require(err)
+	private, err := openDirectory(sessions)
+	require(err)
+	defer private.Close()
+	separate, err := xfsAttrs(private)
+	require(err)
+	if separate.Project == attrs.Project || separate.Project == alternate || separate.Project == 0 {
+		t.Fatal("Pi session project was not migrated")
+	}
+	assertRestoreContent(t, session, "existing Pi session")
 	t.Log("production quota fallback kept the same hard limits and root/source/Agent mount inodes; SIGKILL during Pi project reassignment replayed safely")
 }
 

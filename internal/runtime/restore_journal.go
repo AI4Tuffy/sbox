@@ -257,6 +257,16 @@ func (j *restoreJournal) place(ctx context.Context) error {
 	if err := j.moveWorkspaceEntries(w.next, w.workspace, moveDirectoryEntries); err != nil {
 		return err
 	}
+	if j.AgentMounts {
+		logs, err := openDirectory(filepath.Join(w.workspace, agentMetadataDir, "logs"))
+		if err == nil {
+			if err = errors.Join(protectCommandLogs(logs), logs.Close()); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
 	return j.syncWorkspaceEntries(w.workspace, w.next)
 }
 

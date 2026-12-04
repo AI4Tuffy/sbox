@@ -58,7 +58,7 @@ func openLiveLog(dir *os.File, name string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !st.Mode().IsRegular() {
+	if !st.Mode().IsRegular() || st.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
 		return nil, invalid("command log must be a regular file")
 	}
 	return os.OpenFile(fdPath(entry), os.O_RDONLY|syscall.O_NONBLOCK, 0)
@@ -139,13 +139,6 @@ func (c *Core) liveLog(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	dir, err := openLogDirectory(workspace)
-	if err != nil {
-		unlock()
-		fail(w, fmt.Errorf("%w: unavailable command log directory", os.ErrNotExist))
-		return
-	}
-	defer dir.Close()
 	b := c.box(id)
 	b.mu.Lock()
 	var finished <-chan struct{}
@@ -153,6 +146,31 @@ func (c *Core) liveLog(w http.ResponseWriter, r *http.Request) {
 		finished = entry.done
 	}
 	b.mu.Unlock()
+	dir, err := openLogDirectory(workspace)
+	if errors.Is(err, os.ErrNotExist) && finished != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		tick := time.NewTicker(10 * time.Millisecond)
+		defer tick.Stop()
+	wait:
+		for errors.Is(err, os.ErrNotExist) {
+			select {
+			case <-tick.C:
+				dir, err = openLogDirectory(workspace)
+			case <-finished:
+				dir, err = openLogDirectory(workspace)
+				break wait
+			case <-ctx.Done():
+				break wait
+			}
+		}
+	}
+	if err != nil {
+		unlock()
+		fail(w, fmt.Errorf("open command log directory: %w", err))
+		return
+	}
+	defer dir.Close()
 	name := execution + ".log"
 	var changes <-chan struct{}
 	if finished != nil {
@@ -185,7 +203,7 @@ func (c *Core) liveLog(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	stop := context.AfterFunc(c.ctx, cancel)
 	defer stop()
-	peer := watchPeer(ctx, ws, nil)
+	peer := watchPeer(ctx, ws, nil, nil)
 	closePeer := context.AfterFunc(peer, func() { ws.Close() })
 	defer closePeer()
 	keep := time.NewTicker(20 * time.Second)

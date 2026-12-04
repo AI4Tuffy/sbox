@@ -25,7 +25,7 @@ Timeline 按父子关系浏览 Pi 原生会话历史。选择保存过快照的�
 
 运行时接收 `SBOX_MODEL_KEY`、`SBOX_MODEL_ORIGIN`、`SBOX_MODEL` 和 `SBOX_MODEL_INPUT_LIMIT`。systemd 部署支持通过仅宿主可读的运行时凭据 `sbox-model-key` 传入密钥，兼容原有进程管理器环境变量。Origin 是单个 HTTPS 源。输入上界应取所选模型实际可收费的最大输入 token 数。每 token 价格以十亿分之一美元指定，变量为 `SBOX_INPUT_NUSD`、`SBOX_CACHED_NUSD`、`SBOX_CACHE_WRITE_NUSD` 和 `SBOX_OUTPUT_NUSD`。例如每百万 token 一美元对应 `1000`。缓存写价和长上下文价格要覆盖允许的最高费率。
 
-Pi 的 `SBOX_MODEL_API` 支持 `anthropic-messages` 和 `openai-completions`。Claude 使用 Messages API。省略全部四项费率可只按 token 限额。有明确价格时填全四项，确认免费的费率可填 `0`。输入上限须为正整数。新任务默认限额为 1,000,000 token，创建任务或 PATCH `token_limit` 可调整。`used_tokens` 来自回执，`reserved_tokens` 是在途预留，`estimated_tokens` 是中断或重启后缺少完整回执的保守用量。达到限额后任务暂停。美元预算 `budget_usd` 可按需另设。代理按模型最大输入和请求的最大输出预留预算。余额无法覆盖下一次请求时，工作台显示这一笔请求需要的额度。可单独追加所缺的 token 或美元；若在途预留结算后余额已足，点击 Resume 即可继续。上游 429 会返回 MODEL_RATE_LIMITED 和经过校验的 Retry-After，保留本地额度。回执缺失时，代理保留预留费用并写入 `billing.estimated` 事件。提供商回执超过预留时，代理暂停任务并另存原始申报的纳美元金额，供对账。供应商计价变化需要同步更新宿主机费率。
+Pi 的 `SBOX_MODEL_API` 支持 `anthropic-messages` 和 `openai-completions`。Claude 使用 Messages API。省略全部四项费率可只按 token 限额。有明确价格时填全四项，确认免费的费率可填 `0`。输入上限须为正整数。新任务默认限额为 1,000,000 token，创建任务或 PATCH `token_limit` 可调整。`used_tokens` 来自回执，`reserved_tokens` 是在途预留，`estimated_tokens` 是中断或重启后缺少完整回执的保守用量。达到限额后任务暂停。美元预算 `budget_usd` 可按需另设。代理按请求字节数保守估算文本输入，并加上请求允许的最大输出。含媒体或无法估算的内容使用模型输入上限。余额无法覆盖下一次请求时，工作台显示这一笔请求需要的额度。可单独追加所缺的 token 或美元；若在途预留结算后余额已足，点击 Resume 即可继续。上游 429 会返回 MODEL_RATE_LIMITED 和经过校验的 Retry-After，保留本地额度。回执缺失时，代理保留预留费用并写入 `billing.estimated` 事件。提供商回执超过预留时，代理暂停任务并另存原始申报的纳美元金额，供对账。供应商计价变化需要同步更新宿主机费率。
 
 ### 网络
 
@@ -41,9 +41,15 @@ export SBOX_ADMIN_TOKEN="$(cat state/admin-token)"
 
 `sbox-mcp` 通过标准输入输出接收 MCP JSON-RPC。工件读取支持 offset 和 limit，单次上限 64 KiB。同一 MCP 连接可在工具尚未返回时发送 Interrupt，支持按请求 ID 取消等待中的调用。Agent Box 内的 `sbx status` 和 `sbx exec worker-a -- make -j8` 使用各任务独有的 Unix socket。REST 路由和事件形状在 [SPEC.md](SPEC.md)。
 
+## 快照和会话保留
+
+守护进程默认保留最近 30 天的快照，启动一分钟后首次扫描，此后每小时扫描。每个任务的当前恢复点和最新快照受自动清理保护。宿主可用 `SBOX_SNAPSHOT_RETENTION_DAYS` 设置 1 至 36500 天。清理中途重启时，下一次扫描会继续回收已经登记的归档。
+
+Pi 会话只由管理员手动删除。先释放空闲任务资源，再列出会话并删除指定文件。当前选中的会话受保护。完整接口见 [SPEC.md](SPEC.md)。
+
 ## 复验
 
-最新版本的 16 项实测和剩余瓶颈见[本轮验收](verification/STAGE-3.md)。上轮 8 vCPU PVE 机器的读数与真实免费模型账单保存在[PVE 验收](verification/STAGE-2.md)。
+最新版本的 16 项实测和剩余瓶颈见[本轮验收](verification/STAGE-3.md)。此前的独立部署读数和供应商 token 回执见[第二阶段验收](verification/STAGE-2.md)。
 
 ```bash
 npm --prefix web exec -- playwright install chromium

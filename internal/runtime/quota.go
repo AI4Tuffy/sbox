@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"unsafe"
 )
@@ -122,10 +123,10 @@ func (m *Manager) prepareWorkspace(ctx context.Context, taskID, path string) err
 	if err := m.configureQuota(ctx, taskID, path, file, quotaHardBytes, quotaHardInodes); err != nil {
 		return err
 	}
-	if err := file.Chown(sandboxRootUID, m.cfg.HostGID); err != nil {
+	if err := file.Chown(os.Geteuid(), m.cfg.HostGID); err != nil {
 		return err
 	}
-	if err := file.Chmod(os.ModeSticky | 0770); err != nil {
+	if err := file.Chmod(os.ModeSticky | 0775); err != nil {
 		return err
 	}
 	for _, name := range []string{"src", "out"} {
@@ -147,10 +148,10 @@ func (m *Manager) prepareWorkspace(ctx context.Context, taskID, path string) err
 		return err
 	}
 	defer metadata.Close()
-	if err := metadata.Chown(sandboxRootUID, m.cfg.HostGID); err != nil {
+	if err := metadata.Chown(os.Geteuid(), m.cfg.HostGID); err != nil {
 		return err
 	}
-	if err := metadata.Chmod(os.ModeSticky | 0775); err != nil {
+	if err := metadata.Chmod(0755); err != nil {
 		return err
 	}
 	logs, err := childDirectory(metadata, "logs")
@@ -158,11 +159,35 @@ func (m *Manager) prepareWorkspace(ctx context.Context, taskID, path string) err
 		return err
 	}
 	defer logs.Close()
-	if err := logs.Chown(sandboxRootUID, m.cfg.HostGID); err != nil {
+	if err := protectCommandLogs(logs); err != nil {
 		return err
 	}
-	if err := logs.Chmod(0755); err != nil {
+	sessions, err := childDirectory(metadata, agentSessionsDir)
+	if err != nil {
 		return err
+	}
+	if err = errors.Join(sessions.Chown(os.Geteuid(), m.cfg.HostGID), sessions.Chmod(0755), sessions.Close()); err != nil {
+		return err
+	}
+	for _, name := range []string{piInstructions, claudeInstructions} {
+		fd, err := syscall.Openat(int(file.Fd()), name, syscall.O_RDONLY|syscall.O_NONBLOCK|syscall.O_CREAT|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0444)
+		if err != nil {
+			return err
+		}
+		anchor := os.NewFile(uintptr(fd), name)
+		info, err := anchor.Stat()
+		if err == nil && (!info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink != 1) {
+			err = fmt.Errorf("invalid instruction mount anchor %s", name)
+		}
+		if err == nil {
+			err = anchor.Chown(os.Geteuid(), m.cfg.HostGID)
+		}
+		if err == nil {
+			err = anchor.Chmod(0444)
+		}
+		if err = errors.Join(err, anchor.Close()); err != nil {
+			return err
+		}
 	}
 	m.workspaces[taskID] = path
 	return nil
@@ -237,9 +262,21 @@ func (m *Manager) configureQuota(ctx context.Context, taskID, path string, file 
 	if err != nil {
 		return err
 	}
+	legacySessions := false
+	if strings.HasSuffix(taskID, "/sessions") && attrs.Project != 0 {
+		owner, err := os.ReadFile(filepath.Join(registry, strconv.FormatUint(uint64(attrs.Project), 10)))
+		if err != nil {
+			return err
+		}
+		var record struct{ TaskID, Path string }
+		if err = json.Unmarshal(owner, &record); err != nil {
+			return err
+		}
+		legacySessions = record.TaskID == strings.TrimSuffix(taskID, "/sessions") && record.Path == filepath.Join(filepath.Dir(path), "workspace")
+	}
 	sum := sha256.Sum256([]byte(taskID))
 	id := uint32(100000) + binary.LittleEndian.Uint32(sum[:4])%1900000000
-	if attrs.Project != 0 {
+	if attrs.Project != 0 && !legacySessions {
 		id = attrs.Project
 	}
 	record, err := json.Marshal(struct{ TaskID, Path string }{taskID, path})
@@ -256,7 +293,7 @@ func (m *Manager) configureQuota(ctx context.Context, taskID, path string, file 
 			if string(record) == string(existing) {
 				break
 			}
-			if attrs.Project != 0 {
+			if attrs.Project != 0 && !legacySessions {
 				return errors.New("quota path is assigned to another task project")
 			}
 			continue
@@ -266,7 +303,7 @@ func (m *Manager) configureQuota(ctx context.Context, taskID, path string, file 
 		}
 		// Project IDs are filesystem-wide. A fresh local registry must never
 		// adopt a quota assigned by an administrator or another data root.
-		if attrs.Project != 0 {
+		if attrs.Project != 0 && !legacySessions {
 			return errors.New("preassigned XFS project has no SBOX ownership record")
 		}
 		available, err := unusedXFSProject(file, id)

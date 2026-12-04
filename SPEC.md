@@ -36,3 +36,18 @@ An authenticated terminal WebSocket starts the requested compute node if it is s
 
 
 L2 snapshots on Cloud Hypervisor 55+ with a device-state capable virtiofsd retain the enumerated workspace after the guest flushes and unmounts it. Restore binds that device to a fresh, jailed filesystem server. The original and replacement generations share the node quota. The previous generation is joined before success. Older unplugged checkpoints remain readable; `SBOX_CHV_UNPLUG_FS=1` selects that format for new checkpoints. `SBOX_CHV_FILE_RAM=1` selects private, quota-limited XFS guest-memory files.
+
+## 快照、会话和执行接口
+
+下列路径相对于 `/api/v1/tasks/{id}`，沿用任务管理接口的身份验证。
+
+| 操作 | 成功响应与约束 |
+|---|---|
+| `POST /snapshots` | 201，响应含 `snapshot_id`。Pi 的全部计算节点均为 L2 时支持三元快照。 |
+| `GET /snapshots`、`DELETE /snapshots/{id}` | 列出或显式删除快照。当前恢复点受保护，忙碌任务返回 409。 |
+| `POST /release` | 204，释放空闲任务资源，保留工作区、快照和会话。活动任务须先中断。 |
+| `GET /sessions`、`DELETE /sessions/{filename}` | 返回可管理的 Pi JSONL 文件名列表。删除成功返回 204，当前选中或正在使用的会话受保护。 |
+| Agent Box 中 `sbx exec --timeout 90s worker -- make` | 支持 1 ms 至 24 h。结果区分超时、主动取消和退出码，日志超过 64 MiB 时保留前缀、总字节数和末尾预览。 |
+| Agent Box 中 `sbx status` | 列出节点以及对应的任务内网地址。前台命令及其后代受相同中断边界约束。 |
+
+Pi 使用原生 JSONL 分支、回合自动快照及全 L2 恢复。Claude 使用 stream-json 中断及任务私有会话目录，恢复会话使用 Claude 自身的继续参数。MCP 提供 `snapshot_list`、`snapshot_create`、`task_patch` 和 `task_resume`。

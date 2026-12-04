@@ -12,6 +12,7 @@ export type TaskConfig = { name: string; engine: Engine; network: Network; budge
 export type Task = TaskConfig & {
   id: string
   state: 'IDLE' | 'RUNNING' | 'INTERRUPTING' | 'PAUSED' | 'FAILED'
+  snapshot_id?: string
   spent_usd?: number
   used_tokens?: number
   estimated_tokens?: number

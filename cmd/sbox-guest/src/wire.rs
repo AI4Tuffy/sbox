@@ -3,6 +3,7 @@ use std::str;
 
 use serde::{Deserialize, Serialize};
 
+pub const LOG_LIMIT: usize = 64 << 20;
 const FRAME_SIZE: usize = 65536;
 const HEAD_SIZE: usize = 8192;
 const TAIL_SIZE: usize = 24576;
@@ -17,6 +18,10 @@ pub struct Request {
     pub argv: Vec<String>,
     #[serde(default)]
     pub timeout_ms: u32,
+    #[serde(default)]
+    pub cols: u16,
+    #[serde(default)]
+    pub rows: u16,
 }
 
 fn read_argv<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<String>, D::Error> {
@@ -97,6 +102,7 @@ pub struct ExecutionResult<'a> {
     bytes: u64,
     tail_offset: u64,
     log_path: String,
+    log_truncated: bool,
     cancelled: bool,
     timed_out: bool,
     truncated: bool,
@@ -160,6 +166,7 @@ impl Capture {
             duration_ms,
             bytes: self.bytes,
             tail_offset: self.bytes - tail as u64,
+            log_truncated: self.bytes > LOG_LIMIT as u64,
             log_path: format!("/workspace/.sbox/logs/{id}.log"),
             cancelled,
             timed_out,

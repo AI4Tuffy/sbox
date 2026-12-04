@@ -126,3 +126,22 @@ func TestSerialPanicBeyondReplayLimit(t *testing.T) {
 		t.Fatal("captured diagnostics changed during ring reuse")
 	}
 }
+
+func TestL3SplitKernelDiagnostics(t *testing.T) {
+	for _, marker := range fatalMarkers {
+		for split := 1; split < len(marker); split++ {
+			seen := make(chan string, 1)
+			l := lines{l3: true, onPanic: func(reason string) { seen <- reason }}
+			l.Write([]byte(marker[:split]))
+			l.Write([]byte(marker[split:]))
+			select {
+			case got := <-seen:
+				if got != marker {
+					t.Fatal(got)
+				}
+			case <-time.After(time.Second):
+				t.Fatal(marker, split)
+			}
+		}
+	}
+}

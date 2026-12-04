@@ -111,7 +111,7 @@ try {
     await list.focus()
     await page.keyboard.press('End')
     const endRestore = page.getByRole('button', { name: `Restore ${last.tag}` })
-    await expect(endRestore).toBeFocused()
+    await expect(page.getByRole("button",{name:`Select ${last.tag}`})).toBeFocused()
     await page.keyboard.press('ArrowUp')
     await expect(page.getByText(`Native entry ${count - 2}`, { exact: true }).locator('..').locator('..')).toBeFocused()
     await expect(page.getByText(`Native entry ${count - 2}`, { exact: true }).locator('..')).toHaveAttribute('title', 'No checkpoint was captured for this entry')
@@ -145,6 +145,7 @@ try {
 
     let releaseRestore
     postponeRestore = { promise: new Promise((done) => { releaseRestore = done }) }
+    page.once("dialog", dialog => dialog.accept())
     await endRestore.click()
     await expect.poll(() => calls.restores).toBe(1)
     let releaseA

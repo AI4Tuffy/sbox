@@ -16,6 +16,7 @@ const CLEANUP_FAILED: &str = "execution descendants did not exit";
 struct Execution {
     pid: libc::pid_t,
     cancel_terminal: Option<File>,
+    pty: Option<File>,
     cancelled: bool,
     stopping: bool,
     cleanup_failed: bool,
@@ -23,7 +24,7 @@ struct Execution {
 
 impl Execution {
     fn stop(&mut self) -> io::Result<()> {
-        if !self.stopping {
+        if self.pid > 0 && !self.stopping {
             sys::kill_group(self.pid)?;
             self.stopping = true;
             if let Some(mut notify) = self.cancel_terminal.as_ref() {
@@ -86,16 +87,43 @@ impl Control {
                 }
                 Err(io::Error::other("boot profile was not enabled"))
             }
-            "exec"
+            "exec" | "exec-stream"
                 if wire::valid_id(&req.id)
                     && req.argv.first().is_some_and(|arg| !arg.is_empty()) =>
             {
-                return match self.execute(&req) {
+                let stream = req.op == "exec-stream";
+                let outcome = self.execute(&req, &mut client, stream);
+                if stream {
+                    client.write_all(&0u32.to_be_bytes())?;
+                }
+                return match outcome {
                     Ok(result) => wire::respond(&mut client, &result),
                     Err(error) => wire::fail(&mut client, &error.to_string()),
                 };
             }
             "term" if wire::valid_id(&req.id) => return self.terminal(client, &req.id),
+            "resize" if wire::valid_id(&req.id) && req.rows > 0 && req.cols > 0 => {
+                let state = self.state.lock().unwrap();
+                match state
+                    .active
+                    .get(&req.id)
+                    .and_then(|execution| execution.pty.as_ref())
+                {
+                    Some(master) => {
+                        let size = libc::winsize {
+                            ws_row: req.rows,
+                            ws_col: req.cols,
+                            ws_xpixel: 0,
+                            ws_ypixel: 0,
+                        };
+                        sys::check(unsafe {
+                            libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size)
+                        })
+                        .map(|_| ())
+                    }
+                    None => Err(io::Error::other("unknown terminal")),
+                }
+            }
             "cancel" if wire::valid_id(&req.id) => self.cancel(&req.id),
             "sync" | "remount" | "unmount" => self.workspace(&req.op),
             _ => Err(io::Error::other("invalid operation or arguments")),
@@ -124,17 +152,36 @@ impl Control {
                 "workspace is unmounted, execution is active, or execution limit reached",
             ));
         }
-        let (pid, cancel_terminal, handles) = spawn()?;
         state.active.insert(
             id.to_owned(),
             Execution {
-                pid,
-                cancel_terminal,
+                pid: 0,
+                cancel_terminal: None,
+                pty: None,
                 cancelled: false,
                 stopping: false,
                 cleanup_failed: false,
             },
         );
+        drop(state);
+        let result = spawn();
+        let mut state = self.state.lock().unwrap();
+        let (pid, cancel_terminal, handles) = match result {
+            Ok(value) => value,
+            Err(err) => {
+                self.finish(&mut state, id, false);
+                return Err(err);
+            }
+        };
+        let execution = state.active.get_mut(id).expect("reserved execution");
+        execution.pid = pid;
+        execution.cancel_terminal = cancel_terminal;
+        if execution.cancelled {
+            // The execution loop owns reaping even if the first signal fails.
+            if let Err(error) = execution.stop() {
+                eprintln!("sbox-guest: cancel starting execution {id}: {error}");
+            }
+        }
         Ok((pid, handles))
     }
 
@@ -150,12 +197,21 @@ impl Control {
         cancelled
     }
 
-    fn execute<'a>(&self, req: &'a wire::Request) -> io::Result<wire::ExecutionResult<'a>> {
+    fn execute<'a>(
+        &self,
+        req: &'a wire::Request,
+        client: &mut File,
+        stream: bool,
+    ) -> io::Result<wire::ExecutionResult<'a>> {
         let command = sys::Command::new(&self.workspace, &req.argv, self.proxy_port, false)?;
         let (pid, (mut reader, mut log)) = self.launch(&req.id, || {
             let (reader, writer) = sys::pipe()?;
             sys::nonblocking(reader.as_raw_fd())?;
-            let log = sys::open_log(&self.workspace, &req.id)?;
+            let log = if stream {
+                None
+            } else {
+                Some(sys::open_log(&self.workspace, &req.id)?)
+            };
             let pid = command.spawn(&writer)?;
             Ok((pid, None, (reader, log)))
         })?;
@@ -167,6 +223,7 @@ impl Control {
         };
         let deadline = started + Duration::from_millis(u64::from(timeout_ms));
         let mut capture = wire::Capture::new();
+        let mut remaining = wire::LOG_LIMIT;
         let mut buffer = [0; 32768];
         let mut error = None;
         let mut cleanup_deadline = None;
@@ -187,12 +244,27 @@ impl Control {
             if poller[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                 match reader.read(&mut buffer) {
                     Ok(0) => eof = true,
-                    Ok(count) if error.is_none() => match log.write_all(&buffer[..count]) {
-                        Ok(()) => capture.append(&buffer[..count]),
-                        Err(write_error) => {
-                            error = Some(write_error);
+                    Ok(count) if error.is_none() => {
+                        let part = &buffer[..count.min(remaining)];
+                        let saved = if part.is_empty() {
+                            Ok(())
+                        } else if let Some(file) = &mut log {
+                            file.write_all(part)
+                        } else {
+                            client
+                                .write_all(&(part.len() as u32).to_be_bytes())
+                                .and_then(|()| client.write_all(part))
+                        };
+                        match saved {
+                            Ok(()) => {
+                                remaining = remaining.saturating_sub(count);
+                                capture.append(&buffer[..count]);
+                            }
+                            Err(write_error) => {
+                                error = Some(write_error);
+                            }
                         }
-                    },
+                    }
                     Err(failed)
                         if !matches!(
                             failed.kind(),
@@ -235,13 +307,14 @@ impl Control {
                     }
                 }
                 if group_gone && eof {
-                    let close_result = sys::close(log);
                     let cancelled = self.finish(&mut state, &req.id, false);
                     drop(state);
                     if let Some(error) = error {
                         return Err(error);
                     }
-                    close_result?;
+                    if let Some(file) = log {
+                        sys::close(file)?;
+                    }
                     return Ok(capture.result(
                         &req.id,
                         sys::exit_code(status.expect("reaped leader")),
@@ -299,17 +372,33 @@ impl Control {
             let notify =
                 sys::take_fd(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) })?;
             let stop = notify.try_clone()?;
+            let resize = master.try_clone()?;
             let pid = command.spawn_terminal(&slave)?;
-            Ok((pid, Some(notify), (master, stop)))
+            Ok((pid, Some(notify), (master, stop, resize)))
         });
-        let (pid, (master, stop)) = match started {
+        let (pid, (master, stop, resize)) = match started {
             Ok(launched) => launched,
             Err(error) => return wire::fail(&mut client, &error.to_string()),
         };
+        self.state
+            .lock()
+            .unwrap()
+            .active
+            .get_mut(id)
+            .expect("reserved terminal")
+            .pty = Some(resize);
         let acknowledged = wire::ok(&mut client);
         if acknowledged.is_ok() {
             socket::pump_pair(&client, &master, Some(&stop));
         }
+        self.state
+            .lock()
+            .unwrap()
+            .active
+            .get_mut(id)
+            .expect("reserved terminal")
+            .pty
+            .take();
         drop(master);
         let mut state = self.state.lock().unwrap();
         let execution = state.active.get_mut(id).expect("reserved terminal");
@@ -317,14 +406,16 @@ impl Control {
         drop(state);
         let deadline = Instant::now() + CLEANUP_LIMIT;
         let mut status = None;
-        let cleanup = result.and_then(|()| loop {
-            if sys::reap_group(pid, &mut status)? {
-                break Ok(());
+        let cleanup = result.and_then(|()| {
+            loop {
+                if sys::reap_group(pid, &mut status)? {
+                    break Ok(());
+                }
+                if Instant::now() >= deadline {
+                    break Err(io::Error::other(CLEANUP_FAILED));
+                }
+                thread::sleep(Duration::from_millis(1));
             }
-            if Instant::now() >= deadline {
-                break Err(io::Error::other(CLEANUP_FAILED));
-            }
-            thread::sleep(Duration::from_millis(1));
         });
         self.finish(&mut self.state.lock().unwrap(), id, cleanup.is_err());
         if let Err(error) = &cleanup {

@@ -97,6 +97,9 @@ try {
   await expect.poll(() => fixture.counts.terminal).toBe(2)
   await expect(page.locator('.terminal-status')).toHaveText('Connected')
 
+  await page.getByRole('button', { name: 'Interactive Shell' }).click()
+  await expect(page.locator('.terminal-status')).toHaveText('Connected')
+  assert.equal(fixture.counts.terminal, 2, 'switching back reuses the open PTY')
   fixture.state('IDLE')
   for (const tag of ['baseline', 'after-build']) {
     await page.getByRole('button', { name: 'Snapshot', exact: true }).click()
@@ -105,6 +108,12 @@ try {
     await expect(page.getByRole('dialog')).toHaveCount(0)
   }
   await timelineTab.click()
+  await page.getByRole("button",{name:"Select after-build"}).click()
+  assert.equal(fixture.counts.restore,0)
+  page.once("dialog", dialog=>dialog.dismiss())
+  await page.getByRole("button",{name:"Restore after-build"}).click()
+  assert.equal(fixture.counts.restore,0)
+  page.once("dialog", dialog => dialog.accept())
   await page.getByRole('button', { name: 'Restore after-build' }).click()
   await expect(page.getByText('Restored after-build', { exact: true })).toBeVisible()
   assert.equal(fixture.counts.restore, 1)
@@ -114,6 +123,10 @@ try {
   await composer.fill('Inspect the restored workspace.')
   await page.keyboard.press('Control+Enter')
   await expect(interrupt).toBeEnabled()
+  await composer.focus()
+  await page.keyboard.press('Escape')
+  await expect(interrupt).toBeEnabled()
+  await interrupt.focus()
   await page.keyboard.press('Escape')
   await expect(page.getByText('Interrupt sent', { exact: true })).toBeVisible()
   assert.equal(fixture.counts.interrupt, 1)

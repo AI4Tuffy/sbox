@@ -87,3 +87,17 @@ export SBOX_HARDWARE_DAX_IMAGE=/opt/sbox/runtimes.erofs
 export SBOX_HARDWARE_DAX_FILE=/opt/runtimes/benchmark-1g.bin
 scripts/verify_acceptance.sh --all
 ```
+
+## Host configuration and TLS
+
+Set `SBOX_CONTROL_CPU` and `SBOX_TARGETS_MEMORY_MAX` in the installer's environment before running `prepare-host.sh`. The default control CPU is the first eligible nonzero CPU. Target memory defaults to 70%. The daemon starts on loopback. A Caddy site can terminate TLS and proxy HTTP and WebSocket upgrades using the same listener.
+
+```caddyfile
+sbox.example.org {
+    reverse_proxy 127.0.0.1:8173
+}
+```
+
+Put a task instruction template path in `SBOX_INSTRUCTIONS_TEMPLATE`. The host renders a Go text template against the task and binds the resulting file read-only at both instruction paths. A named L3 kernel uses a trusted absolute host path in `SBOX_L3_PROFILE_<name>` and a node's `kernel_profile`. Host debug access uses the existing private Unix socket. Configure `SBOX_SNAPSHOT_RETENTION_DAYS` for the desired retention period.
+
+Additional model rates can be supplied as a JSON array in `SBOX_MODEL_TARIFFS`. Each entry uses `Model` and `MaxInput`. Supply all four rates `Input`, `Cached`, `CacheWrite` and `Output` for currency budgets. Omitted rates enable token-only accounting. An explicit zero records a known free rate.

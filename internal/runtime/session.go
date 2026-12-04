@@ -8,34 +8,22 @@ import (
 )
 
 // Keep writable conversation history outside the compute export, on the
-// same XFS project account as the workspace.
-func (m *Manager) sessionDir(ctx context.Context, workspace string) (string, error) {
+// independently capped session project.
+func (m *Manager) sessionDir(ctx context.Context, task, workspace string) (string, error) {
 	path := filepath.Join(filepath.Dir(workspace), "agent-sessions")
 	if e := os.Mkdir(path, 0700); e != nil && !errors.Is(e, os.ErrExist) {
 		return "", e
-	}
-	root, e := openDirectory(workspace)
-	if e != nil {
-		return "", e
-	}
-	defer root.Close()
-	attrs, e := xfsAttrs(root)
-	if e != nil || attrs.Project == 0 {
-		return "", errors.Join(e, errors.New("missing workspace project"))
 	}
 	dir, e := openDirectory(path)
 	if e != nil {
 		return "", e
 	}
 	defer dir.Close()
-	current, e := xfsAttrs(dir)
-	if e != nil {
+	if _, e := inspectRestoreSessions(path); e != nil {
 		return "", e
 	}
-	if current.Project != attrs.Project || current.Flags&projectInherit == 0 {
-		if e = m.assignProject(ctx, dir, attrs.Project); e != nil {
-			return "", e
-		}
+	if e = m.configureQuota(ctx, task+"/sessions", path, dir, quotaHardBytes, quotaHardInodes); e != nil {
+		return "", e
 	}
 	if e = dir.Chown(m.cfg.HostUID, m.cfg.HostGID); e != nil {
 		return "", e

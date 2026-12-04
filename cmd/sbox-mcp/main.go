@@ -1,4 +1,4 @@
-// sbox-mcp translates eight MCP stdio tools into the same REST operations as
+// sbox-mcp translates MCP stdio tools into the same REST operations as
 // the workbench. It has no task database, execution engine or credentials store.
 package main
 
@@ -38,7 +38,7 @@ func def(name, desc string, fields ...field) tool {
 	for _, f := range fields {
 		v := map[string]any{"type": f.typ}
 		if f.name == "nodes" {
-			v["items"] = map[string]any{"type": "object", "properties": map[string]any{"source_read_only": map[string]string{"type": "boolean"}, "name": map[string]string{"type": "string"}, "level": map[string]any{"enum": []string{"L1", "L2", "L3"}}}, "required": []string{"name", "level"}}
+			v["items"] = map[string]any{"type": "object", "properties": map[string]any{"kernel_profile": map[string]string{"type": "string", "description": "Trusted L3 kernel profile"}, "source_read_only": map[string]string{"type": "boolean"}, "name": map[string]string{"type": "string"}, "level": map[string]any{"enum": []string{"L1", "L2", "L3"}}}, "required": []string{"name", "level"}}
 		}
 		p[f.name] = v
 		if f.required {
@@ -50,7 +50,7 @@ func def(name, desc string, fields ...field) tool {
 
 var task = field{"task_id", "string", true}
 var message = field{"text", "string", true}
-var catalog = []tool{def("task_create", "Create a task with isolated compute nodes", field{"name", "string", true}, field{"nodes", "array", false}, field{"engine", "string", false}, field{"network", "string", false}, field{"token_limit", "integer", false}, field{"budget_usd", "number", false}), def("task_prompt", "Start an agent turn", task, message), def("task_steer", "Steer the active turn", task, message), def("task_interrupt", "Interrupt the agent and all active commands", task), def("task_status", "Read durable task state", task), def("snapshot_create", "Checkpoint an idle task", task, field{"tag", "string", true}), def("snapshot_restore", "Restore a task checkpoint", task, field{"snapshot_id", "string", true}), def("artifact_read", "Read a bounded byte range from a task artifact", task, field{"path", "string", true}, field{"offset", "integer", false}, field{"limit", "integer", false})}
+var catalog = []tool{def("task_create", "Create a task with isolated compute nodes", field{"name", "string", true}, field{"nodes", "array", false}, field{"engine", "string", false}, field{"network", "string", false}, field{"token_limit", "integer", false}, field{"budget_usd", "number", false}), def("task_prompt", "Start an agent turn", task, message), def("task_steer", "Steer the active turn", task, message), def("task_interrupt", "Interrupt the agent and all active commands", task), def("task_status", "Read durable task state", task), def("snapshot_list", "List saved checkpoints", task), def("task_patch", "Change task limits or network", task, field{"token_limit", "integer", false}, field{"budget_usd", "number", false}, field{"network", "string", false}), def("task_resume", "Resume a paused task with sufficient quota", task), def("snapshot_create", "Checkpoint an idle Pi task with only L2 nodes", task, field{"tag", "string", true}), def("snapshot_restore", "Restore a saved Pi checkpoint on an L2 topology", task, field{"snapshot_id", "string", true}), def("artifact_read", "Read a bounded byte range from a task artifact", task, field{"path", "string", true}, field{"offset", "integer", false}, field{"limit", "integer", false})}
 
 type rpc struct {
 	JSONRPC string
@@ -60,6 +60,8 @@ type rpc struct {
 }
 
 var segment = regexp.MustCompile(`^[A-Za-z0-9_-]{1,80}$`)
+
+var client = http.Client{Timeout: 3 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
 func call(ctx context.Context, base, token, name string, in map[string]any) (any, error) {
 	method, path := "POST", "/tasks"
@@ -75,6 +77,14 @@ func call(ctx context.Context, base, token, name string, in map[string]any) (any
 	case "task_create":
 	case "task_prompt", "task_steer", "task_interrupt":
 		path += "/" + strings.TrimPrefix(name, "task_")
+	case "task_resume":
+		in["resume"] = true
+		fallthrough
+	case "task_patch":
+		method = "PATCH"
+	case "snapshot_list":
+		path += "/snapshots"
+		fallthrough
 	case "task_status":
 		method = "GET"
 	case "snapshot_create":
@@ -111,17 +121,20 @@ func call(ctx context.Context, base, token, name string, in map[string]any) (any
 	default:
 		return nil, errors.New("unknown tool")
 	}
-	b, e := json.Marshal(in)
-	if e != nil {
-		return nil, e
+	var body io.Reader
+	if method != "GET" {
+		b, err := json.Marshal(in)
+		if err != nil {
+			return nil, err
+		}
+		body = bytes.NewReader(b)
 	}
-	r, e := http.NewRequestWithContext(ctx, method, strings.TrimRight(base, "/")+"/api/v1"+path, bytes.NewReader(b))
+	r, e := http.NewRequestWithContext(ctx, method, strings.TrimRight(base, "/")+"/api/v1"+path, body)
 	if e != nil {
 		return nil, e
 	}
 	r.Header.Set("Authorization", "Bearer "+token)
 	r.Header.Set("Content-Type", "application/json")
-	client := http.Client{Timeout: 3 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	res, e := client.Do(r)
 	if e != nil {
 		return nil, e

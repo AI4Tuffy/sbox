@@ -1,4 +1,5 @@
 import { CanvasAddon } from '@xterm/addon-canvas'
+import { SearchAddon } from '@xterm/addon-search'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebglAddon } from '@xterm/addon-webgl'
 import { Terminal as Xterm } from '@xterm/xterm'
@@ -20,9 +21,24 @@ export const Terminal = memo(function Terminal({ task, nodes, node, onSelect }: 
   node: string
   onSelect: (node: string) => void
 }) {
+  const [mode, setMode] = useState<Mode>('shell')
+  const [opened, setOpened] = useState<readonly string[]>([])
+  const active = JSON.stringify([node, mode])
+  const keys = opened.includes(active) ? opened : [...opened, active]
+  useEffect(() => {setOpened(previous => previous.includes(active) ? previous : [...previous, active])}, [active])
+  return <>{keys.map(key => {
+    const [name, type] = JSON.parse(key) as [string, Mode]
+    return <TerminalPane key={key} task={task} nodes={nodes} node={name} mode={type} active={key === active} onMode={setMode} onSelect={onSelect} />
+  })}</>
+})
+
+function TerminalPane({ task, nodes, node, mode, active, onMode, onSelect }: {
+  task: string; nodes: readonly Node[]; node: string; mode: Mode; active: boolean; onMode: (mode: Mode) => void; onSelect: (node: string) => void
+}) {
   const element = useRef<HTMLDivElement>(null)
   const xterm = useRef<Xterm | null>(null)
-  const [mode, setMode] = useState<Mode>('shell')
+  const search = useRef<SearchAddon | null>(null)
+  const [query, setQuery] = useState('')
   const [attempt, retry] = useState(0)
   const [renderer, renderWith] = useState<'WebGL' | 'Canvas' | 'DOM'>('DOM')
   const [status, setStatus] = useState('')
@@ -37,6 +53,8 @@ export const Terminal = memo(function Terminal({ task, nodes, node, onSelect }: 
       theme: { background: '#090A0D', foreground: '#ECEEF2', cursor: '#ECEEF2', selectionBackground: '#353C4E', black: '#111318', brightBlack: '#8A92A6', red: '#EF4444', green: '#10B981', yellow: '#F59E0B', blue: '#6366F1' },
     })
     xterm.current = terminal
+    search.current = new SearchAddon()
+    terminal.loadAddon(search.current)
     terminal.loadAddon(fit)
     terminal.open(host)
     const canvas = () => {
@@ -84,7 +102,6 @@ export const Terminal = memo(function Terminal({ task, nodes, node, onSelect }: 
     let endedByLimit = false
     const queue: Uint8Array<ArrayBufferLike>[] = []
     channel.binaryType = 'arraybuffer'
-    terminal.reset()
     setStatus('Connecting…')
     setConnected(false)
 
@@ -115,7 +132,12 @@ export const Terminal = memo(function Terminal({ task, nodes, node, onSelect }: 
       else timer = window.setTimeout(flush, 6)
     }
 
+    const resize = ({cols, rows}: {cols: number; rows: number}) => {
+      if (mode === 'shell' && channel.readyState === WebSocket.OPEN) channel.send(JSON.stringify({cols, rows}))
+    }
+    const size = terminal.onResize(resize)
     channel.onopen = () => {
+      resize(terminal)
       opened = true
       setConnected(true)
       setStatus('Connected')
@@ -158,22 +180,24 @@ export const Terminal = memo(function Terminal({ task, nodes, node, onSelect }: 
     return () => {
       abort.abort()
       channel.close()
+      size.dispose()
       input.dispose()
       binaryInput.dispose()
       if (timer !== undefined) clearTimeout(timer)
     }
   }, [task, node, mode, attempt])
 
-  return <div className="terminal-view" data-renderer={renderer}>
+  return <div style={active ? undefined : {display:"none"}} aria-hidden={!active} className={active ? "terminal-view" : "terminal-pane-hidden"} data-renderer={renderer}>
     <div className="terminal-toolbar">
       <label className="terminal-node"><TerminalIcon size={15} /><select aria-label="Terminal node" value={node} onChange={(event) => onSelect(event.target.value)} disabled={!nodes.length}>
         {!nodes.length && <option value="">No nodes</option>}{nodes.map(({ name }) => <option key={name}>{name}</option>)}
       </select></label>
-      <Segments label="Terminal mode" options={modes} value={mode} onChange={setMode} />
-      <span className="renderer-label">{renderer}</span>
+      <Segments label="Terminal mode" options={modes} value={mode} onChange={onMode} />
+      {mode === 'serial' && <input aria-label="Search serial output" type="search" value={query} onChange={event => { setQuery(event.target.value); search.current?.findNext(event.target.value, {incremental:true}) }} onKeyDown={event => { if(event.key === 'Enter') search.current?.findNext(query) }} />}
+      <span className="renderer-label">{renderer}{mode === 'serial' ? ' · Read-only' : ''}</span>
       <button className="icon-button" aria-label="Reconnect terminal" title="Reconnect terminal" onClick={() => retry(attempt + 1)} disabled={!node}><RotateCw size={14} /></button>
     </div>
-    <div className="terminal-screen" ref={element} />
-    <div className="terminal-status" role="status"><span className={`status-dot ${connected ? 'ok' : 'muted'}`} />{node ? status : 'Select a compute node.'}</div>
+    <div className={active ? "terminal-screen" : "terminal-screen-hidden"} ref={element} />
+    <div className={active ? `terminal-status ${!connected && status !== "Connecting…" ? "form-error" : ""}` : "terminal-status-hidden"} role="status"><span className={`status-dot ${connected ? 'ok' : 'muted'}`} />{node ? status : 'Select a compute node.'}</div>
   </div>
-})
+}

@@ -35,14 +35,11 @@ const Markdown = memo(function Markdown({ text, live }: { text: string; live: bo
   const ref = useRef({ prefix: '', parts: [] as string[], processed: 0 })
   const parsed = useMemo<{ parts: readonly string[]; tail: string; plain?: string; fenced?: boolean }>(() => {
     const cache = ref.current
-    if (!live) {
-      Object.assign(cache, { prefix: '', parts: [], processed: 0 })
-      return { parts: cache.parts, tail: safeHtml(markdown.parse(text, { async: false })) }
-    }
     if (text.length < cache.processed || !text.startsWith(cache.prefix)) {
       Object.assign(cache, { prefix: '', parts: [], processed: 0 })
     }
     let tail = text.slice(cache.processed)
+    if (!live) return { parts: cache.parts, tail: safeHtml(markdown.parse(tail, { async: false })) }
     if (tail.length > 256) {
       const split = tail.lastIndexOf('\n\n', liveMarkdownLimit - 2)
       if (split > 0) {
@@ -252,7 +249,7 @@ export function Session({ feed, task, visible }: { feed: Feed; task: string; vis
     position.current = { top, height }
     // A queued notification at the previous offset can follow an upward key or wheel event.
     if (top > previous.top && height - element.clientHeight - top <= 24) updateLatch(true)
-    else if (pointerAtScrollbar.current && top < previous.top && height === previous.height) updateLatch(false)
+    else if (pointerAtScrollbar.current && top < previous.top) updateLatch(false)
   }
   const releaseLatch = () => updateLatch(false)
   return <div className="session-content">
@@ -260,7 +257,13 @@ export function Session({ feed, task, visible }: { feed: Feed; task: string; vis
       onScroll={reconcileScroll}
       onWheel={(event) => { if (event.deltaY < 0) releaseLatch() }}
       onKeyDown={(event) => { if (event.key === 'ArrowUp' || event.key === 'PageUp' || event.key === 'Home') releaseLatch() }}
-      onPointerMove={(event) => { pointerAtScrollbar.current = event.clientX >= event.currentTarget.getBoundingClientRect().right - 12 }}
+      onPointerDown={(event) => {
+        if (event.clientX >= event.currentTarget.getBoundingClientRect().right - 12) {
+          pointerAtScrollbar.current = true
+          releaseLatch()
+        }
+      }}
+      onPointerMove={(event) => { if (!event.buttons) pointerAtScrollbar.current = event.clientX >= event.currentTarget.getBoundingClientRect().right - 12 }}
       onPointerLeave={() => { pointerAtScrollbar.current = false }}
       onTouchStart={(event) => { touchStartY.current = event.touches[0]?.clientY }}
       onTouchMove={(event) => { if (touchStartY.current != null && (event.touches[0]?.clientY ?? touchStartY.current) > touchStartY.current) releaseLatch() }}>
