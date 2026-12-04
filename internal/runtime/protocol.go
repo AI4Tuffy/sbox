@@ -119,7 +119,8 @@ func (n *Node) exchange(ctx context.Context, message request, logFile *os.File) 
 	var saved int64
 	if logFile != nil {
 		var header [4]byte
-		buf := make([]byte, 32<<10)
+		const maxFrame = 32 << 10
+		var buf []byte
 		for {
 			if _, err := io.ReadFull(conn, header[:]); err != nil {
 				return result, fmt.Errorf("read command log header: %w", err)
@@ -136,8 +137,11 @@ func (n *Node) exchange(ctx context.Context, message request, logFile *os.File) 
 			if size == 0 {
 				break
 			}
-			if size > int64(len(buf)) || saved+size > 64<<20 {
+			if size > maxFrame || saved+size > 64<<20 {
 				return result, errors.New("invalid guest log frame: the base image must support exec-stream")
+			}
+			if size > int64(len(buf)) {
+				buf = make([]byte, min(maxFrame, max(size, 2*int64(len(buf)))))
 			}
 			if _, err := io.ReadFull(conn, buf[:size]); err != nil {
 				return result, err

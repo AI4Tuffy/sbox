@@ -425,7 +425,9 @@ func (m *Manager) Start(ctx context.Context, spec NodeSpec) (*Node, error) {
 			if spec.traceBoot || spec.traceInitcalls {
 				tail = slices.DeleteFunc(tail, func(line string) bool { return strings.Contains(line, "Kernel Offset:") })
 			}
-			tail = tail[max(0, len(tail)-8):]
+			if spec.Level != "L3" {
+				tail = tail[max(0, len(tail)-8):]
+			}
 			err = errors.Join(err, fmt.Errorf("sandbox diagnostics: %s", strings.Join(tail, "\n")))
 		}
 		return nil, errors.Join(err, stopErr)

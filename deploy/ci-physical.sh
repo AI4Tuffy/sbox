@@ -290,7 +290,7 @@ prepare_l3_kernel() {
     cp -- "$repo/deploy/guest-x86_64.defconfig" "$baseline/.config" || return 1
     printf 'Building Linux 6.8.12 L3 kernel; full output in l3-kernel.log\n'
     if ! (make -C "$source" O="$baseline" olddefconfig && \
-        grep -qx CONFIG_CPU_SRSO=y "$baseline/.config" && \
+        grep -qx CONFIG_CPU_SRSO=y "$baseline/.config" && grep -qx CONFIG_DEBUG_BUGVERBOSE=y "$baseline/.config" && \
         make -C "$source" O="$baseline" -j"$(nproc)" CFLAGS_security.o=-Wno-error=missing-prototypes \
             CFLAGS_cpufreq.o=-Wno-error=address bzImage) > "$evidence/l3-kernel.log" 2>&1; then
         tail -n 30 "$evidence/l3-kernel.log" >&2

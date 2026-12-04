@@ -890,6 +890,34 @@ func exerciseSharedMemory(t *testing.T, m *Manager, stage string) {
 	}
 }
 
+func physicalL3BootFailure(t *testing.T) {
+	m, stage := requirePhysical(t)
+	if err := checkTools("mkfs.erofs"); err != nil {
+		t.Skipf("UNAVAILABLE: %v", err)
+	}
+	root := t.TempDir()
+	image := filepath.Join(t.TempDir(), "no-init.erofs")
+	if _, err := outputCommand(t.Context(), "mkfs.erofs", image, root); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(image, 2<<20); err != nil {
+		t.Fatal(err)
+	}
+	m.cfg.BaseImage = image
+	node, err := m.Start(t.Context(), physicalSpec(t, stage, "L3", "missing-init"))
+	if err == nil {
+		stopPhysical(t, node)
+		t.Fatal("a guest without init reached readiness")
+	}
+	trace := err.Error()
+	for _, marker := range []string{"Kernel panic - not syncing", "Call Trace:", "</TASK>"} {
+		if !strings.Contains(trace, marker) {
+			t.Fatalf("L3 startup diagnosis lost %q across %d serial lines", marker, strings.Count(trace, "\n")+1)
+		}
+	}
+	t.Logf("L3 returned the real kernel panic, stack trace and end marker in %d diagnostic lines", strings.Count(trace, "\n")+1)
+}
+
 func exercisePhysicalL3GDB(t *testing.T) {
 	t.Run("DisabledByDefault", func(t *testing.T) {
 		t.Setenv("SBOX_L3_GDB", "")
@@ -945,7 +973,10 @@ func TestPhysical(t *testing.T) {
 	m, stage := requirePhysical(t)
 	t.Run("L1", func(t *testing.T) { exercisePhysicalL1(t, m, stage) })
 	t.Run("L2", func(t *testing.T) { exercisePhysicalL2(t, m, stage) })
-	t.Run("L3", func(t *testing.T) { t.Run("GDB", exercisePhysicalL3GDB) })
+	t.Run("L3", func(t *testing.T) {
+		t.Run("GDB", exercisePhysicalL3GDB)
+		t.Run("BootFailure", physicalL3BootFailure)
+	})
 	t.Run("DAX", func(t *testing.T) {
 		daxManager, daxStage := m, stage
 		if image := os.Getenv("SBOX_HARDWARE_DAX_IMAGE"); image != "" {

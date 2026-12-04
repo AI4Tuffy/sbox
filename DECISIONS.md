@@ -100,3 +100,5 @@ Claude follow-up admission and turn completion share a queue. The driver orders 
 The 64-node mesh qualification starts sender and receiver programs through the task control socket and the release guest in each L1 node. The host observes receiver, firewall and cgroup counters. The start, interrupt and cleanup paths match normal sbx exec workloads.
 
 The control daemon sets a 64 MiB Go soft memory limit at process entry. GOMEMLIMIT overrides it. Systemd and direct launches use the same runtime policy during resource-isolation measurements.
+
+L3 startup failure preserves the bounded serial ring in the task error, including the kernel stack trace before guest readiness. Streamed guest log reads allocate their bounded frame buffer when output arrives and grow it to match observed frames.
