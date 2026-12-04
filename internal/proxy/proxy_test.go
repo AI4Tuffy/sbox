@@ -346,6 +346,11 @@ func TestPlainTextReservationAndUnknownContent(t *testing.T) {
 		{`{"messages":[{"content":"hi"}]}`, 744},
 		{`{"messages":[{"content":[{"type":"text","text":"hi"}]}]}`, 744},
 		{`{"messages":[{"content":[{"type":"image_url"}]}]}`, 200000},
+		{`{"messages":[{"role":"assistant","content":null,"tool_calls":[{"type":"function","function":{"name":"bash","arguments":"{}"}}]},{"role":"tool","content":"ok"}]}`, 776},
+		{`{"messages":[{"role":"assistant","tool_calls":[{"type":"function"}]}]}`, 744},
+		{`{"messages":[{"role":"assistant","tool_calls":[{"type":"unknown"}]}]}`, 200000},
+		{`{"messages":[{"content":[{"type":"tool_use","input":{"cmd":"pwd"}}]},{"content":[{"type":"tool_result","content":[{"type":"text","text":"ok"}]}]}]}`, 776},
+		{`{"messages":[{"content":[{"type":"tool_result","content":[{"type":"image"}]}]}]}`, 200000},
 	} {
 		var in request
 		if err := json.Unmarshal([]byte(tc.body), &in); err != nil {

@@ -85,7 +85,11 @@ func reject(w http.ResponseWriter, code int, msg string) {
 }
 
 type request struct {
-	Messages    []struct{ Content json.RawMessage }
+	Messages []struct {
+		Role      string
+		Content   json.RawMessage
+		ToolCalls []struct{ Type string } `json:"tool_calls"`
+	}
 	Tools       []struct{ Type string }
 	WebSearch   json.RawMessage `json:"web_search_options"`
 	ServiceTier string          `json:"service_tier"`
@@ -397,20 +401,48 @@ func (r request) reserveInput(size, ceiling int64) int64 {
 		return ceiling
 	}
 	for _, m := range r.Messages {
-		if len(m.Content) > 0 && m.Content[0] == '"' {
+		if m.Role == "assistant" && len(m.ToolCalls) > 0 && (len(m.Content) == 0 || string(m.Content) == "null") {
+			for _, call := range m.ToolCalls {
+				if call.Type != "function" {
+					return ceiling
+				}
+			}
 			continue
 		}
-		var parts []struct{ Type string }
-		if json.Unmarshal(m.Content, &parts) != nil || len(parts) == 0 {
+		if !boundedMessageContent(m.Content, true) {
 			return ceiling
-		}
-		for _, part := range parts {
-			if part.Type != "text" {
-				return ceiling
-			}
 		}
 	}
 	return min(ceiling, 2*size+512+32*int64(len(r.Messages)))
+}
+
+func boundedMessageContent(content json.RawMessage, allowTools bool) bool {
+	if len(content) > 0 && content[0] == '"' {
+		return true
+	}
+	var parts []struct {
+		Type    string
+		Content json.RawMessage
+	}
+	if json.Unmarshal(content, &parts) != nil || len(parts) == 0 {
+		return false
+	}
+	for _, part := range parts {
+		switch part.Type {
+		case "text":
+		case "tool_use":
+			if !allowTools {
+				return false
+			}
+		case "tool_result":
+			if !allowTools || !boundedMessageContent(part.Content, false) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func (r request) tokenPriced() bool {
