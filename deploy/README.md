@@ -90,7 +90,7 @@ scripts/verify_acceptance.sh --all
 
 ## Host configuration and TLS
 
-Set `SBOX_CONTROL_CPU` and `SBOX_TARGETS_MEMORY_MAX` in the installer's environment before running `prepare-host.sh`. The default control CPU is the first eligible nonzero CPU. Target memory defaults to 70%. The daemon starts on loopback. A Caddy site can terminate TLS and proxy HTTP and WebSocket upgrades using the same listener.
+Set `SBOX_CONTROL_CPU` and `SBOX_TARGETS_MEMORY_MAX` in the installer's environment before running `prepare-host.sh`. The default control CPU is the first eligible nonzero CPU. Target memory defaults to 70%. The daemon defaults to `127.0.0.1:8173`. To serve a private network directly, pass `-listen 0.0.0.0:8173` to `sboxd` and open the VM's IPv4 address in the browser. The workbench uses the same access token on every interface. A Caddy site can terminate TLS and proxy HTTP and WebSocket upgrades using the same listener.
 
 ```caddyfile
 sbox.example.org {

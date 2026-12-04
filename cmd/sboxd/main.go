@@ -1,4 +1,4 @@
-// sboxd serves the embedded workbench on loopback and launches isolated tasks.
+// sboxd serves the embedded workbench and launches isolated tasks.
 package main
 
 import (
@@ -129,15 +129,15 @@ func price(key string) int64 {
 }
 func run() error {
 	data := flag.String("data", "./state", "private daemon state directory")
-	listen := flag.String("listen", "127.0.0.1:8173", "loopback listen address")
+	listen := flag.String("listen", "127.0.0.1:8173", "numeric IP address and port for the workbench")
 	flag.Parse()
 	host, _, e := net.SplitHostPort(*listen)
 	if e != nil {
 		return e
 	}
 	ip := net.ParseIP(host)
-	if ip == nil || !ip.IsLoopback() {
-		return errors.New("listen on a numeric loopback address")
+	if ip == nil {
+		return errors.New("listen address must contain a numeric IP")
 	}
 	root, e := filepath.Abs(*data)
 	if e != nil {
@@ -234,7 +234,11 @@ func run() error {
 		return e
 	}
 	srv := http.Server{Addr: *listen, Handler: core.HTTP(assets), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 64 << 10}
-	ln, e := net.Listen("tcp", *listen)
+	network := "tcp6"
+	if ip.To4() != nil {
+		network = "tcp4"
+	}
+	ln, e := net.Listen(network, *listen)
 	if e != nil {
 		return e
 	}
