@@ -105,3 +105,61 @@ func TestStorageFailureContainsActiveTask(t *testing.T) {
 		t.Fatalf("peer state=%s, err=%v", got.State, err)
 	}
 }
+
+func TestInterruptRevokesBeforeBlockedSQLiteWrite(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "state.sqlite")
+	store, err := state.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	core := New(store, rt.New(rt.Config{StateDir: root}), root, "test", proxy.Config{})
+	defer core.Close()
+	task, err := core.create(createInput{Name: "durable-interrupt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	conn, err := writer.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err = conn.ExecContext(t.Context(), "BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.ExecContext(context.Background(), "ROLLBACK")
+	b := core.box(task.ID)
+	boot, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	b.mu.Lock()
+	b.opCancel = cancel
+	b.mu.Unlock()
+	done := make(chan error, 1)
+	go func() { done <- core.interrupt(t.Context(), task.ID, true) }()
+	select {
+	case <-boot.Done():
+	case <-time.After(time.Second):
+		t.Fatal("live startup remained admitted behind a SQLite writer")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("interrupt returned before its durable commit: %v", err)
+	default:
+	}
+	if _, err := conn.ExecContext(t.Context(), "COMMIT"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	current, err := store.Get(task.ID)
+	if err != nil || current.State != "PAUSED" {
+		t.Fatalf("state=%s error=%v", current.State, err)
+	}
+}

@@ -1,11 +1,11 @@
-ok  	sbox/cmd/sbox-mcp	1.028s
-ok  	sbox/cmd/sboxd	1.069s
+ok  	sbox/cmd/sbox-mcp	1.031s
+ok  	sbox/cmd/sboxd	1.050s
 ?   	sbox/cmd/sbx	[no test files]
-ok  	sbox/internal/agent	1.038s
-ok  	sbox/internal/control	1.569s
-ok  	sbox/internal/egress	1.026s
+ok  	sbox/internal/agent	1.039s
+ok  	sbox/internal/control	1.639s
+ok  	sbox/internal/egress	1.031s
 ?   	sbox/internal/launch	[no test files]
-ok  	sbox/internal/proxy	1.650s
-ok  	sbox/internal/runtime	1.556s
-ok  	sbox/internal/state	1.592s
+ok  	sbox/internal/proxy	1.715s
+ok  	sbox/internal/runtime	1.610s
+ok  	sbox/internal/state	1.656s
 ?   	sbox/web	[no test files]

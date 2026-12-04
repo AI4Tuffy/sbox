@@ -685,12 +685,11 @@ func (c *Core) message(ctx context.Context, id, kind, msg string) error {
 	b := c.box(id)
 	b.op.Lock()
 	defer b.op.Unlock()
-	b.mu.Lock()
 	t, e := c.Store.Get(id)
 	if e != nil {
-		b.mu.Unlock()
 		return e
 	}
+	b.mu.Lock()
 	if t.State == "INTERRUPTING" || b.stopping != nil || b.checkpointing {
 		b.mu.Unlock()
 		return conflict("task is interrupting or saving a checkpoint")
@@ -713,15 +712,8 @@ func (c *Core) message(ctx context.Context, id, kind, msg string) error {
 	endBoot := context.AfterFunc(c.ctx, stop)
 	defer endBoot()
 	b.opCancel = stop
-	e = c.set(id, "RUNNING")
-	if e == nil {
-		b.running = true
-	}
 	b.mu.Unlock()
 	defer func() { stop(); b.mu.Lock(); b.opCancel = nil; b.mu.Unlock() }()
-	if e != nil {
-		return e
-	}
 	if rebuild {
 		e = c.release(id, b, true)
 		s = nil
@@ -749,12 +741,12 @@ func (c *Core) message(ctx context.Context, id, kind, msg string) error {
 		// Admit it as a new prompt if the previous turn finished during dispatch.
 		latest, readErr := c.Store.Get(id)
 		e = readErr
-		if e == nil && latest.State == "IDLE" {
+		if e == nil && (b.agent != s || len(b.nodes) != len(t.Nodes) || (latest.State == "FAILED" && t.State != "FAILED")) {
+			e = conflict("agent or compute node exited during startup")
+		}
+		if e == nil && latest.State != "RUNNING" {
 			kind = "prompt"
 			e = c.set(id, "RUNNING")
-		}
-		if e == nil && latest.State == "FAILED" {
-			e = conflict("agent exited during startup")
 		}
 		if e == nil {
 			b.running = true
@@ -800,50 +792,13 @@ func (c *Core) interrupt(ctx context.Context, id string, pause bool) error {
 	b.mu.Lock()
 	flight := b.stopping
 	if flight == nil {
-		t, persistErr := c.Store.Get(id)
 		active := b.agent != nil || b.opCancel != nil || len(b.nodes) != 0 || len(b.jobs) != 0
-		if !active && (persistErr != nil || t.State == "PAUSED") {
-			b.mu.Unlock()
-			return persistErr
-		}
-		if persistErr == nil {
-			persistErr = c.set(id, "INTERRUPTING")
-		}
-		if persistErr != nil && !active {
-			b.mu.Unlock()
-			return persistErr
-		}
-		// A failed durable state write must not defer cancellation of live
-		// execution. Report that failure after the task has been revoked.
-		flight = &interruption{done: make(chan struct{}), pause: pause || t.State == "PAUSED"}
+		flight = &interruption{done: make(chan struct{}), pause: pause}
 		b.stopping = flight
 		if b.opCancel != nil {
 			b.opCancel()
 		}
-		// Revocation belongs to the daemon, even when the HTTP caller disconnects.
-		c.workers.Go(func() {
-			cleanup, end := context.WithTimeout(context.Background(), 15*time.Second)
-			defer end()
-			b.op.Lock()
-			defer b.op.Unlock()
-			err := c.stopActive(cleanup, id, b)
-			b.mu.Lock()
-			defer b.mu.Unlock()
-			next := "IDLE"
-			if flight.pause {
-				next = "PAUSED"
-			}
-			if err != nil {
-				next = "FAILED"
-			}
-			if persistErr != nil {
-				// A transient write failure can clear while the runtime stops.
-				persistErr = errors.Join(persistErr, c.set(id, "INTERRUPTING"))
-			}
-			flight.err = errors.Join(persistErr, err, c.set(id, next))
-			b.stopping = nil
-			close(flight.done)
-		})
+		c.workers.Go(func() { c.revoke(id, b, flight, active) })
 	} else if pause {
 		flight.pause = true
 	}
@@ -854,6 +809,59 @@ func (c *Core) interrupt(ctx context.Context, id string, pause bool) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// Revocation belongs to the daemon even when a caller disconnects. The task
+// lock remains available to guest replies and other interrupt callers during I/O.
+func (c *Core) revoke(id string, b *live, flight *interruption, active bool) {
+	b.op.Lock()
+	defer b.op.Unlock()
+	var err error
+	var idle bool
+	defer func() {
+		b.mu.Lock()
+		if idle && flight.pause {
+			// A quota pause can join while SQLite commits the requested idle state.
+			b.mu.Unlock()
+			err = errors.Join(err, c.set(id, "PAUSED"))
+			b.mu.Lock()
+		}
+		flight.err = err
+		b.stopping = nil
+		close(flight.done)
+		b.mu.Unlock()
+	}()
+	t, persistErr := c.Store.Get(id)
+	if !active && (persistErr != nil || t.State == "PAUSED") {
+		err = persistErr
+		return
+	}
+	if persistErr == nil {
+		persistErr = c.set(id, "INTERRUPTING")
+	}
+	if persistErr != nil && !active {
+		err = persistErr
+		return
+	}
+	cleanup, end := context.WithTimeout(context.Background(), 15*time.Second)
+	defer end()
+	stopErr := c.stopActive(cleanup, id, b)
+	if persistErr != nil {
+		persistErr = errors.Join(persistErr, c.set(id, "INTERRUPTING"))
+	}
+	b.mu.Lock()
+	pause := flight.pause || t.State == "PAUSED"
+	b.mu.Unlock()
+	next := "IDLE"
+	if pause {
+		next = "PAUSED"
+	}
+	if stopErr != nil {
+		next = "FAILED"
+	}
+	stateErr := c.set(id, next)
+	idle = next == "IDLE" && stateErr == nil
+	err = errors.Join(persistErr, stopErr, stateErr)
 }
 
 func (c *Core) stopActive(ctx context.Context, id string, b *live) error {
@@ -897,8 +905,8 @@ func (c *Core) stopActive(ctx context.Context, id string, b *live) error {
 	}
 	// Keep a quiescent Pi process, including its current branch, warm.
 	check, endCheck := context.WithTimeout(ctx, 80*time.Millisecond)
-	b.mu.Lock()
 	task, stateErr := c.Store.Get(id)
+	b.mu.Lock()
 	complete := stateErr == nil && len(b.nodes) == len(task.Nodes) && len(b.cleanup) == 0
 	b.mu.Unlock()
 	e = errors.Join(e, stateErr)

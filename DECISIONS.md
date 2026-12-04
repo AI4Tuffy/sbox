@@ -92,3 +92,5 @@ Session 收到 Home 后，浏览器队列中可能仍有一个旧的贴底滚动
 模型代理按请求内容为文本及本地工具调用预留 token。远程媒体和类型未知的内容按模型窗口预留。将空闲任务的限额降至已记用量会在同一事务内写入 PAUSED。真实供应商验收核对模型身份、逐笔用量、Guest 文件、原生快照、限额拒绝、补额及节点释放。
 
 计算镜像由计算 rootfs 和锁定的 Guest 二进制构建。Pi、Claude 及其依赖由独立 Agent 镜像提供。内核启动分析从 Guest 日志缓冲区读取 initcall，保留串口严重故障输出。
+
+Task prompt admission publishes RUNNING after the configured nodes and agent are live. Interrupt admission immediately revokes an in-flight start and coalesces concurrent pause requests. SQLite commits and guest cancellation run outside the task resource lock. An interrupt response waits for resource cleanup and the durable final state.

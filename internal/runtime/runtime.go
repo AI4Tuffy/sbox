@@ -673,7 +673,14 @@ type lines struct {
 	onPanic       func(string)
 }
 
-var fatalMarkers = [...]string{"Kernel panic - not syncing", "Oops:", "Out of memory: Killed process"}
+var fatalMarkers = [...]string{
+	"Kernel panic - not syncing",
+	"Oops:",
+	"Out of memory: Killed process",
+	"kernel BUG at ",
+	"BUG: unable to handle",
+	"WARNING: CPU:",
+}
 
 // Keep only a prefix length for markers split across serial writes.
 func (l *lines) detectPanic(p []byte) {

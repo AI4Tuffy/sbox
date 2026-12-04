@@ -97,6 +97,21 @@ func TestHTTPBoundaryReplayAndNodeFailure(t *testing.T) {
 	if e != nil || v.State != "FAILED" {
 		t.Fatal(v, e)
 	}
+	events, e := db.Events(task.ID, 0)
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, event := range events {
+		if event.Kind == "task.state" {
+			var published state.Task
+			if err := json.Unmarshal(event.Data, &published); err != nil {
+				t.Fatal(err)
+			}
+			if published.State == "RUNNING" {
+				t.Fatal("unavailable runtime published a running lease")
+			}
+		}
+	}
 	workspace := core.workspace(task.ID)
 	if e = os.WriteFile(filepath.Join(workspace, "result"), []byte("abcdef"), 0600); e != nil {
 		t.Fatal(e)
