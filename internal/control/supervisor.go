@@ -360,7 +360,6 @@ func (c *Core) start(ctx context.Context, t state.Task, b *live, restoring bool)
 			return err
 		}
 	}
-	life, cancel := context.WithCancel(c.ctx)
 	argv := agent.Argv(t.Engine, c.Proxy.Tariff.Model, piSession)
 	if t.Engine == "claude" {
 		project := filepath.Join(dir, "agent-sessions", "claude", "projects", "-workspace")
@@ -375,6 +374,7 @@ func (c *Core) start(ctx context.Context, t state.Task, b *live, restoring bool)
 			}
 		}
 	}
+	life, cancel := context.WithCancel(c.ctx)
 	cmd, e := c.Runtime.AgentCommand(life, rt.AgentSpec{TaskID: t.ID, Workspace: workspace, ControlSocket: ctl, ModelSocket: model, Argv: argv, Env: []string{"CLAUDE_CONFIG_DIR=/workspace/.sbox/sessions/claude", "PI_CODING_AGENT_DIR=/tmp/sbox-pi", "SBOX_TASK_TOKEN=" + fake, "ANTHROPIC_BASE_URL=http://127.0.0.1:8174", "OPENAI_BASE_URL=http://127.0.0.1:8174/v1", "ANTHROPIC_API_KEY=" + fake, "OPENAI_API_KEY=" + fake}})
 	if e != nil {
 		cancel()
