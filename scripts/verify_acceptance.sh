@@ -46,6 +46,7 @@ fi
 if [[ $mode != --portable ]]; then
     if [[ -n ${SBOX_QUALIFY_PROVIDER_MODEL:-} ]]; then
         run python3 scripts/verify-live-provider.py --model "$SBOX_QUALIFY_PROVIDER_MODEL"
+        run node web/scripts/verify-provider-rendering.mjs
     fi
     run deploy/verify-physical.sh
     if [[ ${SBOX_QUALIFY_TASK_WORKLOADS:-1} == 1 ]]; then

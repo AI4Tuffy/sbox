@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -63,5 +64,58 @@ func TestRPCUsesLFAndDrainsBothPipes(t *testing.T) {
 	}
 	if e := s.Abort(ctx); e != nil {
 		t.Fatal(e)
+	}
+}
+
+func TestClaudeInterruptDiscardsOnlyUnsentFollowUps(t *testing.T) {
+	input, output := io.Pipe()
+	defer input.Close()
+	defer output.Close()
+	s := &Session{engine: "claude", input: output, pending: map[string]chan reply{}, done: make(chan struct{})}
+	for _, text := range []string{"admitted", "queued"} {
+		if e := s.FollowUp(text); e != nil {
+			t.Fatal(e)
+		}
+	}
+	dispatched := make(chan error, 1)
+	go func() {
+		sent, err := s.NextFollowUp()
+		if !sent && err == nil {
+			err = fmt.Errorf("admitted message disappeared")
+		}
+		dispatched <- err
+	}()
+	dec := json.NewDecoder(input)
+	var message struct{ Message struct{ Content string } }
+	if err := dec.Decode(&message); err != nil || message.Message.Content != "admitted" {
+		t.Fatal(message, err)
+	}
+	if err := <-dispatched; err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	aborted := make(chan error, 1)
+	go func() { aborted <- s.Abort(ctx) }()
+	var interrupt map[string]any
+	if err := dec.Decode(&interrupt); err != nil {
+		t.Fatal(err)
+	}
+	id, ok := interrupt["request_id"].(string)
+	if !ok || id == "" {
+		t.Fatal(interrupt)
+	}
+	s.mu.Lock()
+	ch := s.pending[id]
+	s.mu.Unlock()
+	ch <- reply{Success: true}
+	if err := <-aborted; err != nil {
+		t.Fatal(err)
+	}
+	if s.HasFollowUp() {
+		t.Fatal("aborted queue still has a pending command")
+	}
+	if sent, err := s.NextFollowUp(); sent || err != nil {
+		t.Fatalf("dispatch after abort: sent=%v err=%v", sent, err)
 	}
 }

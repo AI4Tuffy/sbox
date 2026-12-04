@@ -224,12 +224,15 @@ func completedPiTurn(data []byte) int64 {
 }
 func (s *Session) write(v any) error { return s.writeWithin(v, time.Second) }
 func (s *Session) writeWithin(v any, timeout time.Duration) error {
+	s.writer.Lock()
+	defer s.writer.Unlock()
+	return s.writeLocked(v, timeout)
+}
+func (s *Session) writeLocked(v any, timeout time.Duration) error {
 	b, e := json.Marshal(v)
 	if e != nil {
 		return e
 	}
-	s.writer.Lock()
-	defer s.writer.Unlock()
 	if f, ok := s.input.(interface{ SetWriteDeadline(time.Time) error }); ok {
 		if e = f.SetWriteDeadline(time.Now().Add(timeout)); e != nil {
 			return e
@@ -247,7 +250,10 @@ func (s *Session) sendWithin(kind, text string, timeout time.Duration) error {
 	s.mu.Lock()
 	s.claudeBusy = true
 	s.mu.Unlock()
-	return s.writeWithin(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": text}}, timeout)
+	return s.writeWithin(claudeUser(text), timeout)
+}
+func claudeUser(text string) any {
+	return map[string]any{"type": "user", "message": map[string]string{"role": "user", "content": text}}
 }
 func (s *Session) Prompt(text string) error { return s.send("prompt", text) }
 func (s *Session) Steer(text string) error  { return s.send("steer", text) }
@@ -264,7 +270,14 @@ func (s *Session) FollowUp(text string) error {
 	s.followBytes += len(text)
 	return nil
 }
+func (s *Session) HasFollowUp() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.follow) != 0
+}
 func (s *Session) NextFollowUp() (bool, error) {
+	s.writer.Lock()
+	defer s.writer.Unlock()
 	s.mu.Lock()
 	if len(s.follow) == 0 {
 		s.mu.Unlock()
@@ -274,8 +287,9 @@ func (s *Session) NextFollowUp() (bool, error) {
 	s.follow[0] = ""
 	s.follow = s.follow[1:]
 	s.followBytes -= len(text)
+	s.claudeBusy = true
 	s.mu.Unlock()
-	return true, s.Prompt(text)
+	return true, s.writeLocked(claudeUser(text), time.Second)
 }
 func (s *Session) rpc(ctx context.Context, kind string, fields map[string]string) (json.RawMessage, error) {
 	s.mu.Lock()
@@ -311,6 +325,10 @@ func (s *Session) rpc(ctx context.Context, kind string, fields map[string]string
 }
 func (s *Session) Abort(ctx context.Context) error {
 	if s.engine == "claude" {
+		s.mu.Lock()
+		s.follow = nil
+		s.followBytes = 0
+		s.mu.Unlock()
 		_, e := s.rpc(ctx, "interrupt", nil)
 		return e
 	}

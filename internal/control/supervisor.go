@@ -624,16 +624,22 @@ func (c *Core) consumeEvents(id string, b *live, s *agent.Session) error {
 		}
 		b.mu.Lock()
 		if b.agent == s {
-			if b.stopping == nil {
+			if b.stopping == nil && s.HasFollowUp() {
+				b.mu.Unlock()
 				pending, sendErr := s.NextFollowUp()
-				if sendErr != nil {
+				b.mu.Lock()
+				if b.agent != s {
+					b.mu.Unlock()
+					continue
+				}
+				if sendErr != nil && b.stopping == nil {
 					c.event(id, "runtime.error", textData(sendErr.Error()))
 					if e := c.set(id, "FAILED"); e != nil {
 						b.mu.Unlock()
 						return e
 					}
 				}
-				if pending && sendErr == nil {
+				if pending && sendErr == nil && b.stopping == nil {
 					b.mu.Unlock()
 					continue
 				}
@@ -755,8 +761,14 @@ func (c *Core) message(ctx context.Context, id, kind, msg string) error {
 		if e == nil && b.turnDone == nil {
 			b.turnDone = make(chan struct{})
 		}
+		// Claude queues locally. Publish the queue entry before a concurrent
+		// result can consume the last item and close this turn.
+		queued := t.Engine == "claude" && kind == "follow-up"
+		if e == nil && queued {
+			e = s.FollowUp(msg)
+		}
 		b.mu.Unlock()
-		if e == nil {
+		if e == nil && !queued {
 			switch kind {
 			case "prompt":
 				e = s.Prompt(msg)

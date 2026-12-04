@@ -94,3 +94,5 @@ Session 收到 Home 后，浏览器队列中可能仍有一个旧的贴底滚动
 计算镜像由计算 rootfs 和锁定的 Guest 二进制构建。Pi、Claude 及其依赖由独立 Agent 镜像提供。内核启动分析从 Guest 日志缓冲区读取 initcall，保留串口严重故障输出。
 
 Task prompt admission publishes RUNNING after the configured nodes and agent are live. Interrupt admission immediately revokes an in-flight start and coalesces concurrent pause requests. SQLite commits and guest cancellation run outside the task resource lock. An interrupt response waits for resource cleanup and the durable final state.
+
+Claude follow-up admission and turn completion share a queue. The driver orders dequeue against interrupt on its stdin writer and clears queued work on revocation. The browser keeps a stable reserved-token row and fixed execution-status columns while real provider receipts and guest logs arrive together.

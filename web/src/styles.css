@@ -172,8 +172,7 @@ button.tree-row:hover:not(.selected) { background: var(--bg-surface-2); }
 .block-toggle .rotated { transform: rotate(90deg); }
 .exec-command { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
 .thinking-label { font-size: 12px; }
-.exec-metrics { display: flex; gap: 8px; flex: 0 0 auto; font-size: 11px; color: var(--text-secondary); text-align: right; }
-.exec-metrics span { min-width: 7ch; }
+.exec-metrics { display: grid; grid-template-columns: 8ch 9ch; gap: 8px; flex: 0 0 auto; font-size: 11px; color: var(--text-secondary); text-align: start; white-space: nowrap; }
 .exec-metrics span + span { border-left: 1px solid var(--border-default); padding-left: 7px; }
 .exec-content { border-top: 1px solid var(--border-default); padding: 8px 10px; }
 .thinking-content { padding: 0 15px 8px 32px; }
