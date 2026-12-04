@@ -98,3 +98,5 @@ Task prompt admission publishes RUNNING after the configured nodes and agent are
 Claude follow-up admission and turn completion share a queue. The driver orders dequeue against interrupt on its stdin writer and clears queued work on revocation. The browser keeps a stable reserved-token row and fixed execution-status columns while real provider receipts and guest logs arrive together.
 
 The 64-node mesh qualification starts sender and receiver programs through the task control socket and the release guest in each L1 node. The host observes receiver, firewall and cgroup counters. The start, interrupt and cleanup paths match normal sbx exec workloads.
+
+The control daemon sets a 64 MiB Go soft memory limit at process entry. GOMEMLIMIT overrides it. Systemd and direct launches use the same runtime policy during resource-isolation measurements.

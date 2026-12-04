@@ -7,7 +7,6 @@ RequiresMountsFor=/var/lib/sbox /opt/sbox/rootfs /opt/sbox/agent-rootfs
 [Service]
 Type=exec
 Slice=sbox-control.slice
-Environment=GOMEMLIMIT=64MiB
 EnvironmentFile=-/etc/sbox/runtime.env
 StateDirectory=sbox
 StateDirectoryMode=0700

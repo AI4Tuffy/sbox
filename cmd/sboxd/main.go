@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"sbox/internal/control"
 	"sbox/internal/proxy"
 	"sbox/internal/runtime"
@@ -248,6 +249,9 @@ func run() error {
 	return errors.Join(err, core.Close())
 }
 func main() {
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(64 << 20)
+	}
 	if e := run(); e != nil {
 		fmt.Fprintln(os.Stderr, e)
 		os.Exit(1)

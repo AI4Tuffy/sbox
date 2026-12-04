@@ -45,10 +45,10 @@ const guest = argv => new Promise((resolve, reject) => {
 const producer = `import time
 from pathlib import Path
 start = time.monotonic()
-for i in range(22500):
+for i in range(27000):
     print("provider-browser-log", i, "x"*96, flush=True)
     if i%25 == 0 and Path("out/provider-render-stop").exists(): break
-    time.sleep(max(0, start+(i+1)/250-time.monotonic()))`
+    time.sleep(max(0, start+(i+1)/300-time.monotonic()))`
 let browser, job
 try {
   browser = await chromium.launch({ executablePath: process.env.SBOX_CHROMIUM || undefined })
@@ -131,7 +131,8 @@ try {
     telemetryEvents: finished.telemetry-firstTelemetry, ...ui }
   console.log('MEASURE concurrent provider, guest log and browser', JSON.stringify(metrics))
   assert.ok(seconds >= 2 && metrics.textDeltaEvents > 1 && metrics.telemetryEvents > 0)
-  assert.ok(metrics.tokensPerSecond >= 80 && metrics.logLinesPerSecond >= 200)
+  assert.ok(metrics.tokensPerSecond >= 96 && metrics.logLinesPerSecond >= 240,
+    'concurrent production input must sustain 120% of 80 tokens/s and 200 lines/s')
   assert.ok(ui.fps >= 60 && ui.longTasks === 0 && ui.cls === 0)
 } finally {
   try {
