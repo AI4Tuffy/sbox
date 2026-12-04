@@ -1,9 +1,9 @@
 CREATE TABLE IF NOT EXISTS settings (
  id INTEGER PRIMARY KEY CHECK(id=1), max_concurrent_tasks INTEGER NOT NULL CHECK(max_concurrent_tasks BETWEEN 1 AND 256),
- master_idle_timeout_sec INTEGER NOT NULL CHECK(master_idle_timeout_sec BETWEEN 1 AND 86400),
+ master_idle_timeout_sec INTEGER NOT NULL CHECK(master_idle_timeout_sec BETWEEN 0 AND 86400),
  auto_release_on_report INTEGER NOT NULL
 );
-INSERT OR IGNORE INTO settings VALUES(1,4,180,1);
+INSERT OR IGNORE INTO settings VALUES(1,4,1800,1);
 CREATE TABLE IF NOT EXISTS task_boards(task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,phase TEXT NOT NULL,current TEXT NOT NULL,steps_json BLOB NOT NULL,updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS task_deliverables(id TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,kind TEXT NOT NULL,name TEXT NOT NULL,summary TEXT NOT NULL,sha256 TEXT NOT NULL,size_bytes INTEGER NOT NULL,created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS deliverable_task ON task_deliverables(task_id);
@@ -14,7 +14,8 @@ CREATE INDEX IF NOT EXISTS master_pending ON master_inbox(id) WHERE consumed_at 
 CREATE TABLE IF NOT EXISTS queued_prompts(seq INTEGER PRIMARY KEY AUTOINCREMENT,task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,body BLOB NOT NULL,claimed INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS task_deletions(task_id TEXT PRIMARY KEY);
 
-CREATE INDEX IF NOT EXISTS global_events ON events(seq) WHERE kind IN ('task.created','task.updated','task.state','task.deleted','board.updated','master.unread');
+DROP INDEX IF EXISTS global_events;
+CREATE INDEX IF NOT EXISTS global_events ON events(seq) WHERE kind IN ('task.created','task.updated','task.state','task.deleted','board.updated','master.unread','worker.report','deliverable.saved');
 CREATE TRIGGER IF NOT EXISTS worker_attention AFTER UPDATE OF body ON tasks WHEN
  json_extract(NEW.body,'$.parent_task_id')='master' AND json_extract(OLD.body,'$.state') <> json_extract(NEW.body,'$.state') AND json_extract(NEW.body,'$.state') IN ('FAILED','PAUSED')
 BEGIN

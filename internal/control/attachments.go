@@ -11,6 +11,7 @@ import (
 	"sbox/internal/agent"
 	"sbox/internal/media"
 	"sbox/internal/state"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -21,9 +22,41 @@ func (c *Core) attachmentDir(id string) string {
 	return filepath.Join(filepath.Dir(c.workspace(id)), "attachments")
 }
 func (c *Core) uploadAttachment(w http.ResponseWriter, r *http.Request, id string) error {
-	raw, e := io.ReadAll(http.MaxBytesReader(w, r.Body, media.MaxImage))
-	if e != nil {
-		return invalid("image exceeds 10 MiB or could not be read")
+	var raw []byte
+	var e error
+	if ct := r.Header.Get("Content-Type"); strings.HasPrefix(strings.ToLower(ct), "multipart/form-data") {
+		r.Body = http.MaxBytesReader(w, r.Body, media.MaxImage+(1<<20))
+		reader, err := r.MultipartReader()
+		if err != nil {
+			return invalid("invalid multipart image upload")
+		}
+		for {
+			part, err := reader.NextPart()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return invalid("image exceeds 10 MiB or could not be read")
+			}
+			if part.FileName() == "" && part.FormName() != "file" && part.FormName() != "image" {
+				part.Close()
+				continue
+			}
+			raw, e = io.ReadAll(io.LimitReader(part, media.MaxImage+1))
+			part.Close()
+			if e != nil || int64(len(raw)) > media.MaxImage {
+				return invalid("image exceeds 10 MiB or could not be read")
+			}
+			break
+		}
+		if len(raw) == 0 {
+			return invalid("missing image upload")
+		}
+	} else {
+		raw, e = io.ReadAll(http.MaxBytesReader(w, r.Body, media.MaxImage))
+		if e != nil {
+			return invalid("image exceeds 10 MiB or could not be read")
+		}
 	}
 	mime, width, height, e := media.Dimensions(raw[:min(len(raw), 4096)])
 	if e != nil {

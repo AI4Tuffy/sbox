@@ -18,7 +18,6 @@ function append(buffer: LogBuffer, chunk: Uint8Array) {
   let start = 0
   while (data.length - start >= blockSize + 4) {
     let end = start + blockSize
-    // A valid code point spans at most four bytes at a block boundary.
     while (end < start + blockSize + 3 && (data[end]! & 0xc0) === 0x80) end++
     const bytes = data.slice(start, end)
     buffer.blocks.push({ bytes, text: decoder.decode(bytes) })
@@ -51,7 +50,7 @@ export function LiveLog({ task, execution, enabled, render }: {
   const [intersects, setIntersects] = useState(false)
   const [foreground, setForeground] = useState(() => document.visibilityState === 'visible')
   const [text, setText] = useState('')
-  const [status, setStatus] = useState('Waiting for command output')
+  const [status, setStatus] = useState('等待命令输出…')
   const buffer = useMemo<LogBuffer>(() => ({ blocks: [], pending: new Uint8Array(), length: 0 }), [task, execution])
 
   useEffect(() => {
@@ -89,7 +88,7 @@ export function LiveLog({ task, execution, enabled, render }: {
       socket = channel
       channel.binaryType = 'arraybuffer'
       let anchored = false
-      channel.onopen = () => { if (!stopped) setStatus('Waiting for command output') }
+      channel.onopen = () => { if (!stopped) setStatus('等待命令输出…') }
       channel.onmessage = ({ data }) => {
         if (stopped) return
         if (typeof data === 'string') {
@@ -113,8 +112,8 @@ export function LiveLog({ task, execution, enabled, render }: {
       }
       channel.onclose = ({ code }) => {
         if (stopped) return
-        if (code === 1000) { setStatus('Command output complete'); return }
-        setStatus('Reconnecting live output')
+        if (code === 1000) { setStatus('命令输出已结束'); return }
+        setStatus('正在重连实时输出…')
         retry = setTimeout(connect, delay)
         delay = Math.min(4000, delay * 2)
       }

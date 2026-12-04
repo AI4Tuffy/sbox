@@ -145,7 +145,7 @@ func (c *Core) create(in createInput) (state.Task, error) {
 	if t.Budget > 0 && c.Registry == nil && !c.Proxy.SupportsUSDBudget() {
 		return t, invalid("USD budget requires configured prices; use token_limit for this model")
 	}
-	if t.Name == "" || len(t.Name) > 120 || !validConfig(t.Engine, t.Network) || t.TokenLimit < 1 || t.TokenLimit > state.MaxTokenLimit || t.Budget < 0 || t.Budget > 1e6 || len(in.Nodes) > 64 {
+	if t.Name == "" || len(t.Name) > 120 || !validConfig(t.Engine, t.Network) || t.TokenLimit < 0 || t.TokenLimit > state.MaxTokenLimit || t.Budget < 0 || t.Budget > 1e6 || len(in.Nodes) > 64 {
 		return t, invalid("invalid task configuration")
 	}
 	if len(in.Nodes) == 0 {
@@ -353,7 +353,11 @@ func (c *Core) start(ctx context.Context, t state.Task, b *live, restoring bool)
 	if e := c.unix(t.ID, b, ctl, controlSocket); e != nil {
 		return e
 	}
-	if e := c.unix(t.ID, b, model, proxy.Handler{Store: c.Store, Task: t.ID, Token: fake, Config: c.Proxy, Registry: c.Registry, Client: proxy.Client(), Pause: func() { c.workers.Go(func() { c.pause(t.ID) }) }}); e != nil {
+	var onPause func()
+	if !t.IsMaster() {
+		onPause = func() { c.workers.Go(func() { c.pause(t.ID) }) }
+	}
+	if e := c.unix(t.ID, b, model, proxy.Handler{Store: c.Store, Task: t.ID, Token: fake, Config: c.Proxy, Registry: c.Registry, Client: proxy.Client(), Pause: onPause}); e != nil {
 		return e
 	}
 	if e := c.instructions(t); e != nil {
@@ -495,21 +499,60 @@ func (c *Core) instructions(t state.Task) error {
 	nodes := make([]string, 0, len(t.Nodes))
 	for i, n := range t.Nodes {
 		properties := n.Level
+		if n.KernelProfile != "" {
+			properties += ", 内核配置: " + n.KernelProfile
+		}
 		if t.Network == "lab-mesh" {
-			properties += ", " + rt.MeshAddress(i+2)
+			properties += ", lab-mesh IP: " + rt.MeshAddress(i+2)
 		}
 		if n.SourceReadOnly {
-			properties += ", /workspace/src is read-only; write build outputs outside src"
+			properties += ", /workspace/src 只读（构建产物请写到 /workspace/src 之外）"
 		}
-		nodes = append(nodes, n.Name+" ("+properties+")")
+		nodes = append(nodes, "- "+n.Name+"（"+properties+"）")
 	}
-	body := fmt.Sprintf("# SBOX task\n\nNodes: %s\nNetwork: %s\nRuntime layers: /opt/runtimes\nToken quota: %d of %d accounted at launch. For current values run sbx status.\nRun target commands with sbx exec NODE -- PROGRAM [ARGS...].\n", strings.Join(nodes, ", "), t.Network, t.AccountedTokens(), t.TokenLimit)
+	quota := fmt.Sprintf("已计入 %d / %d tokens（实时用量运行 `sbx status`）", t.AccountedTokens(), t.TokenLimit)
+	if t.TokenLimit == 0 {
+		quota = fmt.Sprintf("无限制（已计入 %d tokens，实时用量运行 `sbx status`）", t.AccountedTokens())
+	}
 	templateVar := "SBOX_INSTRUCTIONS_TEMPLATE"
-	if t.Role == "master" {
+	var body string
+	if t.IsMaster() {
 		templateVar = "SBOX_MASTER_INSTRUCTIONS_TEMPLATE"
 		body = masterInstructions
 	} else {
-		body += fmt.Sprintf("\nTask ID: %s. Use sbx exec [--timeout DURATION] NODE -- PROGRAM for short commands. Foreground exec reaps its group on exit. Start long-running services with sbx bg start [--stage-bin] NODE NAME -- PROGRAM ARGS. For a service that must survive L2 checkpointing, stage its executable and keep open files outside /workspace.\nMaintain 3 to 6 steps with sbx board set --phase PHASE --current TEXT --steps JSON. Use title and status (pending, active, done, blocked) for each step. Save final files with sbx save --kind report|script|log|binary --name NAME --path /workspace/PATH. Finish with sbx report --status success|partial|blocked|failed --summary TEXT --deliverables ID,ID. Supply the blocker if progress stops.\n", t.ID)
+		body = fmt.Sprintf(`# SBOX 漏洞复现执行节点（Worker）
+
+你正在隔离的 SBOX 沙箱中执行漏洞分析与复现任务，所有结论必须基于沙箱内真实运行输出与可复现证据，严禁编造结果。
+
+## 当前任务拓扑与环境
+- 任务 ID：%s
+- 节点拓扑：
+%s
+- 网络策略：%s
+- 预置运行时层：/opt/runtimes
+- Token 配额：%s
+
+## 命令执行与多机靶标服务规范
+- **短时命令（编译、探测、运行验证脚本、采集诊断结果）**：统一使用 `+"`sbx exec [--timeout DURATION] NODE -- PROGRAM [ARGS...]`"+`。前台 `+"`exec`"+` 退出时会自动回收其整个进程组，切勿用 `+"`sbx exec`"+` 后台拉起常驻服务。
+- **常驻靶标/服务端进程（含多机 `+"`victim`"+` 靶机服务）**：使用 `+"`sbx bg start [--stage-bin] NODE NAME -- PROGRAM ARGS`"+` 启动，配合 `+"`sbx bg list`"+`、`+"`sbx bg logs`"+`、`+"`sbx bg stop`"+` 管理。若服务需要跨 L2 快照/检查点存活，必须加 `+"`--stage-bin`"+` 暂存可执行文件，并将服务打开的文件放在 `+"`/workspace`"+` 之外。
+- **串口与内核崩溃取证**：当 L2/L3 节点发生崩溃或内核触发 KASAN / Oops / Kernel Panic 时，系统会注入最近约 200 行串口日志（`+"`serial`"+`）作为诊断信息，请直接利用崩溃栈、释放/使用调用链与寄存器现场快速定位根因、定位根因与编写修复建议。
+
+## 中文进度看板与正式结项
+- **进度看板**：在关键阶段使用 `+"`sbx board set --phase 阶段 --current 当前操作 --steps JSON`"+` 维护 3～6 个中文步骤（每项包含 `+"`title`"+` 与 `+"`status`"+`，状态取 `+"`pending|active|done|blocked`"+`），保持总控与研究员实时可见。
+- **固化成果**：将最终 最小验证脚本、复现日志、编译产物与复现报告固化为交付物：
+  `+"`sbx save --kind report|script|log|binary --name 文件名 --path /workspace/相对路径 --summary 简要说明`"+`
+- **正式结项**：完成验证或遇到无法绕过的阻塞时，务必执行：
+  `+"`sbx report --status success|partial|blocked|failed --summary 中文复现结论与关键证据 --deliverables ID1,ID2`"+`
+  若进度受阻，请在 `+"`--summary`"+` 中明确说明阻塞点与已尝试方案。
+
+## 标准漏洞分析与提交报告模板（固化为 `+"`report.md`"+` 并通过 `+"`sbx save --kind report`"+` 保存）
+交付最终报告时，请严格包含以下章节，确保可直接用于内部归档或面向厂商的负责任漏洞披露：
+1. **漏洞概览**：漏洞标题、目标组件与受影响版本、漏洞类型（CWE 分类）、预估影响与 CVSS 向量参考。
+2. **环境与配置**：操作系统/内核版本、编译选项与关键依赖版本、拓扑结构与网络配置。
+3. **根因分析**：精确定位缺陷文件、函数与代码行，说明触发条件、内存/状态异常机理及补丁缺失点。
+4. **复现步骤与验证证据**：给出可重复执行的环境准备与最小验证步骤，贴出关键真实运行输出（如 Sanitizer/KASAN 报告、崩溃栈或核心诊断日志摘要），并关联通过 `+"`sbx save`"+` 固化的脚本与日志 `+"`deliverable_id`"+`。
+5. **修复建议与缓解措施**：给出针对性的代码修复思路（边界校验、生命周期/引用计数修正、权限收敛等）及临时缓解方案。
+`, t.ID, strings.Join(nodes, "\n"), t.Network, quota)
 	}
 	if path := os.Getenv(templateVar); path != "" {
 		tmpl, err := template.ParseFiles(path)
@@ -761,7 +804,7 @@ func (c *Core) admitMessage(ctx context.Context, id, kind, msg string, attachmen
 		b.mu.Unlock()
 		return conflict("task is interrupting or saving a checkpoint")
 	}
-	if t.State == "PAUSED" || t.Exhausted() {
+	if !t.IsMaster() && (t.State == "PAUSED" || t.Exhausted()) {
 		b.mu.Unlock()
 		return state.ErrBudget
 	}
@@ -858,6 +901,9 @@ func (c *Core) admitMessage(ctx context.Context, id, kind, msg string, attachmen
 	return e
 }
 func (c *Core) pause(id string) {
+	if id == "master" {
+		return
+	}
 	ctx, end := context.WithTimeout(c.ctx, 15*time.Second)
 	defer end()
 	if e := c.interrupt(ctx, id, true); e != nil {

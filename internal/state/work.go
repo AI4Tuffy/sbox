@@ -48,6 +48,9 @@ func (s *Store) Board(id string) (Board, error) {
 	if e == nil {
 		e = json.Unmarshal(raw, &v.Steps)
 	}
+	if v.Steps == nil {
+		v.Steps = []Step{}
+	}
 	return v, e
 }
 func (s *Store) PutBoard(id string, b Board) error {
@@ -117,6 +120,8 @@ type Report struct {
 	Created string   `json:"created_at"`
 }
 
+var ErrInvalidDeliverable = errors.New("invalid deliverable ID")
+
 func (s *Store) AddReport(task string, r Report) error {
 	ids, e := json.Marshal(r.IDs)
 	if e != nil {
@@ -130,6 +135,9 @@ func (s *Store) AddReport(task string, r Report) error {
 		for _, id := range r.IDs {
 			var one int
 			if e = tx.QueryRow("SELECT 1 FROM task_deliverables WHERE task_id=? AND id=?", task, id).Scan(&one); e != nil {
+				if errors.Is(e, sql.ErrNoRows) {
+					return ErrInvalidDeliverable
+				}
 				return e
 			}
 		}
@@ -142,6 +150,13 @@ func (s *Store) AddReport(task string, r Report) error {
 				return e
 			}
 			if _, e = tx.Exec("INSERT INTO master_inbox(task_id,kind,payload,created_at) VALUES(?,?,?,?)", task, "worker.report", b, r.Created); e != nil {
+				return e
+			}
+			var count int
+			if e = tx.QueryRow("SELECT count(*) FROM master_inbox WHERE consumed_at IS NULL").Scan(&count); e != nil {
+				return e
+			}
+			if e = emit(tx, "master", "master.unread", map[string]int{"count": count}); e != nil {
 				return e
 			}
 		}
@@ -163,6 +178,9 @@ func (s *Store) Reports(task string) ([]Report, error) {
 		}
 		if e = json.Unmarshal(raw, &r.IDs); e != nil {
 			return nil, e
+		}
+		if r.IDs == nil {
+			r.IDs = []string{}
 		}
 		out = append(out, r)
 	}
@@ -204,6 +222,9 @@ func (s *Store) WorkbenchIndex() (map[string]any, error) {
 		}
 		if e = json.Unmarshal(raw, &b.Steps); e != nil {
 			return nil, e
+		}
+		if b.Steps == nil {
+			b.Steps = []Step{}
 		}
 		boards[id] = b
 	}

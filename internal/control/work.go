@@ -140,7 +140,7 @@ func (c *Core) workerOperation(w http.ResponseWriter, r *http.Request, id, op st
 		if e := body(w, r, &in); e != nil {
 			return true, e
 		}
-		if len(in.Name) == 0 || len(in.Name) > 255 || len(in.Summary) > 4096 || !slices.Contains([]string{"script", "report", "log", "binary"}, in.Kind) {
+		if len(in.Name) == 0 || len(in.Name) > 255 || strings.ContainsAny(in.Name, "/\r\n\x00") || len(in.Summary) > 4096 || !slices.Contains([]string{"script", "report", "log", "binary"}, in.Kind) {
 			return true, invalid("invalid deliverable kind, name or summary")
 		}
 		rel := strings.TrimPrefix(in.Path, "/workspace/")
@@ -169,6 +169,9 @@ func (c *Core) workerOperation(w http.ResponseWriter, r *http.Request, id, op st
 			v.IDs = []string{}
 		}
 		if e := c.Store.AddReport(id, v); e != nil {
+			if errors.Is(e, state.ErrInvalidDeliverable) {
+				return true, invalid(e.Error())
+			}
 			return true, e
 		}
 		c.Store.Notify()
@@ -241,6 +244,7 @@ func (c *Core) saveDeliverable(task, rel string, d state.Deliverable) (state.Del
 	if e = c.Store.AddDeliverable(task, d); e != nil {
 		return d, e
 	}
+	c.Store.Notify()
 	committed = true
 	return d, nil
 }

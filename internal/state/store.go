@@ -91,8 +91,13 @@ var ErrBudget = errors.New("SBOX_BUDGET_EXCEEDED")
 const DefaultTokenLimit int64 = 1_000_000
 const MaxTokenLimit int64 = 1_000_000_000_000
 
+func (t Task) IsMaster() bool        { return t.ID == "master" || t.Role == "master" }
+func (t Task) UnlimitedBudget() bool { return t.IsMaster() || (t.TokenLimit == 0 && t.Budget == 0) }
 func (t Task) AccountedTokens() int64 { return t.UsedTokens + t.EstimatedTokens }
 func (t Task) Exhausted() bool {
+	if t.IsMaster() {
+		return false
+	}
 	return (t.TokenLimit > 0 && t.AccountedTokens() >= t.TokenLimit) || (t.Budget > 0 && units(t.Spent) >= units(t.Budget))
 }
 
@@ -259,9 +264,6 @@ func save(tx *sql.Tx, t Task) error {
 	return e
 }
 func (s *Store) Create(t Task) error {
-	if t.TokenLimit == 0 {
-		t.TokenLimit = DefaultTokenLimit
-	}
 	return s.transaction(t.ID, true, func(tx *sql.Tx) error {
 		b, e := json.Marshal(t)
 		if e != nil {
@@ -312,7 +314,7 @@ func (s *Store) TaskJSON(id string) ([]byte, error) {
 }
 
 func (s *Store) List() ([]Task, error) {
-	rows, e := s.reader.Query("SELECT body FROM tasks ORDER BY rowid DESC")
+	rows, e := s.reader.Query("SELECT body FROM tasks WHERE id NOT IN (SELECT task_id FROM task_deletions) ORDER BY rowid DESC")
 	if e != nil {
 		return nil, e
 	}
@@ -524,11 +526,58 @@ func (s *Store) EventPage(id string, after int64) ([]Event, bool, error) {
 	return items, false, rows.Err()
 }
 
+func (s *Store) EventPageBefore(id string, before int64, limit int) (items []Event, hasMore bool, err error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 512 {
+		limit = 512
+	}
+	var rows *sql.Rows
+	if before <= 0 {
+		rows, err = s.reader.Query("SELECT seq,task,kind,at,data FROM events WHERE task=? ORDER BY seq DESC LIMIT ?", id, limit+1)
+	} else {
+		rows, err = s.reader.Query("SELECT seq,task,kind,at,data FROM events WHERE task=? AND seq<? ORDER BY seq DESC LIMIT ?", id, before, limit+1)
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	items = []Event{}
+	bytes := 0
+	for rows.Next() {
+		if len(items) == limit || bytes >= replayBytes {
+			hasMore = true
+			break
+		}
+		var ev Event
+		var payload []byte
+		if err = rows.Scan(&ev.Seq, &ev.TaskID, &ev.Kind, &ev.At, &payload); err != nil {
+			return nil, false, err
+		}
+		ev.Data = payload
+		if len(items) > 0 && len(ev.Data) > replayBytes-bytes {
+			hasMore = true
+			break
+		}
+		bytes += len(ev.Data)
+		items = append(items, ev)
+	}
+	if err = rows.Err(); err != nil {
+		return nil, false, err
+	}
+	slices.Reverse(items)
+	return items, hasMore, nil
+}
+
 type Usage struct{ Tokens, NUSD int64 }
 
 func (a Usage) Sub(b Usage) Usage { return Usage{Tokens: a.Tokens - b.Tokens, NUSD: a.NUSD - b.NUSD} }
 
 func (t Task) canReserve(worst Usage) bool {
+	if t.IsMaster() {
+		return true
+	}
 	return (t.TokenLimit == 0 || t.TokenLimit-t.AccountedTokens()-t.HeldTokens >= worst.Tokens) &&
 		(t.Budget == 0 || units(t.Budget)-units(t.Spent)-units(t.Held) >= worst.NUSD)
 }
@@ -536,6 +585,9 @@ func (t Task) canReserve(worst Usage) bool {
 // A concurrent in-flight request may release its reservation after a budget
 // stop. In that case the task can resume safely without increasing its limit.
 func (t Task) CanResumeBudget() bool {
+	if t.IsMaster() {
+		return true
+	}
 	return !t.Exhausted() && (t.Blocked == nil || t.canReserve(Usage{Tokens: t.Blocked.Tokens, NUSD: units(t.Blocked.USD)}))
 }
 
@@ -545,7 +597,7 @@ func (s *Store) Reserve(id string, worst Usage) error {
 		if worst.NUSD < 0 || worst.Tokens < 0 {
 			return errors.New("invalid reservation")
 		}
-		if t.State == "PAUSED" {
+		if !t.IsMaster() && t.State == "PAUSED" {
 			return ErrBudget
 		}
 		if t.State != "RUNNING" {
@@ -554,13 +606,15 @@ func (s *Store) Reserve(id string, worst Usage) error {
 		// The supervisor may still be cancelling the turn. Once admission
 		// fails, keep its original shortfall and reject even smaller requests
 		// until the user resumes the task.
-		if t.Blocked != nil {
-			return ErrBudget
-		}
-		if !t.canReserve(worst) {
-			need := Reservation{Tokens: worst.Tokens, USD: dollars(worst.NUSD)}
-			t.Blocked, denied = &need, true
-			return nil
+		if !t.IsMaster() {
+			if t.Blocked != nil {
+				return ErrBudget
+			}
+			if !t.canReserve(worst) {
+				need := Reservation{Tokens: worst.Tokens, USD: dollars(worst.NUSD)}
+				t.Blocked, denied = &need, true
+				return nil
+			}
 		}
 		t.Held = dollars(units(t.Held) + worst.NUSD)
 		t.HeldTokens += worst.Tokens
@@ -786,7 +840,8 @@ func (s *Store) Recover() error {
 		return e
 	}
 	for _, t := range ts {
-		dirty := t.State == "RUNNING" || t.State == "INTERRUPTING" || t.Held > 0 || t.HeldTokens > 0 || (t.State == "FAILED" && t.Blocked != nil)
+		dirty := t.State == "RUNNING" || t.State == "INTERRUPTING" || t.Held > 0 || t.HeldTokens > 0 || (t.State == "FAILED" && t.Blocked != nil) ||
+			(t.IsMaster() && (t.TokenLimit != 0 || t.Budget != 0 || t.Blocked != nil || t.State == "PAUSED"))
 		for _, n := range t.Nodes {
 			dirty = dirty || n.State == "READY"
 		}
@@ -798,7 +853,16 @@ func (s *Store) Recover() error {
 			v.Held = 0
 			v.EstimatedTokens += v.HeldTokens
 			v.HeldTokens = 0
-			if v.Blocked != nil || v.State == "PAUSED" {
+			if v.IsMaster() {
+				v.TokenLimit = 0
+				v.Budget = 0
+				v.Blocked = nil
+				if v.State == "PAUSED" {
+					v.State = "IDLE"
+				} else if v.State == "RUNNING" || v.State == "INTERRUPTING" {
+					v.State = "FAILED"
+				}
+			} else if v.Blocked != nil || v.State == "PAUSED" {
 				v.State = "PAUSED"
 			} else {
 				v.State = "FAILED"

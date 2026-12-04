@@ -170,6 +170,9 @@ func (s *Session) Start() error {
 							return
 						}
 					}
+					if !(!res.Success && res.Command == "prompt") {
+						continue
+					}
 				}
 			} else {
 				data, _ = json.Marshal(map[string]string{"text": string(line)})

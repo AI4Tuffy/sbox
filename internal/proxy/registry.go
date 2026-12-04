@@ -291,6 +291,14 @@ func (r *Registry) Save(p state.ModelProfile, key, revision string) error {
 	if exists && revision == "" || revision != "" && (!exists || old.Profile.Updated != revision) {
 		return ErrModelConflict
 	}
+	if p.Enabled {
+		if t.Default(true) == "" {
+			p.Master = true
+		}
+		if t.Default(false) == "" {
+			p.Worker = true
+		}
+	}
 	if err := validateProfile(p); err != nil {
 		return err
 	}

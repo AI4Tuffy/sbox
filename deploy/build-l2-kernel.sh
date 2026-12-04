@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 [[ $# == 2 ]] || { echo "usage: $0 LINUX_SOURCE EMPTY_BUILD_DIRECTORY" >&2; exit 2; }
+for tool in make gcc bc flex bison; do
+    command -v "$tool" >/dev/null 2>&1 || { echo "missing required kernel build tool: $tool" >&2; exit 1; }
+done
 source_dir=$(realpath "$1")
 mkdir -p "$2"
 build_dir=$(realpath "$2")
@@ -25,4 +28,5 @@ if grep -Eq '^config (CPU_SRSO|MITIGATION_SRSO)$' "$kconfig"; then
         grep -qx "CONFIG_${option}=y" "$build_dir/.config" || { echo "missing required SRSO feature: $option" >&2; exit 1; }
     done
 fi
-make -C "$source_dir" O="$build_dir" -j"${SBOX_KERNEL_JOBS:-4}" CFLAGS_security.o=-Wno-error=missing-prototypes CFLAGS_cpufreq.o=-Wno-error=address bzImage
+jobs=${SBOX_KERNEL_JOBS:-$(nproc 2>/dev/null || echo 4)}
+make -C "$source_dir" O="$build_dir" -j"$jobs" CFLAGS_security.o=-Wno-error=missing-prototypes CFLAGS_cpufreq.o=-Wno-error=address bzImage

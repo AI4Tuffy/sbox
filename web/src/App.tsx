@@ -1,29 +1,92 @@
-import { ArrowUp, Box, ChevronRight, Command, Copy, LogOut, PanelLeft, PanelRight, Plus, RotateCcw, Square } from 'lucide-react'
-import { lazy, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { FormEvent } from 'react'
+import {
+  Activity,
+  Camera,
+  Command,
+  FolderTree,
+  GitBranch,
+  LogOut,
+  Moon,
+  PanelLeft,
+  Pencil,
+  Plus,
+  Sun,
+  Terminal as TerminalIcon,
+  Upload,
+  X,
+} from 'lucide-react'
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
+import type { DragEvent, FormEvent } from 'react'
 import { useStore } from 'zustand'
-import { ApiError, errorMessage, json, maxTokenLimit, maxUsdLimit, money, request, taskPath, write } from './api'
+import {
+  ApiError,
+  errorMessage,
+  isMasterTask,
+  json,
+  request,
+  taskPath,
+  write,
+} from './api'
 import type { Snapshot, Task } from './api'
-import { AppCommands, DollarBudgets, Inspector, Modal, NewTaskForm, Segments, Shortcut, Sidebar } from './Controls'
+import { Composer } from './Composer'
+import type { ComposeMode } from './Composer'
+import { Badge, ConfirmModal, Modal, ToastHost, Tooltip, pushToast } from './components/ui'
+import { AppCommands, DollarBudgets, NewTaskModal, Sidebar } from './Controls'
 import type { CreateTask } from './Controls'
-import { readLocation, views, workbenchUrl } from './navigation'
-import type { View, WorkbenchLocation } from './navigation'
-import { ModelSettings, Models, thinkingLevels } from './Models'
-import type { Model } from './Models'
 import { Files } from './Files'
+import { PANEL_LABELS, taskStateLabel } from './i18n'
+import { Inspector } from './Inspector'
+import { Models, SettingsModal } from './Models'
+import type { Model, SettingsTab } from './Models'
+import { panelToView, readLocation, workbenchUrl } from './navigation'
+import type { DrawerPanel, WorkbenchLocation } from './navigation'
+import { BoardBanner, Session } from './Session'
+import { connectFeed, createFeed } from './stream'
+import { SnapshotPicker, Timeline } from './Timeline'
 import { useWorkbench } from './useWorkbench'
 import type { Board } from './useWorkbench'
-import { Session } from './Session'
-import { connectFeed, createFeed } from './stream'
-import type { Feed } from './stream'
-import { SnapshotPicker, Timeline } from './Timeline'
 
 const Terminal = lazy(() => import('./Terminal').then(({ Terminal }) => ({ default: Terminal })))
-const composeModes = [{ value: 'steer', label: 'Steer' }, { value: 'follow-up', label: 'Follow-up' }] as const
-type ComposeMode = (typeof composeModes)[number]['value']
-type Dialog = 'models' | 'create' | 'snapshot' | 'restore' | 'commands' | null
+
+type Theme = 'dark' | 'light'
+type Dialog = 'create' | 'snapshot' | 'restore' | 'commands' | null
+
+function readInitialTheme(): Theme {
+  try {
+    const saved = localStorage.getItem('sbox.theme')
+    if (saved === 'light' || saved === 'dark') return saved
+  } catch {
+    // 忽略存储异常
+  }
+  return 'dark'
+}
+
+function taskBadgeTone(state?: Task['state']): 'ok' | 'warn' | 'danger' | 'muted' {
+  switch (state) {
+    case 'RUNNING':
+      return 'ok'
+    case 'QUEUED':
+    case 'INTERRUPTING':
+    case 'PAUSED':
+      return 'warn'
+    case 'FAILED':
+      return 'danger'
+    default:
+      return 'muted'
+  }
+}
 
 export default function App() {
+  const [theme, setTheme] = useState<Theme>(readInitialTheme)
   const [tasks, setTasks] = useState<Task[]>([])
   const [usdBudgets, setUsdBudgets] = useState(false)
   const [route, setRoute] = useState(readLocation)
@@ -31,22 +94,43 @@ export default function App() {
   const [loginError, setLoginError] = useState('')
   const [loginPending, setLoginPending] = useState(false)
   const requests = useRef(0)
+
+  useLayoutEffect(() => {
+    document.documentElement.dataset.theme = theme
+    try {
+      localStorage.setItem('sbox.theme', theme)
+    } catch {
+      // 忽略存储异常
+    }
+  }, [theme])
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))
+  }, [])
+
   const navigate = useCallback((next: WorkbenchLocation) => {
     const url = workbenchUrl(next)
-    if (url !== `${location.pathname}${location.search}${location.hash}`) history.pushState(null, '', url)
+    if (url !== `${location.pathname}${location.search}${location.hash}`) {
+      history.pushState(null, '', url)
+    }
     setRoute(next)
   }, [])
+
   useEffect(() => {
     const followHistory = () => setRoute(readLocation())
     window.addEventListener('popstate', followHistory)
     return () => window.removeEventListener('popstate', followHistory)
   }, [])
-  const requireLogin = useCallback(() => { setStatus('login') }, [])
+
+  const requireLogin = useCallback(() => {
+    setStatus('login')
+  }, [])
+
   const refresh = useCallback(async () => {
     const sequence = ++requests.current
     try {
       const response = await request('/tasks')
-      const list = await response.json() as Task[]
+      const list = (await response.json()) as Task[]
       if (sequence !== requests.current) return
       setUsdBudgets(response.headers.get('X-Sbox-USD-Budget') !== 'unpriced')
       setTasks(list)
@@ -54,10 +138,17 @@ export default function App() {
     } catch (error) {
       if (sequence !== requests.current) return
       if (error instanceof ApiError && error.status === 401) setStatus('login')
-      else { setLoginError(errorMessage(error)); setStatus('error') }
+      else {
+        setLoginError(errorMessage(error))
+        setStatus('error')
+      }
     }
   }, [])
-  useEffect(() => { void refresh() }, [refresh])
+
+  useEffect(() => {
+    void refresh()
+  }, [refresh])
+
   const authenticate = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (loginPending) return
@@ -73,45 +164,179 @@ export default function App() {
       setLoginPending(false)
     }
   }
+
   const updateTask = useCallback((task: Task) => {
-    setTasks((previous) => previous.some(({ id }) => id === task.id) ? previous.map((current) => current.id === task.id ? task : current) : [...previous, task])
+    setTasks((previous) =>
+      previous.some(({ id }) => id === task.id)
+        ? previous.map((current) => (current.id === task.id ? task : current))
+        : [...previous, task],
+    )
   }, [])
-  const create = useCallback(async (config: CreateTask) => {
-    const response = await write('/tasks', config)
-    const task = await response.json() as Task
-    updateTask(task)
-    navigate({ task: task.id, view: 'Session' })
-  }, [updateTask, navigate])
-  const remove = useCallback((id:string)=>setTasks(list=>list.filter(t=>t.id!==id)),[])
-  const index=useWorkbench(status==='ready',refresh,updateTask,remove)
-  const [models,setModels]=useState<Model[]>([])
-  const [modelError,setModelError]=useState('')
-  const refreshModels=useCallback(async()=>{try{setModels(await json<Model[]>('/models'));setModelError('')}catch(e){setModelError(errorMessage(e));throw e}},[])
-  useEffect(()=>{if(status==='ready')void refreshModels().catch(()=>{})},[status,refreshModels])
-  const task = route.task ? tasks.find(({ id }) => id === route.task) : tasks.find(t=>t.id==='master') ?? tasks[0]
-  if (status !== 'ready') return <div className="app-shell">
-    <header className="app-header"><Brand /></header>
-    <div className="launch-view">
-      {status === 'login' ? <form className="login" onSubmit={(event) => void authenticate(event)}>
-        <h1>Connect to SBOX</h1><label>Access token<input name="token" type="password" autoComplete="current-password" spellCheck={false} required autoFocus /></label>
-        {loginError && <div className="form-error" role="alert">{loginError}</div>}
-        <button className="button primary" disabled={loginPending}>{loginPending ? 'Connecting…' : 'Connect'}</button>
-      </form> : status === 'error' ? <div className="empty-state"><h2>Unable to connect</h2><p role="alert">{loginError}</p><button className="button" onClick={() => void refresh()}>Retry</button></div> : <span role="status" className="loading">Connecting…</span>}
-    </div>
-  </div>
-  return <Models value={models}><DollarBudgets value={usdBudgets}><Workbench index={index.data} globalError={index.error || modelError} refreshModels={refreshModels} remove={remove} task={task} tasks={tasks} route={route} navigate={navigate} onCreate={create} onUpdate={updateTask} onLogin={requireLogin} /></DollarBudgets></Models>
+
+  const create = useCallback(
+    async (config: CreateTask) => {
+      const response = await write('/tasks', config)
+      const task = (await response.json()) as Task
+      updateTask(task)
+      navigate({ task: task.id, panel: null, view: 'Session' })
+      pushToast(`已创建会话「${task.name}」`, { tone: 'ok' })
+    },
+    [updateTask, navigate],
+  )
+
+  const remove = useCallback((id: string) => setTasks((list) => list.filter((t) => t.id !== id)), [])
+  const index = useWorkbench(status === 'ready', refresh, updateTask, remove)
+  const [models, setModels] = useState<Model[]>([])
+  const [modelError, setModelError] = useState('')
+  const refreshModels = useCallback(async () => {
+    try {
+      setModels(await json<Model[]>('/models'))
+      setModelError('')
+    } catch (e) {
+      setModelError(errorMessage(e))
+      throw e
+    }
+  }, [])
+
+  useEffect(() => {
+    if (status === 'ready') void refreshModels().catch(() => {})
+  }, [status, refreshModels])
+
+  const task = route.task
+    ? tasks.find(({ id }) => id === route.task)
+    : tasks.find((t) => isMasterTask(t)) ?? tasks[0]
+
+  if (status !== 'ready') {
+    return (
+      <div className="sbox-shell">
+        <header className="sbox-topbar">
+          <div className="flex items-center gap-2 text-[13px] font-semibold tracking-tight">
+            <span className="flex h-5 w-5 items-center justify-center rounded-[5px] bg-[var(--accent-indigo)] text-[11px] font-bold text-white">
+              S
+            </span>
+            <span>SBOX</span>
+            <span className="text-[11.5px] font-normal text-[var(--text-muted)]">Workbench</span>
+          </div>
+          <Tooltip content={theme === 'dark' ? '切换浅色主题' : '切换深色主题'} placement="bottom">
+            <button type="button" className="sbox-icon-btn" onClick={toggleTheme} aria-label="切换主题">
+              {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+            </button>
+          </Tooltip>
+        </header>
+
+        <div className="flex flex-1 items-center justify-center p-6">
+          {status === 'login' ? (
+            <form
+              className="w-full max-w-[356px] rounded-[10px] border border-[var(--border-default)] bg-[var(--bg-surface-1)] p-6"
+              style={{ boxShadow: 'var(--shadow-floating)' }}
+              onSubmit={(event) => void authenticate(event)}
+            >
+              <div className="flex items-center gap-2.5">
+                <span className="flex h-7 w-7 items-center justify-center rounded-[6px] bg-[var(--accent-indigo)] text-[12px] font-bold text-white">
+                  S
+                </span>
+                <div>
+                  <h1 className="text-[14.5px] font-semibold tracking-tight text-[var(--text-primary)]">
+                    连接 SBOX 工作台
+                  </h1>
+                  <p className="text-[11.5px] text-[var(--text-secondary)]">本地隔离沙箱与安全研究控制台</p>
+                </div>
+              </div>
+
+              <label className="mt-5 flex flex-col gap-1.5 text-[12px] text-[var(--text-secondary)]">
+                <span>访问令牌（Access Token）</span>
+                <input
+                  className="sbox-input numeric"
+                  name="token"
+                  type="password"
+                  placeholder="输入工作台访问令牌…"
+                  autoComplete="current-password"
+                  spellCheck={false}
+                  required
+                  autoFocus
+                />
+              </label>
+
+              {loginError && (
+                <div
+                  className="mt-3 rounded-[6px] border border-[color-mix(in_srgb,var(--status-danger)_38%,var(--border-default))] bg-[color-mix(in_srgb,var(--status-danger)_9%,transparent)] px-2.5 py-1.5 text-[12px] text-[var(--status-danger)]"
+                  role="alert"
+                >
+                  {loginError}
+                </div>
+              )}
+
+              <button type="submit" className="sbox-btn sbox-btn-primary mt-4 w-full" disabled={loginPending}>
+                {loginPending ? '正在验证连接…' : '登录工作台'}
+              </button>
+            </form>
+          ) : status === 'error' ? (
+            <div className="flex max-w-[360px] flex-col items-center gap-2.5 rounded-[10px] border border-[var(--border-default)] bg-[var(--bg-surface-1)] p-6 text-center">
+              <h2 className="text-[14.5px] font-semibold text-[var(--text-primary)]">无法连接到 SBOX 服务</h2>
+              <p className="text-[12px] text-[var(--status-danger)]" role="alert">
+                {loginError}
+              </p>
+              <button type="button" className="sbox-btn mt-1" onClick={() => void refresh()}>
+                重试连接
+              </button>
+            </div>
+          ) : (
+            <span role="status" className="text-[12.5px] text-[var(--text-secondary)]">
+              正在连接 SBOX 工作台…
+            </span>
+          )}
+        </div>
+        <ToastHost />
+      </div>
+    )
+  }
+
+  return (
+    <Models value={models}>
+      <DollarBudgets value={usdBudgets}>
+        <Workbench
+          theme={theme}
+          toggleTheme={toggleTheme}
+          index={index.data}
+          globalError={index.error || modelError}
+          refreshModels={refreshModels}
+          remove={remove}
+          task={task}
+          tasks={tasks}
+          route={route}
+          navigate={navigate}
+          onCreate={create}
+          onUpdate={updateTask}
+          onLogin={requireLogin}
+        />
+        <ToastHost />
+      </DollarBudgets>
+    </Models>
+  )
 }
 
-function Brand() {
-  return <div className="brand"><span className="brand-icon" aria-hidden="true" /> SBOX</div>
-}
-
-function Workbench({ index, globalError, refreshModels, remove, task, tasks, route, navigate, onCreate, onUpdate, onLogin }: {
+function Workbench({
+  theme,
+  toggleTheme,
+  index,
+  globalError,
+  refreshModels,
+  remove,
+  task,
+  tasks,
+  route,
+  navigate,
+  onCreate,
+  onUpdate,
+  onLogin,
+}: {
+  theme: Theme
+  toggleTheme: () => void
   task?: Task
-  index: {unread:number;boards:Record<string,Board>;kernel_profiles:string[];mesh_ips:string[]}
+  index: { unread: number; boards: Record<string, Board>; kernel_profiles: string[]; mesh_ips: string[] }
   globalError: string
-  refreshModels:()=>Promise<void>
-  remove:(id:string)=>void
+  refreshModels: () => Promise<void>
+  remove: (id: string) => void
   tasks: readonly Task[]
   route: WorkbenchLocation
   navigate: (location: WorkbenchLocation) => void
@@ -119,25 +344,56 @@ function Workbench({ index, globalError, refreshModels, remove, task, tasks, rou
   onUpdate: (task: Task) => void
   onLogin: () => void
 }) {
-  const models=useContext(Models)
-  const { view } = route
-  const setView = useCallback((next: View) => {
-    if (next !== view) navigate({ task: task?.id ?? route.task, view: next })
-  }, [navigate, route.task, task?.id, view])
+  const models = useContext(Models)
+  const usdBudgets = useContext(DollarBudgets)
+
+  const [leftOpen, setLeftOpen] = useState(() => window.innerWidth >= 820)
+  const [drawerWidth, setDrawerWidth] = useState(420)
+  const [draggingDrawer, setDraggingDrawer] = useState(false)
+  const [stageDragOver, setStageDragOver] = useState(false)
+  const stageDragDepth = useRef(0)
+
   const [dialog, setDialog] = useState<Dialog>(null)
-  const [left, setLeft] = useState(() => window.innerWidth >= 760)
-  const [right, setRight] = useState(() => window.innerWidth >= 1040)
-  const [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null)
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('models')
   const [pendingCreate, setPendingCreate] = useState(false)
-  const [imageDrafts,setImageDrafts]=useState(()=>new Map<string,string[]>())
-  const updateImages=(id:string,change:(previous:string[])=>string[])=>setImageDrafts(previous=>{
-    const next=new Map(previous),images=change(next.get(id)??[])
-    if(images.length)next.set(id,images);else next.delete(id)
-    return next
-  })
+  const [createError, setCreateError] = useState('')
+  const [deleteTarget, setDeleteTarget] = useState<Task | null>(null)
+  const [restoreTarget, setRestoreTarget] = useState<{ snapshot: Snapshot; fromPicker: boolean } | null>(null)
+
+  // 顶栏内联重命名状态（仅 Worker）
+  const [renaming, setRenaming] = useState(false)
+  const [renameValue, setRenameValue] = useState('')
+
+  // 每任务草稿、待发图片与已发消息历史（支持 ↑ 键快速唤回）
   const [drafts, setDrafts] = useState(() => new Map<string, string>())
+  const [imageDrafts, setImageDrafts] = useState(() => new Map<string, string[]>())
+  const [sentHistories, setSentHistories] = useState(() => new Map<string, string[]>())
+  const [nodeSelection, setNodeSelection] = useState<{ task?: string; node?: string }>({})
+
+  const activePanel: DrawerPanel | null = route.panel ?? null
+
+  const setPanel = useCallback(
+    (next: DrawerPanel | null) => {
+      navigate({
+        task: task?.id ?? route.task,
+        panel: next,
+        view: panelToView(next),
+        snapshot: next === 'timeline' ? route.snapshot : undefined,
+      })
+    },
+    [navigate, route.snapshot, route.task, task?.id],
+  )
+
+  const togglePanel = useCallback(
+    (target: DrawerPanel) => {
+      setPanel(activePanel === target ? null : target)
+    },
+    [activePanel, setPanel],
+  )
+
   const updateDraft = useCallback((id: string, change: string | ((previous: string) => string)) => {
-    setDrafts(previous => {
+    setDrafts((previous) => {
       const prior = previous.get(id) ?? ''
       const value = typeof change === 'string' ? change : change(prior)
       if (value === prior) return previous
@@ -147,204 +403,183 @@ function Workbench({ index, globalError, refreshModels, remove, task, tasks, rou
       return next
     })
   }, [])
+
+  const updateImages = useCallback((id: string, change: (previous: string[]) => string[]) => {
+    setImageDrafts((previous) => {
+      const next = new Map(previous)
+      const images = change(next.get(id) ?? [])
+      if (images.length) next.set(id, images)
+      else next.delete(id)
+      return next
+    })
+  }, [])
+
+  const pushSentHistory = useCallback((id: string, text: string) => {
+    setSentHistories((previous) => {
+      const list = previous.get(id) ?? []
+      if (list[list.length - 1] === text) return previous
+      const next = new Map(previous)
+      next.set(id, [...list.slice(-29), text])
+      return next
+    })
+  }, [])
+
   const feed = useMemo(createFeed, [task?.id])
-  const settings = useRef<{ interrupt?: () => void; send?: () => void }>({})
-  const [nodeSelection, setNodeSelection] = useState<{ task?: string; node?: string }>({})
-  const node = task?.nodes.find((item) => item.name === nodeSelection.node && task.id === nodeSelection.task)?.name ?? task?.nodes[0]?.name ?? ''
-  const checkpointReason = !task ? 'Select a task' : task.engine !== 'pi' ? 'Conversation checkpoints require Pi' :
-    !task.nodes.length || task.nodes.some((item) => item.level !== 'L2') ? 'Checkpoints require L2 nodes' : undefined
-  const selectNode = useCallback((name: string) => setNodeSelection({ task: task?.id, node: name }), [task?.id])
-  const close = useCallback(() => setDialog(null), [])
-  const completeDialog = useCallback((expected: Dialog) => setDialog((current) => current === expected ? null : current), [])
-  const notify = useCallback((text: string, error?: boolean) => setNotice({ text, error }), [])
-  const report = useCallback((error: unknown) => {
-    if (error instanceof ApiError && error.status === 401) onLogin()
-    else notify(errorMessage(error), true)
-  }, [notify, onLogin])
-  const open = (next: Dialog) => { setNotice(null); setDialog(next) }
-  useLayoutEffect(() => {
-    close()
-    setNotice(null)
-  }, [task?.id, close])
+  const liveState = useStore(feed, (s) => s.state) ?? task?.state
+  const taskUpdate = useStore(feed, (s) => s.taskUpdate)
+  const checkpointError = useStore(feed, (s) => s.checkpointError)
+  const filesVersion = useStore(feed, (s) => s.filesVersion)
+  const deliverablesVersion = useStore(feed, (s) => s.deliverablesVersion)
+  const reportsVersion = useStore(feed, (s) => s.reportsVersion)
+  const snapshotsVersion = useStore(feed, (s) => s.snapshotsVersion)
+
   useEffect(() => {
-    if (!notice || notice.error) return
-    const timeout = window.setTimeout(() => setNotice(null), 3600)
-    return () => clearTimeout(timeout)
-  }, [notice])
+    if (taskUpdate) onUpdate(taskUpdate)
+  }, [taskUpdate, onUpdate])
+
   useEffect(() => {
-    const keys = (event: KeyboardEvent) => {
+    if (!task) return
+    return connectFeed(task.id, feed, onLogin)
+  }, [feed, task?.id, onLogin])
+
+  const selectedNode =
+    task?.nodes.find((item) => item.name === nodeSelection.node && task.id === nodeSelection.task)?.name ??
+    task?.nodes[0]?.name ??
+    ''
+
+  const selectNode = useCallback(
+    (name: string) => setNodeSelection({ task: task?.id, node: name }),
+    [task?.id],
+  )
+
+  const openNodeTerminal = useCallback(
+    (name: string) => {
+      selectNode(name)
+      setPanel('terminal')
+    },
+    [selectNode, setPanel],
+  )
+
+  const checkpointReason = !task
+    ? '请先选择会话'
+    : task.engine !== 'pi'
+      ? '会话快照仅支持 Pi 引擎'
+      : !task.nodes.length || task.nodes.some((item) => item.level !== 'L2')
+        ? '会话快照仅支持 L2 节点拓扑'
+        : undefined
+
+  // 快照列表按需拉取
+  const [snapshots, setSnapshots] = useState<Snapshot[]>([])
+  const [snapshotsLoaded, setSnapshotsLoaded] = useState(false)
+  const [snapshotError, setSnapshotError] = useState('')
+  const needsSnapshots = activePanel === 'timeline' || dialog === 'restore'
+
+  useEffect(() => {
+    if (!task || !needsSnapshots) return
+    const abort = new AbortController()
+    void json<Snapshot[]>(taskPath(task.id, 'snapshots'), { signal: abort.signal }).then(
+      (result) => {
+        if (abort.signal.aborted) return
+        setSnapshots(result)
+        setSnapshotsLoaded(true)
+        setSnapshotError('')
+      },
+      (error: unknown) => {
+        if (!abort.signal.aborted) {
+          setSnapshotsLoaded(true)
+          setSnapshotError(errorMessage(error))
+        }
+      },
+    )
+    return () => abort.abort()
+  }, [task?.id, snapshotsVersion, needsSnapshots])
+
+  // 全局错误提示
+  useEffect(() => {
+    if (globalError) pushToast(globalError, { tone: 'danger', id: 'global-error' })
+  }, [globalError])
+
+  // 切换任务时收起内联重命名与拖放态
+  useEffect(() => {
+    setRenaming(false)
+    setDialog(null)
+    stageDragDepth.current = 0
+    setStageDragOver(false)
+  }, [task?.id])
+
+  // 组件卸载时确保移除 body.sbox-resizing
+  useEffect(() => () => document.body.classList.remove('sbox-resizing'), [])
+
+  // 右侧抽屉拖拽调宽 (320-680px)，严格防文字误选
+  const startDrawerResize = (e: React.MouseEvent<HTMLDivElement>) => {
+    e.preventDefault()
+    const startX = e.clientX
+    const startW = drawerWidth
+    setDraggingDrawer(true)
+    document.body.classList.add('sbox-resizing')
+    const onMove = (ev: MouseEvent) => {
+      const next = Math.min(680, Math.max(320, startW + (startX - ev.clientX)))
+      setDrawerWidth(next)
+    }
+    const onUp = () => {
+      setDraggingDrawer(false)
+      document.body.classList.remove('sbox-resizing')
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+  }
+
+  // 全局快捷键（取消裸 Esc 误杀任务）
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
       const mod = event.metaKey || event.ctrlKey
       const key = event.key.toLowerCase()
-      if (mod && key === 'k') { event.preventDefault(); setDialog((current) => current === 'commands' ? null : 'commands'); return }
-      if (dialog) return
-      if (mod && key === 'b') { event.preventDefault(); setLeft((current) => !current); return }
-      if (mod && event.key === 'Enter') { event.preventDefault(); settings.current.send?.(); return }
-      if (event.altKey && ['Digit1', 'Digit2', 'Digit3','Digit4'].includes(event.code)) {
-        const next = views[Number(event.code.at(-1)) - 1]
-        if (next) { event.preventDefault(); setView(next) }
+      if (mod && key === 'k') {
+        event.preventDefault()
+        setDialog((cur) => (cur === 'commands' ? null : 'commands'))
         return
       }
-      if (event.key === 'Escape' && event.target instanceof Element && event.target.closest('.terminal-screen,input,textarea,select,[contenteditable=true]')) return
-      if (event.key === 'Escape' && task) { event.preventDefault(); event.stopPropagation(); settings.current.interrupt?.() }
+      if (mod && key === 'n') {
+        event.preventDefault()
+        setCreateError('')
+        setDialog('create')
+        return
+      }
+      if (mod && key === 'b') {
+        event.preventDefault()
+        setLeftOpen((v) => !v)
+      }
     }
-    document.addEventListener('keydown', keys, true)
-    return () => document.removeEventListener('keydown', keys, true)
-  }, [dialog, setView, task])
-  const inspect = () => setRight((previous) => !previous)
-  const newTask = () => open('create')
-  const changeTask = (id: string) => { navigate({ task: id, view: 'Session' }); close(); setNotice(null) }
-  return <div className="app-shell">
-    <header className="app-header">
-      <Brand />
-      <div className="breadcrumb"><span>Sandbox</span><ChevronRight size={13} /><strong>{task?.name ?? 'Workbench'}</strong></div>
-      <div className="header-actions">
-        <button className="button" onClick={()=>open('models')}>Settings</button>
-        <button className="icon-button" onClick={() => setLeft(!left)} aria-label="Toggle projects" title="Toggle projects (Ctrl+B)" aria-pressed={left}><PanelLeft size={17} /></button>
-        <button className="icon-button" onClick={() => open('commands')} aria-label="Command palette" title="Command palette (Ctrl+K)"><Command size={17} /></button>
-        <button className="icon-button" onClick={inspect} aria-label="Toggle configuration" title="Toggle configuration" aria-pressed={right}><PanelRight size={17} /></button>
-        <button className="icon-button" onClick={() => { void write('/logout').then(onLogin, report) }} aria-label="Sign out" title="Sign out"><LogOut size={17} /></button>
-      </div>
-    </header>
-    <div className={`workbench ${left ? 'left-open' : ''} ${right ? 'right-open' : ''}`}>
-      <div className="left-drawer" inert={!left}><Sidebar meshIPs={index.mesh_ips} unread={index.unread} boards={index.boards} onDelete={item=>{if(window.confirm('Permanently delete '+item.name+' and its workspace, snapshots and deliverables?'))void request(taskPath(item.id),{method:'DELETE'}).then(()=>{remove(item.id);if(task?.id===item.id)changeTask('master')},report)}} tasks={tasks} task={task} node={node} feed={feed} onTask={changeTask} onNode={name=>{selectNode(name);setView('Terminal')}} onCreate={newTask} /></div>
-      <main className="center">
-        <div className="center-toolbar">
-          <div className="view-tabs" role="tablist" aria-label="Workbench view" onKeyDown={(event) => {
-            if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
-            event.preventDefault()
-            const index = views.indexOf(view)
-            const next = event.key === 'Home' ? 0 : event.key === 'End' ? views.length - 1 : (index + (event.key === 'ArrowLeft' ? -1 : 1) + views.length) % views.length
-            const selected = views[next]!
-            setView(selected)
-            document.getElementById(`tab-${selected}`)?.focus()
-          }}>
-            <div className="tab-indicator" style={{ transform: `translateX(${views.indexOf(view) * 100}%)` }} />
-            {views.map((item) => <button id={`tab-${item}`} key={item} role="tab" aria-selected={view === item} aria-controls={task ? `view-${item}` : undefined} tabIndex={view === item ? 0 : -1} onClick={() => setView(item)}>{item}</button>)}
-          </div>
-          <div className="snapshot-actions">
-            {task && <button className="button" disabled={task.state==="RUNNING" || task.state==="INTERRUPTING"} onClick={() => { void write(taskPath(task.id,"release")).then(() => setNotice({text:"Released task resources",error:false}), err=>setNotice({text:errorMessage(err),error:true})) }}>Release resources</button>}
-            <button className="button" disabled={!!checkpointReason} title={checkpointReason} onClick={() => open('snapshot')}><Copy size={14} /> <span>Snapshot</span></button>
-            <button className="button" disabled={!!checkpointReason} title={checkpointReason} onClick={() => open('restore')}><RotateCcw size={14} /> <span>Restore</span></button>
-          </div>
-        </div>
-        {task ? <TaskView key={task.id} images={imageDrafts.get(task.id)??[]} updateImages={updateImages} draft={drafts.get(task.id) ?? ''} updateDraft={updateDraft} task={task} view={view} linkedSnapshot={route.snapshot} navigate={navigate} dialog={dialog} close={close} completeDialog={completeDialog} node={node} selectNode={selectNode} onUpdate={onUpdate} onLogin={onLogin} notify={notify} report={report} settings={settings} feed={feed} right={right} error={notice?.error ? notice.text : undefined} /> :
-          <div className="view-area"><div className="empty-state"><Box size={29} /><h1>{route.task ? 'Task unavailable' : 'Create a task'}</h1>{route.task && tasks[0] ? <button className="button" onClick={() => changeTask(tasks[0]!.id)}>Open latest task</button> : <button className="button primary" onClick={newTask}><Plus size={15} /> New task</button>}</div></div>}
-    {globalError && <div className="form-error" role="alert">{globalError}</div>}
-    {notice && !(dialog && notice.error) && <div className={`toast ${notice.error ? 'toast-error' : ''}`} role={notice.error ? 'alert' : 'status'}><span>{notice.text}</span><button className="icon-button" onClick={() => setNotice(null)} aria-label="Dismiss notification">×</button></div>}
-      </main>
-    </div>
-    {!task && <div className={`right-drawer empty-inspector ${right ? 'open' : ''}`} inert={!right}><Inspector feed={feed} pending={false} onConfig={() => {}} onTemplate={() => {}} /></div>}
-    {dialog==='models'&&<Modal title="Settings · Models" onClose={close}><ModelSettings models={models} refresh={refreshModels}/></Modal>}
-    {dialog === 'create' && <Modal title="New task" onClose={close} error={notice?.error ? notice.text : undefined}><NewTaskForm kernelProfiles={index.kernel_profiles} pending={pendingCreate} onCreate={(options) => {
-      if (pendingCreate) return
-      setPendingCreate(true)
-      void onCreate(options).then(() => completeDialog('create'), report).finally(() => setPendingCreate(false))
-    }} /></Modal>}
-    {dialog === 'commands' && <Modal title="Commands" onClose={close}><AppCommands commands={[
-      { name: 'New task', run: newTask },
-      ...views.map((item, index) => ({ name: item, key: `Alt+${index + 1}`, run: () => { setView(item); close() } })),
-      { name: 'Toggle projects', key: 'Ctrl+B', run: () => { setLeft(!left); close() } },
-      { name: 'Toggle configuration', run: () => { inspect(); close() } },
-      { name: 'Snapshot', disabled: !!checkpointReason, run: () => open('snapshot') },
-      { name: 'Restore snapshot', disabled: !!checkpointReason, run: () => open('restore') },
-      { name: 'Interrupt', key: 'Esc', disabled: !task, run: () => { close(); settings.current.interrupt?.() } },
-    ]} /></Modal>}
-  </div>
-}
-
-type SettingsRef = { current: { interrupt?: () => void; send?: () => void } }
-function TaskView({ task, images, updateImages, draft, updateDraft, view, linkedSnapshot, navigate, dialog, close, completeDialog, node, selectNode, onUpdate, onLogin, notify, report, settings, feed, right, error }: {
-  images:string[]
-  updateImages:(id:string,change:(previous:string[])=>string[])=>void
-  draft: string
-  updateDraft: (id: string, change: string | ((previous: string) => string)) => void
-  task: Task
-  view: View
-  linkedSnapshot?: string
-  navigate: (location: WorkbenchLocation) => void
-  dialog: Dialog
-  close: () => void
-  completeDialog: (expected: Dialog) => void
-  node: string
-  selectNode: (name: string) => void
-  onUpdate: (task: Task) => void
-  onLogin: () => void
-  notify: (message: string, error?: boolean) => void
-  report: (error: unknown) => void
-  settings: SettingsRef
-  feed: Feed
-  right: boolean
-  error?: string
-}) {
-  const profiles=useContext(Models)
-  const model=profiles.find(p=>p.id===task.model_id)
-  const contextUsed=useStore(feed,s=>s.contextUsed)
-  const filesVersion=useStore(feed,s=>s.filesVersion)
-  const setImages=(change:(previous:string[])=>string[])=>updateImages(task.id,change)
-  const [uploading,setUploading]=useState(false)
-  const vision=!!model?.supports_vision && task.engine==='pi'
-  const addImages=async(files:File[])=>{if(!vision||!files.length)return;setUploading(true);try{
-    for(const file of files){const data=await json<{id:string}>(taskPath(task.id,'attachments'),{method:'POST',body:file});setImages(prev=>[...prev,data.id])}
-  }catch(e){report(e)}finally{if(mounted.current)setUploading(false)}}
-  const taskUpdate = useStore(feed, (state) => state.taskUpdate)
-  const state = useStore(feed, (item) => item.state) ?? task.state
-  const spend = useStore(feed, (item) => item.spent)
-  const budgetHit = useStore(feed, (item) => item.budgetHit)
-  const checkpointError = useStore(feed, (item) => item.checkpointError)
-  const [snapshots, setSnapshots] = useState<Snapshot[]>([])
-  const [snapshotError, setSnapshotError] = useState('')
-  const [snapshotsLoaded, setSnapshotsLoaded] = useState(false)
-  const setDraft = (change: string | ((previous: string) => string)) => updateDraft(task.id, change)
-  const lastSubmitted = useRef('')
-  const [mode, setMode] = useState<ComposeMode>('steer')
-  const [visitedTerminal, setVisitedTerminal] = useState(view === 'Terminal')
-  const [visitedTimeline, setVisitedTimeline] = useState(view === 'Timeline')
-  const [pending, setPending] = useState<string | null>(null)
-  const currentAction = useRef<string | null>(null)
-  const mounted = useRef(false)
-  const [collapseComposer, setCollapseComposer] = useState(false)
-  const composer = useRef<HTMLTextAreaElement>(null)
-  const taskId = task.id
-  const version = useStore(feed, (item) => item.snapshotsVersion)
-  const needsSnapshots = visitedTimeline || view === 'Timeline' || dialog === 'restore'
-  const tokenLimit = task.token_limit ?? 0
-  const usdLimit = task.budget_usd ?? 0
-  const usdBudgets = useContext(DollarBudgets)
-  const tokensReached = tokenLimit > 0 && (task.used_tokens ?? 0) + (task.estimated_tokens ?? 0) >= tokenLimit
-  const costReached = usdLimit > 0 && (spend ?? task.spent_usd ?? 0) >= usdLimit
-  const reached = budgetHit || state === 'PAUSED' || costReached || tokensReached
-  const blocked = state === 'PAUSED' ? task.blocked_reservation : undefined
-  const availableTokens = Math.max(0, tokenLimit - (task.used_tokens ?? 0) - (task.estimated_tokens ?? 0) - (task.reserved_tokens ?? 0))
-  const availableUsd = Math.max(0, usdLimit - (spend ?? task.spent_usd ?? 0) - (task.reserved_usd ?? 0))
-  const tokenShortfall = blocked ? Math.max(0, blocked.tokens - availableTokens) : 0
-  const usdShortfall = blocked && usdLimit > 0 ? Math.max(0, Math.ceil(((blocked.usd ?? 0) - availableUsd) * 100 - 1e-8) / 100) : 0
-  const resumeFunded = !!blocked && !tokensReached && !costReached && !tokenShortfall && !usdShortfall
-  const tokenIncrement = Math.min(tokenShortfall || 100000, maxTokenLimit - tokenLimit)
-  const usdIncrement = Math.min(usdShortfall || 1, Math.round((maxUsdLimit - usdLimit) * 100) / 100)
-  const canAddTokens = reached && tokenLimit > 0 && tokenIncrement > 0 && (blocked ? tokenShortfall > 0 : !costReached || tokensReached)
-  const canAddUsd = usdBudgets && reached && usdLimit > 0 && usdIncrement > 0 && (blocked ? usdShortfall > 0 : !tokensReached || costReached)
-  useLayoutEffect(() => {
-    mounted.current = true
-    return () => { mounted.current = false }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
-  useEffect(() => connectFeed(taskId, feed, onLogin), [feed, taskId, onLogin])
-  useEffect(() => { if (taskUpdate) onUpdate(taskUpdate) }, [taskUpdate, onUpdate])
-  useEffect(() => { if (view === 'Terminal') setVisitedTerminal(true) }, [view])
-  useEffect(() => { if (view === 'Timeline') setVisitedTimeline(true) }, [view])
-  useEffect(() => {
-    if (!needsSnapshots) return
-    const abort = new AbortController()
-    void json<Snapshot[]>(taskPath(taskId, 'snapshots'), { signal: abort.signal }).then((result) => {
-      if (abort.signal.aborted) return
-      setSnapshots(result)
-      setSnapshotsLoaded(true)
-      setSnapshotError('')
-    }, (error: unknown) => {
-      if (!abort.signal.aborted) { setSnapshotsLoaded(true); setSnapshotError(errorMessage(error)) }
-    })
-    return () => abort.abort()
-  }, [taskId, version, needsSnapshots])
-  const action = async (name: string, callback: () => Promise<unknown>) => {
+
+  const reportError = useCallback(
+    (error: unknown) => {
+      if (error instanceof ApiError && error.status === 401) onLogin()
+      else pushToast(errorMessage(error), { tone: 'danger' })
+    },
+    [onLogin],
+  )
+
+  const changeTask = useCallback(
+    (id: string) => {
+      navigate({ task: id, panel: activePanel, view: panelToView(activePanel) })
+    },
+    [navigate, activePanel],
+  )
+
+  // 会话操作状态
+  const [mode, setMode] = useState<ComposeMode>('steer')
+  const [pending, setPending] = useState<string | null>(null)
+  const [uploading, setUploading] = useState(false)
+  const currentAction = useRef<string | null>(null)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const lastSubmitted = useRef('')
+
+  const runAction = async (name: string, callback: () => Promise<unknown>) => {
     if (currentAction.current && name !== 'interrupt') return
     if (currentAction.current === 'interrupt') return
     currentAction.current = name
@@ -352,102 +587,738 @@ function TaskView({ task, images, updateImages, draft, updateDraft, view, linked
     try {
       await callback()
     } catch (error) {
-      if (mounted.current) report(error)
+      reportError(error)
     } finally {
-      if (currentAction.current === name) { currentAction.current = null; if (mounted.current) setPending(null) }
+      if (currentAction.current === name) {
+        currentAction.current = null
+        setPending(null)
+      }
     }
   }
-  const send = () => {
-    const text = draft.trim()
-    if (!text) { composer.current?.focus(); return }
-    if (reached || uploading || state==='QUEUED' || state === 'INTERRUPTING') return
-    const route = state === 'RUNNING' ? mode : 'prompt'
-    void action('message', async () => {
-      await write(taskPath(taskId, route), { text, attachment_ids:images })
-      setImages(current=>current.filter(id=>!images.includes(id)))
-      lastSubmitted.current = text
-      setDraft((current) => current === draft ? '' : current)
-    })
+
+  const handleRenameSubmit = async () => {
+    if (!task || isMasterTask(task)) {
+      setRenaming(false)
+      return
+    }
+    const trimmed = renameValue.trim()
+    setRenaming(false)
+    if (!trimmed || trimmed === task.name) return
+    try {
+      const response = await write(taskPath(task.id), { name: trimmed }, 'PATCH')
+      const updated = response.status === 204 ? await json<Task>(taskPath(task.id)) : ((await response.json()) as Task)
+      onUpdate(updated)
+      pushToast(`已重命名为「${updated.name}」`, { tone: 'ok' })
+    } catch (e) {
+      reportError(e)
+    }
   }
-  const interrupt = () => {
-    if (state !== 'RUNNING' && state!=='QUEUED') return
-    void action('interrupt', async () => { await write(taskPath(taskId, 'interrupt')); if (mounted.current) notify('Interrupt sent') })
-  }
-  useEffect(() => {
-    settings.current = { interrupt, send }
-    return () => { settings.current = {} }
-  })
-  const config = (body: Partial<Pick<Task, 'network' | 'engine' | 'budget_usd' | 'token_limit' | 'model_id' | 'thinking_level'>> & { resume?: boolean }) => {
-    void action('configuration', async () => {
-      const response = await write(taskPath(taskId), body, 'PATCH')
-      const updated = response.status === 204 ? await json<Task>(taskPath(taskId)) : await response.json() as Task
+
+  const handleConfig = (
+    body: Partial<Pick<Task, 'network' | 'engine' | 'budget_usd' | 'token_limit' | 'model_id' | 'thinking_level'>> & {
+      resume?: boolean
+    },
+  ) => {
+    if (!task) return
+    void runAction('configuration', async () => {
+      const response = await write(taskPath(task.id), body, 'PATCH')
+      const updated = response.status === 204 ? await json<Task>(taskPath(task.id)) : ((await response.json()) as Task)
       onUpdate(updated)
       const changedLimit = body.resume || body.budget_usd !== undefined || body.token_limit !== undefined
-      const replenished = changedLimit && reached && updated.state === 'IDLE'
-      if (changedLimit && updated.state !== 'PAUSED') feed.setState({ budgetHit: false, spent: updated.spent_usd ?? 0, state: updated.state })
-      if (!mounted.current) return
-      if (replenished) {
-        const previous = lastSubmitted.current
-        setDraft((current) => current || previous)
-        composer.current?.focus()
+      if (changedLimit && updated.state !== 'PAUSED') {
+        feed.setState({ budgetHit: false, spent: updated.spent_usd ?? 0, state: updated.state })
       }
-      notify(replenished ? 'Quota updated. Ready to retry.' : 'Configuration updated')
+      if (changedLimit && updated.state === 'IDLE' && lastSubmitted.current) {
+        updateDraft(task.id, (cur) => cur || lastSubmitted.current)
+        textareaRef.current?.focus()
+        pushToast('预算已更新，可继续发送任务', { tone: 'ok' })
+      } else {
+        pushToast('配置已更新', { tone: 'ok', durationMs: 2200 })
+      }
     })
   }
-  const restore = (snapshot: Snapshot, fromPicker = false) => {
-    if (!window.confirm(`Restore “${snapshot.tag}” and replace the current workspace, session and node memory?`)) return
-    void action('restore', async () => {
-      await write(taskPath(taskId, `snapshots/${encodeURIComponent(snapshot.id)}/restore`))
-      if (!mounted.current) return
-      if (fromPicker) completeDialog('restore')
-      notify(`Restored ${snapshot.tag}`)
-    })
-  }
-  return <>
-    <div className="view-area">
-      {view==='Files'&&<div className="view-layer active" id="view-Files" role="tabpanel" aria-labelledby="tab-Files"><Files task={taskId} version={filesVersion}/></div>}
-      <div className={`view-layer ${view === 'Session' ? 'active' : ''}`} role="tabpanel" aria-labelledby="tab-Session" id="view-Session" inert={view !== 'Session'}>
-        <Session feed={feed} task={taskId} visible={view === 'Session'} />
-      </div>
-      <div className={`view-layer ${view === 'Terminal' ? 'active' : ''}`} role="tabpanel" aria-labelledby="tab-Terminal" id="view-Terminal" inert={view !== 'Terminal'}>
-        {visitedTerminal && <Suspense fallback={<div className="empty-state">Loading terminal…</div>}><Terminal task={taskId} nodes={task.nodes} node={node} onSelect={selectNode} /></Suspense>}
-      </div>
-      <div className={`view-layer ${view === 'Timeline' ? 'active' : ''}`} role="tabpanel" aria-labelledby="tab-Timeline" id="view-Timeline" inert={view !== 'Timeline'}>
-        {(visitedTimeline || view === 'Timeline') && <Timeline taskId={taskId} visible={view === 'Timeline'} snapshots={snapshots} loaded={snapshotsLoaded} feed={feed} error={snapshotError || checkpointError} pending={!!pending || task.engine !== 'pi' || !task.nodes.length || task.nodes.some((item) => item.level !== 'L2') || state === 'RUNNING' || state === 'INTERRUPTING' || state === 'PAUSED'} head={task.snapshot_id} linkedSnapshot={linkedSnapshot} restore={restore} navigate={navigate} />}
-      </div>
-    </div>
-    <form className="composer" onSubmit={(event) => { event.preventDefault(); send() }}>
-      <div className="composer-toolbar"><label>Model <select aria-label="Task model" value={task.model_id??''} disabled={!!pending||state==='RUNNING'||state==='QUEUED'||state==='INTERRUPTING'} onChange={e=>config({model_id:e.target.value})}>{!task.model_id&&<option value="">Select model</option>}{profiles.filter(p=>p.enabled).map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
-      {model&&<span className="numeric" title="Last turn input and cache tokens / model context window">{contextUsed?.toLocaleString()??'—'} / {model.context_window.toLocaleString()}</span>}
-      {model?.supports_thinking&&task.engine==='pi'&&<label>Thinking <select aria-label="Thinking level" disabled={!!pending} value={task.thinking_level??model.default_thinking} onChange={e=>config({thinking_level:e.target.value})}>{thinkingLevels.map(l=><option key={l}>{l}</option>)}</select></label>}
-      <Segments label="Message mode" options={composeModes} value={mode} onChange={setMode} />{view !== 'Session' && <button type="button" className="composer-toggle" aria-expanded={!collapseComposer} onClick={() => setCollapseComposer(!collapseComposer)}>{collapseComposer ? 'Show composer' : 'Hide composer'}</button>}<ConnectionStatus feed={feed} /></div>
-      <div style={view !== 'Session' && collapseComposer ? {display:"none"} : undefined} className="input-shell">
-        <label className="button file-upload" title={vision?'Attach images':'Selected model does not support image input'}>Image<input type="file" multiple accept="image/png,image/jpeg,image/webp" aria-label="Attach images" disabled={!vision||uploading||!!pending} onChange={e=>{void addImages(Array.from(e.target.files??[]));e.target.value=''}}/></label>
-        <textarea onPaste={e=>{const files=Array.from(e.clipboardData.files);if(files.length){e.preventDefault();if(vision)void addImages(files);else notify('Selected model does not support image input',true)}}} ref={composer} aria-label="Message agent" placeholder="Message agent…" rows={1} value={draft} onChange={(event) => setDraft(event.target.value)} />
-        <button className="icon-button send" aria-label="Send message" title="Send message (Ctrl+Enter)" type="submit" disabled={!draft.trim() || uploading || (!!images.length&&!vision) || state==="QUEUED" || !!pending || reached || state === 'INTERRUPTING'}><ArrowUp size={16} /></button>
-        {resumeFunded && <button type="button" className="button replenish" disabled={!!pending} onClick={() => config({ resume: true })}>Resume</button>}
-        {canAddTokens && <button type="button" className="button replenish numeric" disabled={!!pending} onClick={() => config({ token_limit: tokenLimit + tokenIncrement })}>+{tokenIncrement.toLocaleString()} tokens</button>}
-        {canAddUsd && <button type="button" className="button replenish numeric" disabled={!!pending} onClick={() => config({ budget_usd: Math.round((usdLimit + usdIncrement) * 100) / 100 })}>+{money(usdIncrement)}</button>}
-        <button type="button" className="button danger interrupt" disabled={(state !== 'RUNNING' && state!=='QUEUED') || pending === 'interrupt'} onClick={interrupt}><Square size={11} /> {pending === 'interrupt' || state === 'INTERRUPTING' ? 'Interrupting…' : 'Interrupt'} <Shortcut>Esc</Shortcut></button>
-      </div>
-      {!!images.length&&<div className="attachment-strip">{images.map(a=><button type="button" key={a} aria-label="Remove attachment" onClick={()=>setImages(prev=>prev.filter(id=>id!==a))}><img src={'/api/v1'+taskPath(taskId,'attachments/'+a)} alt="Pending attachment"/></button>)}</div>}
-    </form>
-    <div className="right-drawer task-inspector" inert={!right}><Inspector task={task} feed={feed} pending={!!pending} onConfig={config} onTemplate={(text) => { setDraft(text); composer.current?.focus() }} /></div>
-    {dialog === 'snapshot' && <Modal title="Create snapshot" onClose={close} error={error}><form className="dialog-form" onSubmit={(event) => {
-      event.preventDefault()
-      const tag = String(new FormData(event.currentTarget).get('tag')).trim()
-      if (!tag) return
-      void action('snapshot', async () => {
-        await write(taskPath(taskId, 'snapshots'), { tag })
-        if (mounted.current) { completeDialog('snapshot'); notify(`Saved ${tag}`) }
-      })
-    }}><label>Tag<input name="tag" placeholder="Snapshot tag" required maxLength={128} autoFocus /></label><div className="dialog-actions"><button className="button primary" disabled={!!pending}>{pending === 'snapshot' ? 'Saving…' : 'Create snapshot'}</button></div></form></Modal>}
-    {dialog === 'restore' && <Modal title="Restore snapshot" onClose={close} error={error}><SnapshotPicker snapshots={snapshots} loaded={snapshotsLoaded} error={snapshotError} pending={!!pending} restore={(snapshot) => restore(snapshot, true)} /></Modal>}
-  </>
-}
 
-const ConnectionStatus = memo(function ConnectionStatus({ feed }: { feed: Feed }) {
-  const status = useStore(feed, (state) => state.connection)
-  const error = useStore(feed, (state) => state.connectionError)
-  return <span className="connection"><span className={`status-dot ${status === 'live' ? 'ok' : 'warn'}`} />{status === 'live' ? 'Live' : status === 'reconnecting' ? 'Reconnecting…' : status === 'unauthorized' ? 'Sign-in required' : 'Connecting…'}{error && <span className="connection-error" title={error}>{error}</span>}</span>
-})
+  const handleSend = () => {
+    if (!task) return
+    const currentDraft = drafts.get(task.id) ?? ''
+    const currentImages = imageDrafts.get(task.id) ?? []
+    const text = currentDraft.trim()
+    if (!text) {
+      textareaRef.current?.focus()
+      return
+    }
+    const routeName = liveState === 'RUNNING' ? mode : 'prompt'
+    void runAction('message', async () => {
+      await write(taskPath(task.id, routeName), { text, attachment_ids: currentImages })
+      updateImages(task.id, (prev) => prev.filter((id) => !currentImages.includes(id)))
+      lastSubmitted.current = text
+      pushSentHistory(task.id, text)
+      updateDraft(task.id, (cur) => (cur === currentDraft ? '' : cur))
+      requestAnimationFrame(() => {
+        const el = textareaRef.current
+        if (el) {
+          el.style.height = '44px'
+          el.focus()
+        }
+      })
+    })
+  }
+
+  const handleInterrupt = () => {
+    if (!task || (liveState !== 'RUNNING' && liveState !== 'QUEUED')) return
+    void runAction('interrupt', async () => {
+      await write(taskPath(task.id, 'interrupt'))
+      pushToast('已发送停止指令', { tone: 'info' })
+    })
+  }
+
+  const handleAddImages = async (files: File[]) => {
+    if (!task || !files.length) return
+    setUploading(true)
+    try {
+      for (const file of files) {
+        const data = await json<{ id: string }>(taskPath(task.id, 'attachments'), { method: 'POST', body: file })
+        updateImages(task.id, (prev) => [...prev, data.id])
+      }
+    } catch (e) {
+      reportError(e)
+    } finally {
+      setUploading(false)
+    }
+  }
+
+  const handleImportSource = async (files: File[]) => {
+    if (!task || !files.length) return
+    void runAction('import', async () => {
+      for (const file of files) {
+        const form = new FormData()
+        form.append('file', file)
+        await request(taskPath(task.id, 'import?overwrite=1'), { method: 'POST', body: form })
+      }
+      pushToast(`已导入 ${files.length} 个文件到 /workspace/src`, { tone: 'ok' })
+    })
+  }
+
+  const handleRelease = () => {
+    if (!task) return
+    void runAction('release', async () => {
+      await write(taskPath(task.id, 'release'))
+      pushToast('已释放该会话的算力资源', { tone: 'ok' })
+    })
+  }
+
+  // 对话主舞台全区域拖拽上传（图片作为视觉附件，其他文件导入 /workspace/src）
+  const currentModel = useMemo(() => models.find((m) => m.id === task?.model_id), [models, task?.model_id])
+  const visionSupported = !!currentModel?.supports_vision && task?.engine === 'pi'
+
+  const handleStageDragEnter = (e: DragEvent<HTMLElement>) => {
+    if (!task || !e.dataTransfer.types.includes('Files')) return
+    e.preventDefault()
+    stageDragDepth.current += 1
+    if (!stageDragOver) setStageDragOver(true)
+  }
+
+  const handleStageDragOver = (e: DragEvent<HTMLElement>) => {
+    if (!task || !e.dataTransfer.types.includes('Files')) return
+    e.preventDefault()
+  }
+
+  const handleStageDragLeave = (e: DragEvent<HTMLElement>) => {
+    if (!task || !e.dataTransfer.types.includes('Files')) return
+    e.preventDefault()
+    stageDragDepth.current = Math.max(0, stageDragDepth.current - 1)
+    if (stageDragDepth.current === 0) setStageDragOver(false)
+  }
+
+  const handleStageDrop = (e: DragEvent<HTMLElement>) => {
+    if (!task) return
+    e.preventDefault()
+    stageDragDepth.current = 0
+    setStageDragOver(false)
+    const dropped = Array.from(e.dataTransfer.files)
+    if (!dropped.length) return
+    const imageFiles = dropped.filter((f) => f.type.startsWith('image/'))
+    const sourceFiles = dropped.filter((f) => !f.type.startsWith('image/'))
+    if (imageFiles.length > 0) {
+      if (!visionSupported) {
+        pushToast(
+          task.engine !== 'pi' ? '仅 Pi 引擎支持图片附件' : '当前所选模型不支持视觉图片输入',
+          { tone: 'warn' },
+        )
+      } else {
+        void handleAddImages(imageFiles)
+      }
+    }
+    if (sourceFiles.length > 0) {
+      void handleImportSource(sourceFiles)
+    }
+  }
+
+  const railButtons: { id: DrawerPanel; label: string; icon: typeof FolderTree }[] = [
+    { id: 'files', label: PANEL_LABELS.files, icon: FolderTree },
+    { id: 'terminal', label: '终端与串口', icon: TerminalIcon },
+    { id: 'timeline', label: PANEL_LABELS.timeline, icon: GitBranch },
+    { id: 'inspector', label: '监控与配置', icon: Activity },
+  ]
+
+  const board = task ? index.boards[task.id] : undefined
+
+  return (
+    <div className="sbox-shell">
+      {/* 顶栏 (42px) */}
+      <header className="sbox-topbar">
+        <div className="flex min-w-0 items-center gap-2">
+          <Tooltip content={leftOpen ? '收起会话栏 (Ctrl+B)' : '展开会话栏 (Ctrl+B)'} placement="bottom">
+            <button
+              type="button"
+              className="sbox-icon-btn"
+              aria-label="切换左侧会话栏"
+              aria-pressed={leftOpen}
+              onClick={() => setLeftOpen((v) => !v)}
+            >
+              <PanelLeft size={16} />
+            </button>
+          </Tooltip>
+
+          <div className="flex min-w-0 items-center gap-1.5 text-[13px]">
+            <span className="font-semibold tracking-tight text-[var(--text-secondary)]">SBOX</span>
+            <span className="text-[var(--text-muted)]">/</span>
+
+            {task ? (
+              renaming && !isMasterTask(task) ? (
+                <input
+                  autoFocus
+                  aria-label="重命名会话"
+                  value={renameValue}
+                  onChange={(e) => setRenameValue(e.target.value)}
+                  onBlur={() => void handleRenameSubmit()}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                    if (e.key === 'Enter') void handleRenameSubmit()
+                    if (e.key === 'Escape') setRenaming(false)
+                  }}
+                  maxLength={120}
+                  className="sbox-input !h-6.5 !w-52 !px-2 !text-[13px]"
+                />
+              ) : isMasterTask(task) ? (
+                <span className="truncate font-semibold text-[var(--text-primary)]">漏洞复现总控</span>
+              ) : (
+                <Tooltip content="点击重命名会话" placement="bottom">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRenameValue(task.name)
+                      setRenaming(true)
+                    }}
+                    className="group inline-flex min-w-0 items-center gap-1.5 rounded-[6px] px-1.5 py-0.5 font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-surface-2)]"
+                  >
+                    <span className="max-w-[260px] truncate">{task.name}</span>
+                    <Pencil size={11} className="shrink-0 text-[var(--text-muted)] opacity-0 group-hover:opacity-100" />
+                  </button>
+                </Tooltip>
+              )
+            ) : (
+              <span className="text-[var(--text-secondary)]">工作台</span>
+            )}
+
+            {task && (
+              <Badge
+                tone={taskBadgeTone(liveState)}
+                dot
+                pulse={liveState === 'RUNNING'}
+                size="xs"
+                className="ml-1"
+              >
+                {taskStateLabel(liveState)}
+              </Badge>
+            )}
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            className="sbox-btn !h-7 !px-2.5 !text-[12px]"
+            onClick={() => setDialog('commands')}
+          >
+            <Command size={13} />
+            <span className="hidden sm:inline">命令面板</span>
+            <kbd className="sbox-kbd">Ctrl+K</kbd>
+          </button>
+
+          <Tooltip content={checkpointReason || '创建快照检查点'} placement="bottom">
+            <button
+              type="button"
+              className="sbox-btn !h-7 !px-2.5 !text-[12px]"
+              disabled={!!checkpointReason}
+              onClick={() => setDialog('snapshot')}
+            >
+              <Camera size={13} />
+              <span className="hidden sm:inline">快照</span>
+            </button>
+          </Tooltip>
+
+          <Tooltip content={theme === 'dark' ? '切换浅色主题' : '切换深色主题'} placement="bottom">
+            <button
+              type="button"
+              className="sbox-icon-btn"
+              aria-label="切换主题"
+              onClick={toggleTheme}
+            >
+              {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
+            </button>
+          </Tooltip>
+
+          <Tooltip content="退出登录" placement="bottom">
+            <button
+              type="button"
+              className="sbox-icon-btn"
+              aria-label="退出登录"
+              onClick={() => void write('/logout').then(onLogin, reportError)}
+            >
+              <LogOut size={15} />
+            </button>
+          </Tooltip>
+        </div>
+      </header>
+
+      {/* 主体四区：左栏 + 中央对话舞台 + 右侧可调宽抽屉 + 44px 图标轨 */}
+      <div className="sbox-body">
+        {leftOpen && (
+          <Sidebar
+            tasks={tasks}
+            task={task}
+            unread={index.unread}
+            boards={index.boards}
+            onTask={changeTask}
+            onCreate={() => {
+              setCreateError('')
+              setDialog('create')
+            }}
+            onDelete={(item) => setDeleteTarget(item)}
+            onOpenSettings={(tab) => {
+              setSettingsTab(tab)
+              setSettingsOpen(true)
+            }}
+          />
+        )}
+
+        {/* 中央对话主舞台（永远常驻，支持全区域文件拖放上传） */}
+        <main
+          className="sbox-stage"
+          onDragEnter={handleStageDragEnter}
+          onDragOver={handleStageDragOver}
+          onDragLeave={handleStageDragLeave}
+          onDrop={handleStageDrop}
+        >
+          {stageDragOver && task && (
+            <div className="sbox-stage-dropzone">
+              <div className="flex flex-col items-center gap-2 rounded-[10px] border border-[var(--border-default)] bg-[var(--bg-elevated)] px-6 py-4 text-center shadow-lg">
+                <Upload size={20} className="text-[var(--accent-indigo)]" />
+                <div className="text-[13.5px] font-semibold text-[var(--text-primary)]">松开以上传文件</div>
+                <div className="text-[12px] text-[var(--text-secondary)]">
+                  图片将附加到当前消息，源码与压缩包将导入 <code className="numeric">/workspace/src</code>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {task ? (
+            <>
+              {board && <BoardBanner board={board} />}
+              <Session
+                key={task.id}
+                feed={feed}
+                task={task.id}
+                taskName={isMasterTask(task) ? '漏洞复现总控' : task.name}
+                isMaster={isMasterTask(task)}
+                onQuickPrompt={(text) => {
+                  updateDraft(task.id, text)
+                  textareaRef.current?.focus()
+                }}
+              />
+              <Composer
+                task={task}
+                feed={feed}
+                models={models}
+                usdBudgets={usdBudgets}
+                draft={drafts.get(task.id) ?? ''}
+                images={imageDrafts.get(task.id) ?? []}
+                sentHistory={sentHistories.get(task.id) ?? []}
+                mode={mode}
+                pending={pending}
+                uploading={uploading}
+                textareaRef={textareaRef}
+                onDraftChange={(val) => updateDraft(task.id, val)}
+                onModeChange={setMode}
+                onSend={handleSend}
+                onInterrupt={handleInterrupt}
+                onAddImages={handleAddImages}
+                onRemoveImage={(attId) => updateImages(task.id, (prev) => prev.filter((id) => id !== attId))}
+                onImportSource={handleImportSource}
+                onOpenNodeTerminal={openNodeTerminal}
+                onConfig={handleConfig}
+              />
+            </>
+          ) : (
+            <div className="flex flex-1 flex-col items-center justify-center gap-2.5 p-6 text-center">
+              <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">
+                {route.task ? '未找到指定会话' : '暂无活动会话'}
+              </h2>
+              <p className="text-[12.5px] text-[var(--text-secondary)]">
+                {route.task ? '该会话可能已被删除，请选择其他会话或新建一个。' : '创建一个隔离沙箱会话以开始工作。'}
+              </p>
+              <button
+                type="button"
+                className="sbox-btn sbox-btn-primary mt-1"
+                onClick={() => {
+                  setCreateError('')
+                  setDialog('create')
+                }}
+              >
+                <Plus size={14} />
+                <span>新建会话</span>
+              </button>
+            </div>
+          )}
+        </main>
+
+        {/* 右侧可折叠、可拖拽调宽抽屉 */}
+        {activePanel && (
+          <section
+            className="sbox-drawer"
+            style={{ width: `${drawerWidth}px` }}
+            aria-label={PANEL_LABELS[activePanel]}
+          >
+            <div
+              className={`sbox-drawer-resizer ${draggingDrawer ? 'dragging' : ''}`}
+              onMouseDown={startDrawerResize}
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="拖拽调整右侧面板宽度"
+            />
+            <div className="flex h-10 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-3.5 select-none">
+              <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                {activePanel === 'terminal'
+                  ? '终端与串口'
+                  : activePanel === 'inspector'
+                    ? '监控与配置'
+                    : PANEL_LABELS[activePanel]}
+              </span>
+              <Tooltip content="收起面板" placement="left">
+                <button
+                  type="button"
+                  className="sbox-icon-btn !h-6.5 !w-6.5"
+                  aria-label="收起右侧面板"
+                  onClick={() => setPanel(null)}
+                >
+                  <X size={14} />
+                </button>
+              </Tooltip>
+            </div>
+
+            <div className="min-h-0 flex-1 overflow-hidden">
+              {activePanel === 'files' &&
+                (task ? (
+                  <Files
+                    task={task.id}
+                    version={filesVersion}
+                    deliverablesVersion={deliverablesVersion}
+                    reportsVersion={reportsVersion}
+                  />
+                ) : (
+                  <div className="p-6 text-center text-[12.5px] text-[var(--text-muted)]">请先选择会话</div>
+                ))}
+
+              {activePanel === 'terminal' &&
+                (task ? (
+                  <Suspense
+                    fallback={
+                      <div className="flex h-full items-center justify-center text-[12.5px] text-[var(--text-muted)]">
+                        正在加载终端组件…
+                      </div>
+                    }
+                  >
+                    <Terminal task={task.id} nodes={task.nodes} node={selectedNode} onSelect={selectNode} />
+                  </Suspense>
+                ) : (
+                  <div className="p-6 text-center text-[12.5px] text-[var(--text-muted)]">请先选择会话</div>
+                ))}
+
+              {activePanel === 'timeline' &&
+                (task ? (
+                  <Timeline
+                    taskId={task.id}
+                    visible
+                    snapshots={snapshots}
+                    loaded={snapshotsLoaded}
+                    feed={feed}
+                    error={snapshotError || checkpointError}
+                    pending={
+                      !!pending ||
+                      !!checkpointReason ||
+                      liveState === 'RUNNING' ||
+                      liveState === 'INTERRUPTING' ||
+                      liveState === 'PAUSED'
+                    }
+                    head={task.snapshot_id}
+                    linkedSnapshot={route.snapshot}
+                    restore={(snapshot) => setRestoreTarget({ snapshot, fromPicker: false })}
+                    navigate={navigate}
+                  />
+                ) : (
+                  <div className="p-6 text-center text-[12.5px] text-[var(--text-muted)]">请先选择会话</div>
+                ))}
+
+              {activePanel === 'inspector' && (
+                <Inspector
+                  task={task}
+                  feed={feed}
+                  meshIPs={index.mesh_ips}
+                  pending={!!pending}
+                  checkpointReason={checkpointReason}
+                  onConfig={handleConfig}
+                  onOpenTerminal={openNodeTerminal}
+                  onRelease={handleRelease}
+                  onOpenSnapshot={() => setDialog('snapshot')}
+                  onOpenRestore={() => setDialog('restore')}
+                />
+              )}
+            </div>
+          </section>
+        )}
+
+        {/* 最右侧 44px 竖排图标轨 */}
+        <aside className="sbox-rail" aria-label="右侧工具栏">
+          {railButtons.map((item) => {
+            const Icon = item.icon
+            const active = activePanel === item.id
+            return (
+              <Tooltip key={item.id} content={item.label} placement="left">
+                <button
+                  type="button"
+                  aria-label={item.label}
+                  aria-pressed={active}
+                  onClick={() => togglePanel(item.id)}
+                  className={`sbox-rail-btn ${active ? 'active' : ''}`}
+                >
+                  <Icon size={16} />
+                </button>
+              </Tooltip>
+            )
+          })}
+        </aside>
+      </div>
+
+      {/* 宽版设置中心 (780px) */}
+      <SettingsModal
+        open={settingsOpen}
+        initialTab={settingsTab}
+        models={models}
+        refresh={refreshModels}
+        onClose={() => setSettingsOpen(false)}
+      />
+
+      {/* 新建会话弹窗 */}
+      <NewTaskModal
+        open={dialog === 'create'}
+        kernelProfiles={index.kernel_profiles}
+        pending={pendingCreate}
+        error={createError}
+        onClose={() => setDialog(null)}
+        onCreate={(options) => {
+          if (pendingCreate) return
+          setPendingCreate(true)
+          setCreateError('')
+          void onCreate(options)
+            .then(() => setDialog(null))
+            .catch((e) => {
+              const msg = errorMessage(e)
+              setCreateError(msg)
+              reportError(e)
+            })
+            .finally(() => setPendingCreate(false))
+        }}
+      />
+
+      {/* 创建快照弹窗 */}
+      <Modal
+        open={dialog === 'snapshot' && !!task}
+        onClose={() => setDialog(null)}
+        size="sm"
+        title="创建快照检查点"
+        description="保存当前 L2 沙箱工作区与 Pi 会话状态"
+      >
+        <form
+          className="flex flex-col gap-3"
+          onSubmit={(e) => {
+            e.preventDefault()
+            if (!task) return
+            const tag = String(new FormData(e.currentTarget).get('tag') ?? '').trim()
+            if (!tag) return
+            void runAction('snapshot', async () => {
+              await write(taskPath(task.id, 'snapshots'), { tag })
+              setDialog(null)
+              pushToast(`已创建快照「${tag}」`, { tone: 'ok' })
+            })
+          }}
+        >
+          <label className="flex flex-col gap-1 text-[12px] text-[var(--text-secondary)]">
+            <span>快照标签</span>
+            <input
+              name="tag"
+              className="sbox-input"
+              placeholder="例如：环境搭建完成"
+              maxLength={128}
+              required
+              autoFocus
+            />
+          </label>
+          <div className="flex justify-end gap-2">
+            <button type="button" className="sbox-btn" onClick={() => setDialog(null)}>
+              取消
+            </button>
+            <button type="submit" className="sbox-btn sbox-btn-primary" disabled={!!pending}>
+              {pending === 'snapshot' ? '保存中…' : '创建快照'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* 恢复快照选择弹窗 */}
+      <Modal
+        open={dialog === 'restore' && !!task}
+        onClose={() => setDialog(null)}
+        size="md"
+        title="选择要恢复的快照"
+      >
+        <SnapshotPicker
+          snapshots={snapshots}
+          loaded={snapshotsLoaded}
+          error={snapshotError}
+          pending={!!pending}
+          restore={(snapshot) => setRestoreTarget({ snapshot, fromPicker: true })}
+        />
+      </Modal>
+
+      {/* 命令面板 (Ctrl+K) */}
+      <Modal open={dialog === 'commands'} onClose={() => setDialog(null)} size="md" title="命令面板">
+        <AppCommands
+          commands={[
+            {
+              name: '新建复现会话',
+              key: 'Ctrl+N',
+              run: () => {
+                setCreateError('')
+                setDialog('create')
+              },
+            },
+            {
+              name: leftOpen ? '收起左侧会话栏' : '展开左侧会话栏',
+              key: 'Ctrl+B',
+              run: () => {
+                setLeftOpen((v) => !v)
+                setDialog(null)
+              },
+            },
+            ...railButtons.map((btn) => ({
+              name: `切换右侧面板：${btn.label}`,
+              run: () => {
+                togglePanel(btn.id)
+                setDialog(null)
+              },
+            })),
+            {
+              name: '创建快照检查点',
+              disabled: !!checkpointReason,
+              run: () => setDialog('snapshot'),
+            },
+            {
+              name: '从快照恢复会话',
+              disabled: !!checkpointReason,
+              run: () => setDialog('restore'),
+            },
+            {
+              name: '打开模型配置',
+              run: () => {
+                setSettingsTab('models')
+                setSettingsOpen(true)
+                setDialog(null)
+              },
+            },
+            {
+              name: '打开提示词模板',
+              run: () => {
+                setSettingsTab('templates')
+                setSettingsOpen(true)
+                setDialog(null)
+              },
+            },
+            {
+              name: '打开系统设置',
+              run: () => {
+                setSettingsTab('system')
+                setSettingsOpen(true)
+                setDialog(null)
+              },
+            },
+            {
+              name: theme === 'dark' ? '切换为浅色主题' : '切换为深色主题',
+              run: () => {
+                toggleTheme()
+                setDialog(null)
+              },
+            },
+          ]}
+        />
+      </Modal>
+
+      {/* 删除会话二次确认弹窗 */}
+      <ConfirmModal
+        open={!!deleteTarget}
+        danger
+        title="永久删除会话"
+        description={`确定删除会话「${deleteTarget?.name ?? ''}」及其全部工作区文件、快照与交付产物吗？此操作无法恢复。`}
+        confirmLabel="确认删除"
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={async () => {
+          if (!deleteTarget) return
+          const target = deleteTarget
+          try {
+            await request(taskPath(target.id), { method: 'DELETE' })
+            remove(target.id)
+            if (task?.id === target.id) {
+              const master = tasks.find((t) => isMasterTask(t))
+              changeTask(master?.id ?? 'master')
+            }
+            pushToast(`已删除会话「${target.name}」`, { tone: 'ok' })
+          } catch (e) {
+            reportError(e)
+          } finally {
+            setDeleteTarget(null)
+          }
+        }}
+      />
+
+      {/* 恢复快照二次确认弹窗 */}
+      <ConfirmModal
+        open={!!restoreTarget && !!task}
+        danger
+        title="恢复快照检查点"
+        description={`确定将当前工作区、会话历史与节点内存恢复到快照「${restoreTarget?.snapshot.tag ?? ''}」吗？当前未保存的变更将被覆盖。`}
+        confirmLabel="确认恢复"
+        onCancel={() => setRestoreTarget(null)}
+        onConfirm={async () => {
+          if (!restoreTarget || !task) return
+          const { snapshot, fromPicker } = restoreTarget
+          setRestoreTarget(null)
+          await runAction('restore', async () => {
+            await write(taskPath(task.id, `snapshots/${encodeURIComponent(snapshot.id)}/restore`))
+            if (fromPicker) setDialog(null)
+            pushToast(`已恢复到快照「${snapshot.tag}」`, { tone: 'ok' })
+          })
+        }}
+      />
+    </div>
+  )
+}

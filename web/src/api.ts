@@ -13,7 +13,7 @@ export type Task = TaskConfig & {
   id: string
   model_id?: string
   thinking_level?: string
-  role?: 'master'|'worker'
+  role?: 'master' | 'worker'
   state: 'QUEUED' | 'IDLE' | 'RUNNING' | 'INTERRUPTING' | 'PAUSED' | 'FAILED'
   snapshot_id?: string
   spent_usd?: number
@@ -64,9 +64,13 @@ export async function request(path: string, options: RequestInit = {}): Promise<
   if (response.ok) return response
   let message = response.statusText || `HTTP ${response.status}`
   if (response.headers.get('content-type')?.includes('application/json')) {
-    const payload: unknown = await response.json()
-    if (payload && typeof payload === 'object' && 'error' in payload && typeof payload.error === 'string') {
-      message = payload.error
+    try {
+      const payload: unknown = await response.json()
+      if (payload && typeof payload === 'object' && 'error' in payload && typeof payload.error === 'string') {
+        message = payload.error
+      }
+    } catch {
+      // 忽略截断或非法的错误响应体，回退到 HTTP 状态描述
     }
   }
   throw new ApiError(response.status, message)
@@ -98,4 +102,47 @@ export function clock(at?: string) {
   if (!at) return '—'
   const date = new Date(at)
   return Number.isNaN(date.getTime()) ? '—' : eventTime.format(date)
+}
+
+/**
+ * 格式化 Token 数量：12400 → "12.4K"，1000000 → "1M"，0 → "0"。
+ */
+export function formatTokens(n?: number | null): string {
+  if (n == null || !Number.isFinite(n)) return '0'
+  const abs = Math.abs(n)
+  const sign = n < 0 ? '-' : ''
+  const strip = (val: number, decimals: number) => Number(val.toFixed(decimals)).toString()
+  if (abs >= 1_000_000_000) return `${sign}${strip(abs / 1_000_000_000, abs >= 100_000_000_000 ? 0 : 1)}B`
+  if (abs >= 1_000_000) return `${sign}${strip(abs / 1_000_000, abs >= 100_000_000 ? 0 : 1)}M`
+  if (abs >= 1_000) return `${sign}${strip(abs / 1_000, abs >= 100_000 ? 0 : 1)}K`
+  return `${sign}${Math.round(abs)}`
+}
+
+/**
+ * 将底层纳美元/token（nUSD / token）转为人类可读的 USD / 1M tokens 字符串。
+ * `< 0` 或非有限值返回空字符串 `""`。
+ */
+export function nUsdToPerMillion(nusd: number): string {
+  if (!Number.isFinite(nusd) || nusd < 0) return ''
+  const perMillion = nusd / 1000
+  return Number(perMillion.toFixed(4)).toString()
+}
+
+/**
+ * 将 USD / 1M tokens 输入字符串转为底层纳美元/token（nUSD / token）。
+ * 空串返回 `-1`，否则 `Math.round(Number(v) * 1000)`。
+ */
+export function perMillionToNUsd(usdPerMillion: string): number {
+  const trimmed = usdPerMillion.trim()
+  if (!trimmed) return -1
+  const parsed = Number(trimmed)
+  if (!Number.isFinite(parsed) || parsed < 0) return -1
+  return Math.round(parsed * 1000)
+}
+
+/**
+ * 判断任务是否为主控（Master）任务。
+ */
+export function isMasterTask(task?: Pick<Task, 'id' | 'role'>): boolean {
+  return task?.id === 'master' || task?.role === 'master'
 }

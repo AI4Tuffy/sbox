@@ -143,7 +143,7 @@ func (c *Core) schedule() {
 					next = due
 				}
 			}
-		} else if hot && !busy && t.State == "IDLE" {
+		} else if cfg.MasterIdle > 0 && hot && !busy && t.State == "IDLE" {
 			if idleSince.IsZero() {
 				idleSince = now
 			}
@@ -241,7 +241,7 @@ func (c *Core) settings(w http.ResponseWriter, r *http.Request) {
 		fail(w, e)
 		return
 	}
-	if in.Max != nil && (*in.Max < 1 || *in.Max > 256) || in.Idle != nil && (*in.Idle < 1 || *in.Idle > 86400) {
+	if in.Max != nil && (*in.Max < 1 || *in.Max > 256) || in.Idle != nil && (*in.Idle < 0 || *in.Idle > 86400) {
 		fail(w, invalid("invalid concurrency or idle timeout"))
 		return
 	}

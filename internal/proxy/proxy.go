@@ -193,13 +193,14 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := c.Tariff
+	task, err := h.Store.Get(h.Task)
+	if err != nil {
+		reject(w, 503, "accounting unavailable")
+		return
+	}
+	unlimited := task.UnlimitedBudget()
 	if p.Unpriced() {
-		task, err := h.Store.Get(h.Task)
-		if err != nil {
-			reject(w, 503, "accounting unavailable")
-			return
-		}
-		if task.Budget > 0 {
+		if !task.IsMaster() && task.Budget > 0 {
 			reject(w, 409, "USD budget requires a priced model")
 			return
 		}
@@ -211,7 +212,11 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	held := state.Usage{Tokens: input + maxOutput, NUSD: input*max(p.Cached, p.CacheWrite, p.Input) + maxOutput*p.Output}
-	pause := sync.OnceFunc(h.Pause)
+	pause := sync.OnceFunc(func() {
+		if h.Pause != nil {
+			h.Pause()
+		}
+	})
 	if e = h.Store.Reserve(h.Task, held); e != nil {
 		if errors.Is(e, state.ErrBudget) {
 			pause()
@@ -226,7 +231,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// On ambiguous upstream disconnect, the reserved charge remains conservative.
 	actual := held
 	basis := "no_complete_receipt"
-	var reported, booked state.Usage
+	var reported, booked, released state.Usage
 	// Leave an unresolved reservation intact for startup reconciliation. A
 	// failed ledger write cannot authorize sending a successful receipt.
 	accountingUnavailable := errors.New("accounting unavailable")
@@ -241,8 +246,16 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if ledgerFailed {
 			return accountingUnavailable
 		}
-		if held != booked || actual != booked || basis != "" {
-			if err := h.Store.FinishCharge(h.Task, held.Sub(booked), actual.Sub(booked), basis, reported); err != nil {
+		if held != released || actual != booked || basis != "" {
+			remHeld := held.Sub(released)
+			remActual := actual.Sub(booked)
+			if remActual.Tokens < 0 {
+				remActual.Tokens = 0
+			}
+			if remActual.NUSD < 0 {
+				remActual.NUSD = 0
+			}
+			if err := h.Store.FinishCharge(h.Task, remHeld, remActual, basis, reported); err != nil {
 				return ledgerFault(err)
 			}
 		}
@@ -322,7 +335,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	m := meter{messages: r.URL.Path == "/v1/messages", responses: r.URL.Path == "/v1/responses"}
 	receipt := func() (state.Usage, bool) {
 		usage := state.Usage{Tokens: m.tokens, NUSD: m.cost}
-		if usage.Tokens > held.Tokens || usage.NUSD > held.NUSD {
+		if !unlimited && (usage.Tokens > held.Tokens || usage.NUSD > held.NUSD) {
 			reported, basis = usage, "receipt_above_reservation"
 			pause()
 			return usage, false
@@ -347,11 +360,18 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return state.ErrBudget
 			}
 			if delta := usage.Sub(booked); delta != (state.Usage{}) {
-				if err := h.Store.FinishCharge(h.Task, delta, delta, "", state.Usage{}); err != nil {
+				rem := held.Sub(released)
+				release := state.Usage{
+					Tokens: min(max(delta.Tokens, 0), rem.Tokens),
+					NUSD:   min(max(delta.NUSD, 0), rem.NUSD),
+				}
+				if err := h.Store.FinishCharge(h.Task, release, delta, "", state.Usage{}); err != nil {
 					return ledgerFault(err)
 				}
 				booked = usage
-				if booked.Tokens == held.Tokens || (held.NUSD > 0 && booked.NUSD == held.NUSD) {
+				released.Tokens += release.Tokens
+				released.NUSD += release.NUSD
+				if !unlimited && (booked.Tokens == held.Tokens || (held.NUSD > 0 && booked.NUSD == held.NUSD)) {
 					balance, err := h.Store.Get(h.Task)
 					if err != nil {
 						return ledgerFault(err)

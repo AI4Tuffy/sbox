@@ -12,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -41,7 +42,7 @@ func fail(w http.ResponseWriter, e error) {
 		status = 429
 	case errors.Is(e, errInvalid):
 		status = 400
-	case errors.Is(e, errConflict):
+	case errors.Is(e, errConflict), errors.Is(e, fs.ErrExist):
 		status = 409
 	case errors.Is(e, rt.ErrUnavailable):
 		status = 503
@@ -132,8 +133,10 @@ func (c *Core) HTTP(assets fs.FS) http.Handler {
 		capabilities := c.Runtime.Capabilities()
 		capabilities["usd_budget"] = usdBudgets()
 		capabilities["model"] = c.Proxy.Tariff.Model
+		capabilities["master_model"] = c.Proxy.Tariff.Model
 		if c.Registry != nil {
 			capabilities["model"] = c.Registry.Table().Default(false)
+			capabilities["master_model"] = c.Registry.Table().Default(true)
 		}
 		jsonOut(w, 200, capabilities)
 	})
@@ -410,13 +413,46 @@ func (c *Core) task(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	case "GET events", "GET stream":
+		if rest == "stream" {
+			after, err := integer(r, "since_seq", 0, 0, 1<<62)
+			if err != nil {
+				fail(w, err)
+				return
+			}
+			c.stream(w, r, id, after)
+			return
+		}
+		q := r.URL.Query()
+		if q.Get("tail") == "1" || q.Get("before_seq") != "" {
+			before, err := integer(r, "before_seq", 0, 0, 1<<62)
+			if err != nil {
+				fail(w, err)
+				return
+			}
+			limit, err := integer(r, "limit", 200, 1, 512)
+			if err != nil {
+				fail(w, err)
+				return
+			}
+			events, more, err := c.Store.EventPageBefore(id, before, int(limit))
+			if err != nil {
+				fail(w, err)
+				return
+			}
+			w.Header().Set("X-Sbox-Has-More", strconv.FormatBool(more))
+			oldest, latest := int64(0), int64(0)
+			if len(events) > 0 {
+				oldest = events[0].Seq
+				latest = events[len(events)-1].Seq
+			}
+			w.Header().Set("X-Sbox-Oldest-Seq", strconv.FormatInt(oldest, 10))
+			w.Header().Set("X-Sbox-Latest-Seq", strconv.FormatInt(latest, 10))
+			jsonOut(w, 200, events)
+			return
+		}
 		after, err := integer(r, "since_seq", 0, 0, 1<<62)
 		if err != nil {
 			fail(w, err)
-			return
-		}
-		if rest == "stream" {
-			c.stream(w, r, id, after)
 			return
 		}
 		events, more, err := c.Store.EventPage(id, after)
@@ -503,14 +539,43 @@ func (c *Core) read(w http.ResponseWriter, r *http.Request, id, name string) err
 	if !fs.ValidPath(name) || name == "." {
 		return invalid("invalid artifact path")
 	}
-	return c.readRange(w, r, id, func(workspace string) (*os.File, error) {
+	open := func(workspace string) (*os.File, error) {
 		root, err := os.OpenRoot(workspace)
 		if err != nil {
 			return nil, err
 		}
 		defer root.Close()
 		return root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	})
+	}
+	if r.URL.Query().Get("download") == "1" {
+		workspace := c.workspace(id)
+		unlock, e := c.readWorkspace(id, workspace)
+		if e != nil {
+			return e
+		}
+		f, e := open(workspace)
+		unlock()
+		if e != nil {
+			if errors.Is(e, errInvalid) {
+				return e
+			}
+			return fmt.Errorf("%w: unavailable file", fs.ErrNotExist)
+		}
+		defer f.Close()
+		st, e := f.Stat()
+		if e != nil {
+			return e
+		}
+		if !st.Mode().IsRegular() {
+			return invalid("artifact must be a regular file")
+		}
+		base := filepath.Base(name)
+		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": base}))
+		w.Header().Set("Content-Type", "application/octet-stream")
+		http.ServeContent(w, r, base, st.ModTime(), f)
+		return nil
+	}
+	return c.readRange(w, r, id, open)
 }
 
 func (c *Core) readRange(w http.ResponseWriter, r *http.Request, id string, open func(string) (*os.File, error)) error {
@@ -562,6 +627,7 @@ func (c *Core) readRange(w http.ResponseWriter, r *http.Request, id string, open
 }
 func (c *Core) patch(w http.ResponseWriter, r *http.Request, t state.Task) (result error) {
 	var in struct {
+		Name            *string `json:"name"`
 		ModelID         *string `json:"model_id"`
 		ThinkingLevel   *string `json:"thinking_level"`
 		Resume          bool    `json:"resume"`
@@ -579,6 +645,13 @@ func (c *Core) patch(w http.ResponseWriter, r *http.Request, t state.Task) (resu
 	if e != nil {
 		return e
 	}
+	name := t.Name
+	if in.Name != nil {
+		name = strings.TrimSpace(*in.Name)
+		if name == "" || len(name) > 120 {
+			return invalid("task name must be 1 to 120 characters")
+		}
+	}
 	engine, network := t.Engine, t.Network
 	if in.Engine != nil {
 		engine = *in.Engine
@@ -589,7 +662,12 @@ func (c *Core) patch(w http.ResponseWriter, r *http.Request, t state.Task) (resu
 	if !validConfig(engine, network) {
 		return invalid("unknown engine or network policy")
 	}
-	if in.TokenLimit != nil && (*in.TokenLimit < 1 || *in.TokenLimit > state.MaxTokenLimit || *in.TokenLimit < t.AccountedTokens()+t.HeldTokens) {
+	if t.IsMaster() {
+		if (in.TokenLimit != nil && *in.TokenLimit != 0) || (in.Budget != nil && *in.Budget != 0) {
+			return invalid("master task does not accept a non-zero token or USD budget limit")
+		}
+	}
+	if in.TokenLimit != nil && (*in.TokenLimit < 0 || *in.TokenLimit > state.MaxTokenLimit || (*in.TokenLimit > 0 && *in.TokenLimit < t.AccountedTokens()+t.HeldTokens)) {
 		return invalid("token limit below committed usage or outside range")
 	}
 	savedConfig := false
@@ -683,10 +761,10 @@ func (c *Core) patch(w http.ResponseWriter, r *http.Request, t state.Task) (resu
 	err := c.Store.Update(t.ID, "task.updated", func(v *state.Task) error {
 		replenished := false
 		if in.TokenLimit != nil {
-			if *in.TokenLimit < v.AccountedTokens()+v.HeldTokens {
+			if *in.TokenLimit > 0 && *in.TokenLimit < v.AccountedTokens()+v.HeldTokens {
 				return conflict("tokens already committed")
 			}
-			replenished = *in.TokenLimit > v.TokenLimit
+			replenished = *in.TokenLimit > v.TokenLimit || (*in.TokenLimit == 0 && v.TokenLimit > 0)
 			v.TokenLimit = *in.TokenLimit
 		}
 		if in.Budget != nil {
@@ -708,6 +786,7 @@ func (c *Core) patch(w http.ResponseWriter, r *http.Request, t state.Task) (resu
 				v.State = "IDLE"
 			}
 		}
+		v.Name = name
 		v.ModelID = candidate.ModelID
 		v.ThinkingLevel = candidate.ThinkingLevel
 		v.Engine = engine

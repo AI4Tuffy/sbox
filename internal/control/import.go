@@ -15,6 +15,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 )
@@ -138,6 +139,9 @@ func (t *importTree) extract(name string, f *os.File) error {
 	}
 }
 func (c *Core) importWorkspace(ctx context.Context, id string, fill func(*importTree) error) (map[string]any, error) {
+	return c.importWorkspaceMode(ctx, id, false, fill)
+}
+func (c *Core) importWorkspaceMode(ctx context.Context, id string, overwrite bool, fill func(*importTree) error) (map[string]any, error) {
 	b := c.box(id)
 	b.op.Lock()
 	defer b.op.Unlock()
@@ -182,14 +186,20 @@ func (c *Core) importWorkspace(ctx context.Context, id string, fill func(*import
 	if len(tops) == 0 {
 		return nil, invalid("empty import")
 	}
-	// Reject existing top-level names. Rename within the quota project without replacing concurrent creations.
+	// Rename within the quota project; reject collisions unless overwrite is explicitly requested.
 	moved := []string{}
 	for _, entry := range tops {
 		name := entry.Name()
-		e = renameExclusive(staging, name, target)
+		if overwrite {
+			e = replaceEntry(staging, name, target)
+		} else {
+			e = renameExclusive(staging, name, target)
+		}
 		if e != nil {
-			for i := len(moved) - 1; i >= 0; i-- {
-				e = errors.Join(e, renameExclusive(target, moved[i], staging))
+			if !overwrite {
+				for i := len(moved) - 1; i >= 0; i-- {
+					e = errors.Join(e, renameExclusive(target, moved[i], staging))
+				}
 			}
 			return nil, fmt.Errorf("publish import %q: %w", name, e)
 		}
@@ -203,50 +213,99 @@ func (c *Core) importWorkspace(ctx context.Context, id string, fill func(*import
 func renameExclusive(from, name, to string) error {
 	return unix.Renameat2(unix.AT_FDCWD, filepath.Join(from, name), unix.AT_FDCWD, filepath.Join(to, name), unix.RENAME_NOREPLACE)
 }
+func replaceEntry(from, name, to string) error {
+	src := filepath.Join(from, name)
+	dst := filepath.Join(to, name)
+	if err := unix.Renameat2(unix.AT_FDCWD, src, unix.AT_FDCWD, dst, unix.RENAME_NOREPLACE); err == nil {
+		return nil
+	} else if !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	if err := os.RemoveAll(dst); err != nil {
+		return err
+	}
+	return os.Rename(src, dst)
+}
 func (c *Core) uploadSource(w http.ResponseWriter, r *http.Request, id string) error {
 	r.Body = http.MaxBytesReader(w, r.Body, importLimit+(1<<20))
 	reader, e := r.MultipartReader()
 	if e != nil {
 		return invalid("expected multipart file upload")
 	}
-	part, e := reader.NextPart()
-	if e != nil {
+	dir := filepath.Dir(c.workspace(id))
+	type uploadFile struct {
+		name string
+		file *os.File
+	}
+	var uploads []uploadFile
+	defer func() {
+		for _, u := range uploads {
+			name := u.file.Name()
+			u.file.Close()
+			os.Remove(name)
+		}
+	}()
+	var total int64
+	for {
+		part, err := reader.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return invalid("invalid multipart upload")
+		}
+		_, params, err := mime.ParseMediaType(part.Header.Get("Content-Disposition"))
+		if err != nil {
+			part.Close()
+			return invalid("invalid file header")
+		}
+		name, hasFile := params["filename"]
+		if !hasFile {
+			part.Close()
+			continue
+		}
+		if !safeMember(name) || path.Base(name) != name {
+			part.Close()
+			return invalid("invalid upload filename")
+		}
+		// This private spool supports ZIP's seekable central directory and is removed after publication.
+		f, err := os.CreateTemp(dir, ".upload-")
+		if err != nil {
+			part.Close()
+			return err
+		}
+		n, err := io.Copy(f, io.LimitReader(part, importLimit-total+1))
+		part.Close()
+		if err != nil {
+			f.Close()
+			os.Remove(f.Name())
+			return err
+		}
+		total += n
+		if total > importLimit {
+			f.Close()
+			os.Remove(f.Name())
+			return invalid("upload exceeds 1 GiB")
+		}
+		if _, err = f.Seek(0, 0); err != nil {
+			f.Close()
+			os.Remove(f.Name())
+			return err
+		}
+		uploads = append(uploads, uploadFile{name: name, file: f})
+	}
+	if len(uploads) == 0 {
 		return invalid("missing upload file")
 	}
-	defer part.Close()
-	_, params, err := mime.ParseMediaType(part.Header.Get("Content-Disposition"))
-	if err != nil {
-		return invalid("invalid file header")
-	}
-	name := params["filename"]
-	if !safeMember(name) || path.Base(name) != name {
-		return invalid("invalid upload filename")
-	}
-	// This private spool supports ZIP's seekable central directory and is removed after publication.
-	dir := filepath.Dir(c.workspace(id))
-	f, e := os.CreateTemp(dir, ".upload-")
-	if e != nil {
-		return e
-	}
-	defer os.Remove(f.Name())
-	defer f.Close()
-	n, e := io.Copy(f, io.LimitReader(part, importLimit+1))
-	if e != nil {
-		return e
-	}
-	if n > importLimit {
-		return invalid("upload exceeds 1 GiB")
-	}
-	if _, e = f.Seek(0, 0); e != nil {
-		return e
-	}
-	if p, err := reader.NextPart(); err != io.EOF {
-		if p != nil {
-			p.Close()
+	overwrite := r.URL.Query().Get("overwrite") == "1"
+	v, e := c.importWorkspaceMode(r.Context(), id, overwrite, func(t *importTree) error {
+		for _, u := range uploads {
+			if err := t.extract(u.name, u.file); err != nil {
+				return err
+			}
 		}
-		return invalid("send one file per import")
-	}
-	v, e := c.importWorkspace(r.Context(), id, func(t *importTree) error { return t.extract(name, f) })
+		return nil
+	})
 	if e == nil {
 		jsonOut(w, 201, v)
 	}
@@ -287,7 +346,7 @@ func (c *Core) listFiles(w http.ResponseWriter, r *http.Request, id string) erro
 	}
 	out := []item{}
 	for _, v := range items {
-		if v.Type()&os.ModeSymlink != 0 || strings.HasPrefix(v.Name(), ".import-") {
+		if v.Type()&os.ModeSymlink != 0 || strings.HasPrefix(v.Name(), ".import-") || v.Name() == ".sbox" {
 			continue
 		}
 		st, e := v.Info()
@@ -298,6 +357,15 @@ func (c *Core) listFiles(w http.ResponseWriter, r *http.Request, id string) erro
 			out = append(out, item{v.Name(), st.IsDir(), st.Size()})
 		}
 	}
+	slices.SortFunc(out, func(a, b item) int {
+		if a.Directory != b.Directory {
+			if a.Directory {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
 	jsonOut(w, 200, out)
 	return nil
 }

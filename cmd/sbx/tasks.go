@@ -31,7 +31,7 @@ func taskArgs(args []string) (method, path string, body []byte, err error) {
 		network := f.String("network", "offline", "")
 		model := f.String("model", "", "")
 		thinking := f.String("thinking", "", "")
-		tokens := f.Int64("token-limit", 0, "")
+		tokens := f.Int64("token-limit", -1, "")
 		budget := f.Float64("budget-usd", 0, "")
 		ro := f.Bool("source-ro", false, "")
 		profiles := map[string]string{}
@@ -51,7 +51,7 @@ func taskArgs(args []string) (method, path string, body []byte, err error) {
 			return
 		}
 		data := map[string]any{"name": *name, "network": *network, "model_id": *model, "thinking_level": *thinking}
-		if *tokens != 0 {
+		if *tokens >= 0 {
 			data["token_limit"] = *tokens
 		}
 		if *budget != 0 {

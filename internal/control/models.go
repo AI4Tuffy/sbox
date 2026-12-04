@@ -81,6 +81,8 @@ func (c *Core) changeModel(w http.ResponseWriter, r *http.Request) {
 		}
 		delete(payload, "api_key")
 	}
+	delete(payload, "has_key")
+	delete(payload, "key_hint")
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		fail(w, err)

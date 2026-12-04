@@ -1,19 +1,217 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-[[ $EUID == 0 ]] || { printf 'SBOX host preparation requires root\n' >&2; exit 1; }
-[[ $# = 2 ]] || { printf 'Usage: %s BIN_DIR DATA_DIR\n' "$0" >&2; exit 2; }
 repo_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+
+usage() {
+    cat >&2 <<EOF
+Usage:
+  $0 --check
+  $0 BIN_DIR DATA_DIR
+EOF
+    exit 2
+}
+
+check_cmd() {
+    local bin=$1
+    if command -v "$bin" >/dev/null 2>&1; then
+        command -v "$bin"
+        return 0
+    fi
+    return 1
+}
+
+check_virtiofsd_translate() {
+    local bin=$1
+    "$bin" --help 2>&1 | grep -q -- '--translate-uid'
+}
+
+report_host_readiness() {
+    local strict_core=${1:-1}
+    local crun_bin=${SBOX_CRUN:-crun}
+    local chv_bin=${SBOX_CLOUD_HYPERVISOR:-cloud-hypervisor}
+    local vfsd_bin=${SBOX_VIRTIOFSD:-virtiofsd}
+    local qemu_bin=${SBOX_QEMU:-qemu-system-x86_64}
+    local xfs_bin=${SBOX_XFS_QUOTA:-xfs_quota}
+    local rootfs=${SBOX_ROOTFS:-/opt/sbox/rootfs}
+    local agent_rootfs=${SBOX_AGENT_ROOTFS:-/opt/sbox/agent-rootfs}
+    local base_image=${SBOX_BASE_IMAGE:-/opt/sbox/base.erofs}
+    local l2_kernel=${SBOX_KERNEL:-/opt/sbox/l2-bzImage}
+    local l3_kernel=${SBOX_L3_KERNEL:-/opt/sbox/bzImage}
+
+    local core_missing=0
+    local l2_missing=0
+    local l3_missing=0
+    local net_missing=0
+    local path
+
+    printf '== Core & L1 / Agent Box ==\n'
+    if [[ $(stat -f -c %T /sys/fs/cgroup 2>/dev/null || true) == cgroup2fs ]]; then
+        printf '  [OK]   cgroups v2 (/sys/fs/cgroup)\n'
+    else
+        printf '  [MISS] cgroups v2 (/sys/fs/cgroup is not cgroup2fs)\n'
+        core_missing=1
+    fi
+
+    for item in \
+        "crun:$crun_bin:crun" \
+        "xfs_quota:$xfs_bin:xfsprogs" \
+        "mkfs.erofs:mkfs.erofs:erofs-utils" \
+        "unshare:unshare:util-linux" \
+        "findmnt:findmnt:util-linux" \
+        "systemctl:systemctl:systemd" \
+        "python3:python3:python3"; do
+        IFS=: read -r label bin pkg <<<"$item"
+        if path=$(check_cmd "$bin"); then
+            printf '  [OK]   %-18s -> %s\n' "$label" "$path"
+        else
+            printf '  [MISS] %-18s (install package: %s)\n' "$label" "$pkg"
+            core_missing=1
+        fi
+    done
+
+    printf '== L2 (Cloud Hypervisor + virtiofsd) ==\n'
+    if path=$(check_cmd "$chv_bin"); then
+        printf '  [OK]   %-18s -> %s\n' "cloud-hypervisor" "$path"
+    else
+        printf '  [WARN] %-18s (missing; required for L2)\n' "$chv_bin"
+        l2_missing=1
+    fi
+    if path=$(check_cmd "$vfsd_bin"); then
+        if check_virtiofsd_translate "$path"; then
+            printf '  [OK]   %-18s -> %s (--translate-uid supported)\n' "virtiofsd" "$path"
+        else
+            printf '  [WARN] %-18s -> %s (missing --translate-uid; need Rust virtiofsd >= 1.15)\n' "virtiofsd" "$path"
+            l2_missing=1
+            l3_missing=1
+        fi
+    else
+        printf '  [WARN] %-18s (missing; need Rust virtiofsd >= 1.15 for L2/L3)\n' "$vfsd_bin"
+        l2_missing=1
+        l3_missing=1
+    fi
+    if [[ -c /dev/kvm ]]; then
+        printf '  [OK]   %-18s -> /dev/kvm\n' "kvm"
+    else
+        printf '  [WARN] %-18s (/dev/kvm absent; load kvm module / enable hardware virtualization)\n' "kvm"
+        l2_missing=1
+        l3_missing=1
+    fi
+
+    printf '== L3 (QEMU + custom kernel + GDB) ==\n'
+    if path=$(check_cmd "$qemu_bin"); then
+        printf '  [OK]   %-18s -> %s\n' "qemu-system-x86_64" "$path"
+    else
+        printf '  [WARN] %-18s (missing; install package: qemu-system-x86)\n' "$qemu_bin"
+        l3_missing=1
+    fi
+    if [[ -c /dev/vhost-vsock ]]; then
+        printf '  [OK]   %-18s -> /dev/vhost-vsock\n' "vhost-vsock"
+    else
+        printf '  [WARN] %-18s (/dev/vhost-vsock absent; run: sudo modprobe vhost_vsock)\n' "vhost-vsock"
+        l3_missing=1
+    fi
+    if path=$(check_cmd gdb); then
+        printf '  [OK]   %-18s -> %s (optional, for SBOX_L3_GDB=1)\n' "gdb" "$path"
+    else
+        printf '  [INFO] %-18s (optional; install package gdb if using SBOX_L3_GDB=1)\n' "gdb"
+    fi
+
+    printf '== Task Networking (SBOX_NETWORK_ENABLED=1) ==\n'
+    for item in \
+        "ip:ip:iproute2" \
+        "bridge:bridge:iproute2" \
+        "tc:tc:iproute2" \
+        "ss:ss:iproute2" \
+        "nft:nft:nftables" \
+        "socat:socat:socat"; do
+        IFS=: read -r label bin pkg <<<"$item"
+        if path=$(check_cmd "$bin"); then
+            printf '  [OK]   %-18s -> %s\n' "$label" "$path"
+        else
+            printf '  [WARN] %-18s (install package: %s)\n' "$label" "$pkg"
+            net_missing=1
+        fi
+    done
+
+    printf '== Host Assets & L3 Profiles (informational) ==\n'
+    for item in \
+        "rootfs:$rootfs:dir" \
+        "agent-rootfs:$agent_rootfs:dir" \
+        "base-image:$base_image:file" \
+        "l2-kernel:$l2_kernel:file" \
+        "l3-kernel:$l3_kernel:file"; do
+        IFS=: read -r label asset kind <<<"$item"
+        if [[ $kind == dir && -d $asset ]]; then
+            opts=$(findmnt -n -o OPTIONS -T "$asset" 2>/dev/null || true)
+            if [[ ,$opts, == *,ro,* ]]; then
+                printf '  [OK]   %-18s -> %s (ro)\n' "$label" "$asset"
+            else
+                printf '  [INFO] %-18s -> %s (not mounted read-only yet)\n' "$label" "$asset"
+            fi
+        elif [[ $kind == file && -f $asset ]]; then
+            printf '  [OK]   %-18s -> %s\n' "$label" "$asset"
+        else
+            printf '  [INFO] %-18s -> %s (not present yet)\n' "$label" "$asset"
+        fi
+    done
+
+    while IFS='=' read -r k v; do
+        [[ $k == SBOX_L3_PROFILE_* ]] || continue
+        if [[ $v == /* && -f $v ]]; then
+            printf '  [OK]   %-18s -> %s\n' "$k" "$v"
+        else
+            printf '  [WARN] %-18s -> %s (must be an existing absolute file path)\n' "$k" "$v"
+            l3_missing=1
+        fi
+    done < <(env)
+
+    printf '== Summary ==\n'
+    printf '  L1/Core: %s | L2: %s | L3: %s | Network: %s\n' \
+        "$( ((core_missing == 0)) && echo ready || echo missing-deps )" \
+        "$( ((core_missing == 0 && l2_missing == 0)) && echo ready || echo incomplete )" \
+        "$( ((core_missing == 0 && l3_missing == 0)) && echo ready || echo incomplete )" \
+        "$( ((net_missing == 0)) && echo ready || echo incomplete )"
+
+    if (( strict_core && core_missing )); then
+        return 1
+    fi
+    return 0
+}
+
+if [[ ${1:-} == --check ]]; then
+    [[ $# == 1 ]] || usage
+    report_host_readiness 1
+    exit $?
+fi
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then
+    usage
+fi
+
+[[ $EUID == 0 ]] || { printf 'SBOX host preparation requires root\n' >&2; exit 1; }
+[[ $# == 2 ]] || usage
 bin_dir=$(realpath "$1")
 data_dir=$(realpath "$2")
+
+crun_bin=${SBOX_CRUN:-crun}
+xfs_bin=${SBOX_XFS_QUOTA:-xfs_quota}
+rootfs=${SBOX_ROOTFS:-/opt/sbox/rootfs}
+agent_rootfs=${SBOX_AGENT_ROOTFS:-/opt/sbox/agent-rootfs}
+
 [[ $(findmnt -n -o FSTYPE -T "$data_dir") == xfs ]] || { printf 'DATA_DIR must be on XFS\n' >&2; exit 1; }
 mount_opts=$(findmnt -n -o OPTIONS -T "$data_dir")
 [[ ,$mount_opts, == *,prjquota,* || ,$mount_opts, == *,pquota,* ]] || { printf 'XFS requires prjquota\n' >&2; exit 1; }
 [[ $(stat -f -c %T /sys/fs/cgroup) == cgroup2fs ]] || { printf 'Host requires cgroups v2\n' >&2; exit 1; }
-for name in crun xfs_quota systemctl; do command -v "$name" >/dev/null; done
-for name in sboxd sbx sbox-guest sbox-mcp; do [[ -x $bin_dir/$name ]]; done
-for root in /opt/sbox/rootfs /opt/sbox/agent-rootfs; do
-    opts=$(findmnt -n -o OPTIONS -T "$root")
+
+for name in "$crun_bin" "$xfs_bin" systemctl findmnt python3 unshare; do
+    command -v "$name" >/dev/null 2>&1 || { printf 'Missing required host tool: %s\n' "$name" >&2; exit 1; }
+done
+for name in sboxd sbx sbox-guest sbox-mcp; do
+    [[ -x $bin_dir/$name ]] || { printf 'Missing executable in BIN_DIR: %s/%s\n' "$bin_dir" "$name" >&2; exit 1; }
+done
+for root in "$rootfs" "$agent_rootfs"; do
+    [[ -d $root ]] || { printf 'Missing rootfs mountpoint: %s\n' "$root" >&2; exit 1; }
+    opts=$(findmnt -n -o OPTIONS -T "$root" 2>/dev/null || true)
     [[ ,$opts, == *,ro,* ]] || { printf '%s requires a dedicated read-only mount\n' "$root" >&2; exit 1; }
 done
 
@@ -90,3 +288,4 @@ for unit in sbox-control.slice sbox-targets.slice; do
     printf '+cpu +memory +pids\n' > "/sys/fs/cgroup$group/cgroup.subtree_control"
 done
 printf 'SBOX host slices prepared on CPU %s and CPUs %s\n' "$control_cpu" "$compute_cpus"
+report_host_readiness 0

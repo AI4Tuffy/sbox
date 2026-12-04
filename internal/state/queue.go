@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 )
 
 type QueuedMessage struct {
@@ -196,7 +197,20 @@ func (s *Store) BootOrchestration(model, masterModel, level, masterLevel string)
 	if _, e = tx.Exec(`UPDATE tasks SET body=json_set(body,'$.role','worker','$.model_id',COALESCE(json_extract(body,'$.model_id'),?), '$.thinking_level',COALESCE(json_extract(body,'$.thinking_level'),?)) WHERE id<>'master' AND (json_extract(body,'$.role') IS NULL OR json_extract(body,'$.role')='')`, model, level); e != nil {
 		return e
 	}
-	t := Task{ID: "master", Name: "Master", Role: "master", Engine: "pi", Network: "offline", State: "IDLE", ModelID: masterModel, ThinkingLevel: masterLevel, TokenLimit: DefaultTokenLimit, Nodes: []Node{}}
+	var settingsSQL string
+	if e = tx.QueryRow("SELECT sql FROM sqlite_master WHERE type='table' AND name='settings'").Scan(&settingsSQL); e == nil && strings.Contains(settingsSQL, "BETWEEN 1 AND 86400") {
+		if _, e = tx.Exec(`CREATE TABLE settings_new (
+ id INTEGER PRIMARY KEY CHECK(id=1), max_concurrent_tasks INTEGER NOT NULL CHECK(max_concurrent_tasks BETWEEN 1 AND 256),
+ master_idle_timeout_sec INTEGER NOT NULL CHECK(master_idle_timeout_sec BETWEEN 0 AND 86400),
+ auto_release_on_report INTEGER NOT NULL
+);
+INSERT INTO settings_new SELECT id,max_concurrent_tasks,master_idle_timeout_sec,auto_release_on_report FROM settings;
+DROP TABLE settings;
+ALTER TABLE settings_new RENAME TO settings;`); e != nil {
+			return e
+		}
+	}
+	t := Task{ID: "master", Name: "漏洞复现总控", Role: "master", Engine: "pi", Network: "offline", State: "IDLE", ModelID: masterModel, ThinkingLevel: masterLevel, TokenLimit: 0, Nodes: []Node{}}
 	b, e := json.Marshal(t)
 	if e != nil {
 		return e
@@ -213,6 +227,9 @@ func (s *Store) BootOrchestration(model, masterModel, level, masterLevel string)
 		if e = emit(tx, "master", "task.created", t); e != nil {
 			return e
 		}
+	}
+	if _, e = tx.Exec(`UPDATE tasks SET body=json_remove(json_set(CAST(body AS TEXT),'$.token_limit',0,'$.budget_usd',0,'$.state',CASE WHEN json_extract(body,'$.state')='PAUSED' THEN 'IDLE' ELSE json_extract(body,'$.state') END),'$.blocked_reservation') WHERE id='master'`); e != nil {
+		return e
 	}
 	if _, e = tx.Exec(`UPDATE tasks SET body=json_set(body,'$.state','QUEUED') WHERE id IN(SELECT task_id FROM queued_prompts WHERE claimed=1);UPDATE queued_prompts SET claimed=0; UPDATE master_inbox SET batch=NULL WHERE consumed_at IS NULL`); e != nil {
 		return e
@@ -295,7 +312,7 @@ func (s *Store) FinishInbox(batch string, delivered bool) error {
 	return err
 }
 func (s *Store) GlobalEvents(after int64) ([]Event, error) {
-	rows, e := s.reader.Query("SELECT seq,task,kind,at,data FROM events WHERE seq>? AND kind IN ('task.created','task.updated','task.state','task.deleted','board.updated','master.unread') ORDER BY seq LIMIT 128", after)
+	rows, e := s.reader.Query("SELECT seq,task,kind,at,data FROM events WHERE seq>? AND kind IN ('task.created','task.updated','task.state','task.deleted','board.updated','master.unread','worker.report','deliverable.saved') ORDER BY seq LIMIT 128", after)
 	if e != nil {
 		return nil, e
 	}
