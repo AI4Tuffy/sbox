@@ -118,12 +118,13 @@ type Store struct {
 	inserts            [3]*sql.Stmt
 	streamInsert       *sql.Stmt
 	db                 *sql.DB
+	reader             *sql.DB
 	mu                 sync.Mutex
 	wake               map[string]chan struct{}
 }
 
 func Open(path string) (*Store, error) {
-	u := url.URL{Scheme: "file", Path: path, RawQuery: "_journal_mode=WAL&_busy_timeout=5000&_foreign_keys=1&_synchronous=FULL"}
+	u := url.URL{Scheme: "file", Path: path, RawQuery: "_journal_mode=WAL&_busy_timeout=5000&_foreign_keys=1&_synchronous=FULL&_txlock=immediate"}
 	db, err := sql.Open("sqlite3", u.String())
 	if err != nil {
 		return nil, err
@@ -187,9 +188,21 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	// A waiting WAL writer must leave the last committed view readable.
+	u.RawQuery = "mode=ro&_query_only=1&_busy_timeout=5000"
+	store.reader, err = sql.Open("sqlite3", u.String())
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	store.reader.SetMaxOpenConns(1)
+	if err = store.reader.Ping(); err != nil {
+		store.Close()
+		return nil, err
+	}
 	return store, nil
 }
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error { return errors.Join(s.reader.Close(), s.db.Close()) }
 func (s *Store) Wait(id string) <-chan struct{} {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -266,7 +279,7 @@ func get(q queryer, id string) (Task, error) {
 	}
 	return t, e
 }
-func (s *Store) Get(id string) (Task, error) { return get(s.db, id) }
+func (s *Store) Get(id string) (Task, error) { return get(s.reader, id) }
 
 // TaskJSON serves polling clients from a bounded cache of committed views.
 // Event-only commits do not alter a Task. Business logic and all updates
@@ -293,7 +306,7 @@ func (s *Store) TaskJSON(id string) ([]byte, error) {
 }
 
 func (s *Store) List() ([]Task, error) {
-	rows, e := s.db.Query("SELECT body FROM tasks ORDER BY rowid DESC")
+	rows, e := s.reader.Query("SELECT body FROM tasks ORDER BY rowid DESC")
 	if e != nil {
 		return nil, e
 	}
@@ -489,7 +502,7 @@ func (s *Store) Events(id string, after int64) ([]Event, error) {
 // An individual event can exceed the page budget and occupies its own page.
 // Look ahead one row so an exact page boundary never loses a wake-up.
 func (s *Store) EventPage(id string, after int64) ([]Event, bool, error) {
-	rows, err := s.db.Query("SELECT seq,task,kind,at,data FROM events WHERE task=? AND seq>? ORDER BY seq LIMIT 129", id, after)
+	rows, err := s.reader.Query("SELECT seq,task,kind,at,data FROM events WHERE task=? AND seq>? ORDER BY seq LIMIT 129", id, after)
 	if err != nil {
 		return nil, false, err
 	}
@@ -599,7 +612,7 @@ func (s *Store) FinishCharge(id string, held, actual Usage, basis string, report
 // Snapshot resolves an immutable checkpoint by its primary key while enforcing task ownership.
 func (s *Store) Snapshot(task, id string) (sn Snapshot, err error) {
 	var body []byte
-	if err := s.db.QueryRow("SELECT body FROM snapshots WHERE id=? AND task=?", id, task).Scan(&body); err != nil {
+	if err := s.reader.QueryRow("SELECT body FROM snapshots WHERE id=? AND task=?", id, task).Scan(&body); err != nil {
 		return sn, err
 	}
 	err = json.Unmarshal(body, &sn)
@@ -649,7 +662,7 @@ func (s *Store) RetiredSnapshots(task string) ([]string, error) {
 	return s.snapshotIDs("SELECT id FROM retired_snapshots WHERE task=?", task)
 }
 func (s *Store) snapshotIDs(query string, args ...any) ([]string, error) {
-	rows, err := s.db.Query(query, args...)
+	rows, err := s.reader.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -670,7 +683,7 @@ func (s *Store) FinishRetirement(task, id string) error {
 }
 
 func (s *Store) Snapshots(id string) ([]Snapshot, error) {
-	rows, e := s.db.Query("SELECT body FROM snapshots WHERE task=? ORDER BY rowid", id)
+	rows, e := s.reader.Query("SELECT body FROM snapshots WHERE task=? ORDER BY rowid", id)
 	if e != nil {
 		return nil, e
 	}
@@ -702,7 +715,7 @@ func (s *Store) CommitRestore(id string, sn Snapshot, operation, file string) er
 
 func (s *Store) RestoreIsCommitted(id, operation string) (bool, error) {
 	var current string
-	err := s.db.QueryRow("SELECT operation FROM restore_commits WHERE task=?", id).Scan(&current)
+	err := s.reader.QueryRow("SELECT operation FROM restore_commits WHERE task=?", id).Scan(&current)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -712,7 +725,7 @@ func (s *Store) RestoreIsCommitted(id, operation string) (bool, error) {
 // PiSession returns the explicitly selected conversation, with the restore
 // operation available for databases created before explicit tracking.
 func (s *Store) PiSession(id string) (file, restore string, err error) {
-	err = s.db.QueryRow(`SELECT COALESCE(a.file,''),COALESCE(r.operation,'')
+	err = s.reader.QueryRow(`SELECT COALESCE(a.file,''),COALESCE(r.operation,'')
 		FROM tasks t LEFT JOIN pi_active_sessions a ON a.task=t.id LEFT JOIN restore_commits r ON r.task=t.id
 		WHERE t.id=?`, id).Scan(&file, &restore)
 	return

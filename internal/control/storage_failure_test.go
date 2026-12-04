@@ -120,6 +120,9 @@ func TestInterruptRevokesBeforeBlockedSQLiteWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err = core.set(task.ID, "RUNNING"); err != nil {
+		t.Fatal(err)
+	}
 	writer, err := sql.Open("sqlite3", path)
 	if err != nil {
 		t.Fatal(err)
@@ -139,7 +142,15 @@ func TestInterruptRevokesBeforeBlockedSQLiteWrite(t *testing.T) {
 	defer cancel()
 	b.mu.Lock()
 	b.opCancel = cancel
+	j := &job{done: make(chan struct{})}
+	b.jobs["finishing"] = j
 	b.mu.Unlock()
+	persisted := make(chan struct{})
+	go func() {
+		core.finishJob(task.ID, b, "finishing", j)
+		close(persisted)
+	}()
+	<-j.done
 	done := make(chan error, 1)
 	go func() { done <- core.interrupt(t.Context(), task.ID, true) }()
 	select {
@@ -155,6 +166,7 @@ func TestInterruptRevokesBeforeBlockedSQLiteWrite(t *testing.T) {
 	if _, err := conn.ExecContext(t.Context(), "COMMIT"); err != nil {
 		t.Fatal(err)
 	}
+	<-persisted
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}

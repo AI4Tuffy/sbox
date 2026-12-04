@@ -106,24 +106,29 @@ func (c *Core) saveCheckpoint(ctx context.Context, b *live, t state.Task, nodes 
 func (c *Core) saveCompletedTurn(id string, b *live, s *agent.Session, assistant int64) {
 	b.op.Lock()
 	defer b.op.Unlock()
-	b.mu.Lock()
 	defer func() {
+		b.transition.Lock()
+		defer b.transition.Unlock()
+		b.mu.Lock()
 		b.opCancel = nil
 		b.checkpointing = false
-		if b.agent == s && b.stopping == nil && !b.running && len(b.jobs) == 0 {
+		idle := b.agent == s && b.stopping == nil && !b.running && len(b.jobs) == 0
+		b.mu.Unlock()
+		if idle {
 			c.idleAfterTurn(id)
 		}
-		b.mu.Unlock()
 	}()
-	if b.agent != s || b.stopping != nil || c.ctx.Err() != nil {
-		return
-	}
 	t, err := c.Store.Get(id)
 	if err != nil {
 		c.event(id, "snapshot.error", textData("could not read the completed turn: "+err.Error()))
 		return
 	}
 	if t.State != "RUNNING" || t.Engine != "pi" {
+		return
+	}
+	b.mu.Lock()
+	if b.agent != s || b.stopping != nil || c.ctx.Err() != nil {
+		b.mu.Unlock()
 		return
 	}
 	nodes := activeNodes(b)
@@ -148,7 +153,9 @@ func (c *Core) saveCompletedTurn(id string, b *live, s *agent.Session, assistant
 		err = c.saveCheckpoint(ctx, b, t, nodes, path, "Pi turn", state.ID(), assistant, s)
 	}
 	b.mu.Lock()
-	if err != nil && !(errors.Is(err, context.Canceled) && (b.stopping != nil || c.ctx.Err() != nil)) {
+	stopping := b.stopping != nil
+	b.mu.Unlock()
+	if err != nil && !(errors.Is(err, context.Canceled) && (stopping || c.ctx.Err() != nil)) {
 		if l2 {
 			c.event(id, "snapshot.error", textData("Pi turn checkpoint failed: "+err.Error()))
 		} else {
@@ -306,12 +313,15 @@ func (c *Core) restoreCheckpoint(ctx context.Context, id string, b *live, s *age
 			return err
 		}
 		rt.ObserveRestorePhase(ctx, "Pi canonical fork reopened")
+		b.transition.Lock()
+		defer b.transition.Unlock()
 		b.mu.Lock()
-		defer b.mu.Unlock()
+		valid := b.agent == s && b.stopping == nil && len(b.nodes) == len(nodes)
+		b.mu.Unlock()
 		if err = ctx.Err(); err != nil {
 			return err
 		}
-		if b.agent != s || b.stopping != nil || len(b.nodes) != len(nodes) {
+		if !valid {
 			return conflict("task changed during restore")
 		}
 		if err := c.Store.CommitRestore(id, sn, operation, final); err != nil {

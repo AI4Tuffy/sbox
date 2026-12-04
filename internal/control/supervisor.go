@@ -41,6 +41,7 @@ type interruption struct {
 }
 type live struct {
 	op              sync.Mutex // admission to configuration, checkpoints and compute/agent launch
+	transition      sync.Mutex // orders lease decisions with durable state; never held while joining workers
 	workspace       sync.RWMutex
 	mu              sync.Mutex
 	nodes           map[string]*rt.Node
@@ -194,6 +195,7 @@ func (c *Core) Close() error {
 	return result
 }
 func (c *Core) release(id string, b *live, stopNodes bool) error {
+	b.transition.Lock()
 	b.mu.Lock()
 	s, cancel, servers := b.agent, b.cancel, b.servers
 	b.agent = nil
@@ -207,6 +209,7 @@ func (c *Core) release(id string, b *live, stopNodes bool) error {
 	}
 	nodes := maps.Clone(b.cleanup)
 	b.mu.Unlock()
+	b.transition.Unlock()
 	if cancel != nil {
 		cancel()
 	}
@@ -446,13 +449,16 @@ func (c *Core) startNodes(ctx context.Context, t state.Task, b *live, workspace 
 	if err := context.Cause(boot); err != nil {
 		return err
 	}
+	b.transition.Lock()
+	defer b.transition.Unlock()
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	for _, ns := range t.Nodes {
 		if n := b.nodes[ns.Name]; n == nil || n.Err() != nil {
+			b.mu.Unlock()
 			return fmt.Errorf("node %s exited during startup", ns.Name)
 		}
 	}
+	b.mu.Unlock()
 	return c.Store.Update(t.ID, "task.updated", func(v *state.Task) error {
 		for i := range v.Nodes {
 			v.Nodes[i].State = "READY"
@@ -517,19 +523,26 @@ func (c *Core) watchNode(id, name string, b *live, n *rt.Node) {
 	if n.Err() == nil {
 		return
 	}
+	b.transition.Lock()
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if b.nodes[name] != n {
+		b.mu.Unlock()
+		b.transition.Unlock()
 		return
 	}
 	delete(b.nodes, name)
 	b.cleanup[name] = n
+	session := b.agent
+	alive := session != nil || len(b.nodes) != 0
+	notify := session != nil && b.running && b.stopping == nil
+	b.mu.Unlock()
 	diagnostic := map[string]any{"text": n.Err().Error(), "node": name, "serial": n.Diagnostics()}
-	if e := c.Store.RecordNodeFailure(id, name, b.agent != nil || len(b.nodes) != 0, diagnostic); e != nil {
+	e := c.Store.RecordNodeFailure(id, name, alive, diagnostic)
+	b.transition.Unlock()
+	if e != nil {
 		log.Printf("task %s: could not persist failure of node %s: %v", id, name, e)
 	}
-	if b.agent != nil && b.running && b.stopping == nil {
-		session := b.agent
+	if notify {
 		encoded, e := json.Marshal(diagnostic)
 		if e != nil {
 			c.event(id, "runtime.error", textData(e.Error()))
@@ -603,87 +616,92 @@ func (c *Core) consumeEvents(id string, b *live, s *agent.Session) error {
 			return err
 		}
 		clear(batch)
-		if ev.TurnFailed {
-			b.mu.Lock()
-			if b.agent == s {
-				b.finishTurn()
-			}
-			if b.agent == s && b.stopping == nil {
-				b.running = false
-				c.event(id, "runtime.error", textData("agent rejected or failed the turn"))
-				if e := c.set(id, "FAILED"); e != nil {
-					b.mu.Unlock()
-					return e
-				}
-			}
-			b.mu.Unlock()
-			continue
-		}
-		if !ev.TurnEnded {
-			continue
-		}
-		b.mu.Lock()
-		if b.agent == s {
-			if b.stopping == nil && s.HasFollowUp() {
-				b.mu.Unlock()
-				pending, sendErr := s.NextFollowUp()
-				b.mu.Lock()
-				if b.agent != s {
-					b.mu.Unlock()
-					continue
-				}
-				if sendErr != nil && b.stopping == nil {
-					c.event(id, "runtime.error", textData(sendErr.Error()))
-					if e := c.set(id, "FAILED"); e != nil {
-						b.mu.Unlock()
-						return e
-					}
-				}
-				if pending && sendErr == nil && b.stopping == nil {
-					b.mu.Unlock()
-					continue
-				}
-			}
-			b.running = false
-			b.finishTurn()
-			if b.stopping == nil && !b.checkpointing {
-				t, e := c.Store.Get(id)
-				if e != nil {
-					b.mu.Unlock()
-					return e
-				}
-				if t.State == "RUNNING" && ev.CheckpointTimestamp != 0 && t.Engine == "pi" {
-					b.checkpointing = true
-					c.workers.Go(func() { c.saveCompletedTurn(id, b, s, ev.CheckpointTimestamp) })
-				} else if t.State == "RUNNING" && len(b.jobs) == 0 {
-					if e = c.set(id, "IDLE"); e != nil {
-						b.mu.Unlock()
-						return e
-					}
-				}
+		if ev.TurnFailed || ev.TurnEnded {
+			if err := c.endTurn(id, b, s, ev); err != nil {
+				return err
 			}
 		}
-		b.mu.Unlock()
 	}
+	b.transition.Lock()
+	defer b.transition.Unlock()
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.agent != s {
-		return nil
+	current := b.agent == s
+	failed := current && b.stopping == nil
+	if current {
+		b.running = false
+		b.finishTurn()
 	}
-	b.running = false
-	b.finishTurn()
-	if b.stopping == nil {
+	b.mu.Unlock()
+	if failed {
 		msg := "agent process exited"
 		if e := s.Err(); e != nil {
 			msg = e.Error()
 		}
 		c.event(id, "runtime.error", textData(msg))
-		if e := c.set(id, "FAILED"); e != nil {
-			return e
-		}
+		return c.set(id, "FAILED")
 	}
 	return nil
 }
+
+func (c *Core) endTurn(id string, b *live, s *agent.Session, ev agent.Event) error {
+	b.transition.Lock()
+	defer b.transition.Unlock()
+	b.mu.Lock()
+	if b.agent != s {
+		b.mu.Unlock()
+		return nil
+	}
+	deliver := !ev.TurnFailed && b.stopping == nil && s.HasFollowUp()
+	b.mu.Unlock()
+	var sendErr error
+	if deliver {
+		var pending bool
+		pending, sendErr = s.NextFollowUp()
+		b.mu.Lock()
+		continueTurn := pending && sendErr == nil && b.stopping == nil
+		b.mu.Unlock()
+		if continueTurn {
+			return nil
+		}
+	}
+	b.mu.Lock()
+	b.running = false
+	b.finishTurn()
+	stopping, checkpoint := b.stopping != nil, b.checkpointing
+	b.mu.Unlock()
+	if stopping {
+		return nil
+	}
+	if ev.TurnFailed || sendErr != nil {
+		msg := "agent rejected or failed the turn"
+		if sendErr != nil {
+			msg = sendErr.Error()
+		}
+		c.event(id, "runtime.error", textData(msg))
+		return c.set(id, "FAILED")
+	}
+	if checkpoint {
+		return nil
+	}
+	t, err := c.Store.Get(id)
+	if err != nil || t.State != "RUNNING" {
+		return err
+	}
+	b.mu.Lock()
+	save := ev.CheckpointTimestamp != 0 && t.Engine == "pi" && b.stopping == nil
+	idle := len(b.jobs) == 0 && b.stopping == nil
+	if save {
+		b.checkpointing = true
+	}
+	b.mu.Unlock()
+	if save {
+		c.workers.Go(func() { c.saveCompletedTurn(id, b, s, ev.CheckpointTimestamp) })
+	} else if idle {
+		return c.set(id, "IDLE")
+	}
+	return nil
+}
+
 func (c *Core) message(ctx context.Context, id, kind, msg string) error {
 	if strings.TrimSpace(msg) == "" || len(msg) > 1<<20 {
 		return invalid("message must be 1 byte to 1 MiB")
@@ -734,20 +752,18 @@ func (c *Core) message(ctx context.Context, id, kind, msg string) error {
 		e = boot.Err()
 	}
 	if e == nil {
+		b.transition.Lock()
 		b.mu.Lock()
-		if b.stopping != nil {
-			b.mu.Unlock()
-			return conflict("interrupt in progress")
+		stopping, checkpointing := b.stopping != nil, b.checkpointing
+		valid := b.agent == s && len(b.nodes) == len(t.Nodes)
+		b.mu.Unlock()
+		if stopping || checkpointing {
+			b.transition.Unlock()
+			return conflict("task is interrupting or saving a checkpoint")
 		}
-		if b.checkpointing {
-			b.mu.Unlock()
-			return conflict("task is saving a checkpoint")
-		}
-		// A steering request can arrive on the boundary between two agent turns.
-		// Admit it as a new prompt if the previous turn finished during dispatch.
 		latest, readErr := c.Store.Get(id)
 		e = readErr
-		if e == nil && (b.agent != s || len(b.nodes) != len(t.Nodes) || (latest.State == "FAILED" && t.State != "FAILED")) {
+		if e == nil && (!valid || (latest.State == "FAILED" && t.State != "FAILED")) {
 			e = conflict("agent or compute node exited during startup")
 		}
 		if e == nil && latest.State != "RUNNING" {
@@ -755,19 +771,24 @@ func (c *Core) message(ctx context.Context, id, kind, msg string) error {
 			e = c.set(id, "RUNNING")
 		}
 		if e == nil {
-			b.running = true
 			e = c.Store.Append(id, "user."+kind, textData(msg))
 		}
-		if e == nil && b.turnDone == nil {
-			b.turnDone = make(chan struct{})
-		}
-		// Claude queues locally. Publish the queue entry before a concurrent
-		// result can consume the last item and close this turn.
 		queued := t.Engine == "claude" && kind == "follow-up"
-		if e == nil && queued {
-			e = s.FollowUp(msg)
+		if e == nil {
+			b.mu.Lock()
+			b.running = true
+			if b.turnDone == nil {
+				b.turnDone = make(chan struct{})
+			}
+			b.mu.Unlock()
+			if queued {
+				e = s.FollowUp(msg)
+			}
 		}
-		b.mu.Unlock()
+		b.transition.Unlock()
+		if e == nil {
+			e = boot.Err()
+		}
 		if e == nil && !queued {
 			switch kind {
 			case "prompt":
@@ -783,12 +804,11 @@ func (c *Core) message(ctx context.Context, id, kind, msg string) error {
 		e = errors.Join(e, c.release(id, b, true))
 		c.event(id, "runtime.error", textData(e.Error()))
 		b.mu.Lock()
-		if b.stopping == nil {
-			if se := c.set(id, "FAILED"); se != nil {
-				e = errors.Join(e, se)
-			}
-		}
+		stopping := b.stopping != nil
 		b.mu.Unlock()
+		if !stopping {
+			e = errors.Join(e, c.set(id, "FAILED"))
+		}
 	}
 	return e
 }
@@ -843,14 +863,17 @@ func (c *Core) revoke(id string, b *live, flight *interruption, active bool) {
 		close(flight.done)
 		b.mu.Unlock()
 	}()
+	b.transition.Lock()
 	t, persistErr := c.Store.Get(id)
 	if !active && (persistErr != nil || t.State == "PAUSED") {
+		b.transition.Unlock()
 		err = persistErr
 		return
 	}
 	if persistErr == nil {
 		persistErr = c.set(id, "INTERRUPTING")
 	}
+	b.transition.Unlock()
 	if persistErr != nil && !active {
 		err = persistErr
 		return
@@ -943,17 +966,20 @@ func (c *Core) stopActive(ctx context.Context, id string, b *live) error {
 }
 func (c *Core) exec(ctx context.Context, id, name string, argv []string, timeout time.Duration) (rt.Result, error) {
 	b := c.box(id)
+	b.transition.Lock()
+	t, e := c.Store.Get(id)
 	b.mu.Lock()
 	n := b.nodes[name]
-	t, e := c.Store.Get(id)
 	if e != nil || b.stopping != nil || b.checkpointing || n == nil || t.State != "RUNNING" {
 		b.mu.Unlock()
+		b.transition.Unlock()
 		return rt.Result{}, errors.Join(conflict("node has no active execution lease"), e)
 	}
 	jid := state.ID()
 	j := &job{node: n, done: make(chan struct{}), log: true}
 	b.jobs[jid] = j
 	b.mu.Unlock()
+	b.transition.Unlock()
 	defer c.finishJob(id, b, jid, j)
 	if err := c.Store.Append(id, "exec.started", map[string]any{"exec_id": jid, "node": name, "argv": argv, "live_log": true}); err != nil {
 		return rt.Result{}, err
@@ -969,11 +995,14 @@ func (c *Core) exec(ctx context.Context, id, name string, argv []string, timeout
 func equal(a, b string) bool { return a != "" && subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
 
 func (c *Core) finishJob(id string, b *live, jid string, j *job) {
+	b.transition.Lock()
+	defer b.transition.Unlock()
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	delete(b.jobs, jid)
 	close(j.done)
-	if len(b.jobs) == 0 && !b.running && b.stopping == nil && !b.checkpointing {
+	idle := len(b.jobs) == 0 && !b.running && b.stopping == nil && !b.checkpointing
+	b.mu.Unlock()
+	if idle {
 		c.idleAfterTurn(id)
 	}
 }

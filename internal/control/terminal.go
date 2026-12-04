@@ -23,25 +23,22 @@ func (c *Core) admitTerminal(ctx context.Context, id, name string, b *live, shel
 	if err := ctx.Err(); err != nil {
 		return nil, "", nil, err
 	}
-	b.mu.Lock()
 	t, err := c.Store.Get(id)
 	if err != nil {
-		b.mu.Unlock()
 		return nil, "", nil, err
 	}
 	index := slices.IndexFunc(t.Nodes, func(node state.Node) bool { return node.Name == name })
 	if index < 0 {
-		b.mu.Unlock()
 		return nil, "", nil, sql.ErrNoRows
-	}
-	if b.stopping != nil || b.checkpointing || t.State == "INTERRUPTING" || t.State == "PAUSED" || !t.CanResumeBudget() {
-		b.mu.Unlock()
-		return nil, "", nil, conflict("terminal unavailable while the task is paused, interrupting, or restoring")
 	}
 	workspace := c.workspace(id)
 	if err := rt.CheckRestoreResolved(workspace); err != nil {
-		b.mu.Unlock()
 		return nil, "", nil, conflict(err.Error())
+	}
+	b.mu.Lock()
+	if b.stopping != nil || b.checkpointing || t.State == "INTERRUPTING" || t.State == "PAUSED" || !t.CanResumeBudget() {
+		b.mu.Unlock()
+		return nil, "", nil, conflict("terminal unavailable while the task is paused, interrupting, or restoring")
 	}
 	node := b.nodes[name]
 	if node == nil {
@@ -82,26 +79,33 @@ func (c *Core) startTerminalNode(ctx context.Context, t state.Task, b *live, ind
 		}
 	}
 	node, err := c.Runtime.Start(ctx, spec)
+	b.transition.Lock()
+	defer b.transition.Unlock()
 	b.mu.Lock()
+	stopping := b.stopping != nil
 	if err != nil {
-		defer b.mu.Unlock()
-		if ctx.Err() != nil || b.stopping != nil {
+		if ctx.Err() != nil || stopping {
+			b.mu.Unlock()
 			return nil, err
 		}
 		if b.nodeStartErrors == nil {
 			b.nodeStartErrors = make(map[string]error)
 		}
 		b.nodeStartErrors[spec.Name] = err
+		alive := b.agent != nil || len(b.nodes) > 0
+		b.mu.Unlock()
 		diagnostic := map[string]any{"text": fmt.Sprintf("start %s: %v", spec.Name, err), "node": spec.Name}
-		return nil, errors.Join(err, c.Store.RecordNodeFailure(t.ID, spec.Name, b.agent != nil || len(b.nodes) > 0, diagnostic))
+		return nil, errors.Join(err, c.Store.RecordNodeFailure(t.ID, spec.Name, alive, diagnostic))
 	}
+	b.mu.Unlock()
 	err = c.Store.Update(t.ID, "task.updated", func(task *state.Task) error {
 		task.Nodes[index].State = "READY"
-		if task.State == "FAILED" && b.stopping == nil {
+		if task.State == "FAILED" && !stopping {
 			task.State = "IDLE"
 		}
 		return nil
 	})
+	b.mu.Lock()
 	if err == nil {
 		c.trackNodeLocked(t.ID, spec.Name, b, node)
 		b.mu.Unlock()

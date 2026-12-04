@@ -17,6 +17,7 @@ import select
 import shutil
 import signal
 import socket
+import sqlite3
 import ssl
 import subprocess
 import sys
@@ -103,6 +104,34 @@ def verify_terminal(api, base, token, tasks):
             any((directory / entry).exists() for entry in ("control.sock", "model.sock", "agent-sessions"))):
         raise RuntimeError(f"shell did not execute independently of Agent launch and accounting: {task}")
     print("PASS production cold L1 terminal starts only the second configured node, reconnects, and revokes the cookie with zero token/model activity", flush=True)
+    # Contend only on this disposable daemon's WAL while reading real guest history.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        with contextlib.closing(sqlite3.connect(tasks.parent / "sbox.sqlite3")) as lock:
+            if lock.execute("pragma journal_mode").fetchone() != ("wal",):
+                raise RuntimeError("expected the running daemon's WAL database")
+            lock.execute("BEGIN IMMEDIATE")
+            history = api(route + "/events")
+            if not history:
+                raise RuntimeError("guest produced no durable events")
+            interrupt = pool.submit(api, route + "/interrupt", {})
+            try:
+                time.sleep(.1)
+                elapsed = []
+                for _ in range(20):
+                    start = time.perf_counter()
+                    observed = api(route + "/events", timeout=1)
+                    elapsed.append((time.perf_counter() - start) * 1000)
+                    if observed != history:
+                        raise RuntimeError("committed guest history changed while the WAL writer was held")
+                    if interrupt.done():
+                        interrupt.result()
+                        raise RuntimeError("interrupt acknowledged before its durable commit")
+            finally:
+                lock.rollback()
+        interrupt.result(timeout=10)
+    if api(route)["state"] != "IDLE":
+        raise RuntimeError("interrupt did not settle after the WAL writer released")
+    print(f"PASS actual SQLite writer contention: 20 authenticated reads of committed guest events, worst {max(elapsed):.3f} ms; interrupt settled after release", flush=True)
 
 
 def identity(*parts):

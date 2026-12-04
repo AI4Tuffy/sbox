@@ -102,3 +102,5 @@ The 64-node mesh qualification starts sender and receiver programs through the t
 The control daemon sets a 64 MiB Go soft memory limit at process entry. GOMEMLIMIT overrides it. Systemd and direct launches use the same runtime policy during resource-isolation measurements.
 
 L3 startup failure preserves the bounded serial ring in the task error, including the kernel stack trace before guest readiness. Streamed guest log reads allocate their bounded frame buffer when output arrives and grow it to match observed frames.
+
+Task lifecycle commits share a per-task ordering lock. Lease inspection and interrupt registration use the short-lived task mutex while SQLite or agent pipes are busy. One read-only WAL connection serves committed views during writer contention. The single FULL-synchronous writer obtains its reservation at transaction start so SQLite can wait for an existing writer before it reads the task.
