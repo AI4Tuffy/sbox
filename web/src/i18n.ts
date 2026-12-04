@@ -142,12 +142,16 @@ export const PANEL_LABELS = {
 
 export const STREAM_LABELS = {
   user: '我',
+  userSteer: '插话引导',
+  userFollowUp: '排队追问',
   assistant: '智能体',
   thinking: '思考过程',
   budgetExceeded: '预算已达上限',
-  interrupted: '已中断执行',
+  interrupted: '已停止生成',
   runtimeError: '运行时错误',
   checkpointUnavailable: '快照检查点暂不可用',
+  compacted: '上下文已压缩',
+  compactionFailed: '上下文压缩失败',
 } as const
 
 export const UI_TEXT = {

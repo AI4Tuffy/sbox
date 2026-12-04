@@ -52,6 +52,8 @@ type live struct {
 	agent           *agent.Session
 	cancel          context.CancelFunc
 	opCancel        context.CancelFunc
+	turnCtx         context.Context
+	turnCancel      context.CancelFunc
 	running         bool
 	turnDone        chan struct{}
 	stopping        *interruption
@@ -78,6 +80,27 @@ func (b *live) finishTurn() {
 		close(b.turnDone)
 		b.turnDone = nil
 	}
+}
+
+func (b *live) resetTurnCtxLocked(parent context.Context) {
+	if b.turnCancel != nil {
+		b.turnCancel()
+	}
+	b.turnCtx, b.turnCancel = context.WithCancel(parent)
+}
+
+func (b *live) cancelTurnLocked() {
+	if b.turnCancel != nil {
+		b.turnCancel()
+		b.turnCancel = nil
+	}
+	b.turnCtx = nil
+}
+
+func (b *live) currentTurnCtx() context.Context {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.turnCtx
 }
 
 func New(store *state.Store, m *rt.Manager, data, token string, p proxy.Config) *Core {
@@ -208,6 +231,7 @@ func (c *Core) release(id string, b *live, stopNodes bool) error {
 	s, cancel, servers := b.agent, b.cancel, b.servers
 	b.agent = nil
 	b.finishTurn()
+	b.cancelTurnLocked()
 	b.cancel = nil
 	b.servers = nil
 	b.running = false
@@ -357,7 +381,7 @@ func (c *Core) start(ctx context.Context, t state.Task, b *live, restoring bool)
 	if !t.IsMaster() {
 		onPause = func() { c.workers.Go(func() { c.pause(t.ID) }) }
 	}
-	if e := c.unix(t.ID, b, model, proxy.Handler{Store: c.Store, Task: t.ID, Token: fake, Config: c.Proxy, Registry: c.Registry, Client: proxy.Client(), Pause: onPause}); e != nil {
+	if e := c.unix(t.ID, b, model, proxy.Handler{Store: c.Store, Task: t.ID, Token: fake, Config: c.Proxy, Registry: c.Registry, Client: proxy.Client(), Pause: onPause, TurnContext: b.currentTurnCtx}); e != nil {
 		return e
 	}
 	if e := c.instructions(t); e != nil {
@@ -523,6 +547,10 @@ func (c *Core) instructions(t state.Task) error {
 		body = fmt.Sprintf(`# SBOX 漏洞复现执行节点（Worker）
 
 你正在隔离的 SBOX 沙箱中执行漏洞分析与复现任务，所有结论必须基于沙箱内真实运行输出与可复现证据，严禁编造结果。
+
+## 思考与行动精炼原则
+- 保持思考简洁干练，禁止在未执行命令前进行冗长空想或反复自我怀疑；
+- 每次推理只聚焦当前核心假设与下一步最直接的验证命令，优先用最小命令实测拿证据。
 
 ## 当前任务拓扑与环境
 - 任务 ID：%s
@@ -866,6 +894,9 @@ func (c *Core) admitMessage(ctx context.Context, id, kind, msg string, attachmen
 			if b.turnDone == nil {
 				b.turnDone = make(chan struct{})
 			}
+			if b.turnCtx == nil || b.turnCtx.Err() != nil {
+				b.resetTurnCtxLocked(c.ctx)
+			}
 			b.mu.Unlock()
 			if queued {
 				e = s.FollowUp(msg)
@@ -987,32 +1018,37 @@ func (c *Core) revoke(id string, b *live, flight *interruption, active bool) {
 	if stopErr != nil {
 		next = "FAILED"
 	}
+	if !pause && stopErr == nil {
+		c.event(id, "agent.interrupted", map[string]string{"reason": "已停止当前生成"})
+	}
 	stateErr := c.set(id, next)
 	idle = next == "IDLE" && stateErr == nil
 	err = errors.Join(persistErr, stopErr, stateErr)
 }
 
 func (c *Core) stopActive(ctx context.Context, id string, b *live) error {
-	var e error
+	var nodeErr error
+	var abortErr error
 	b.mu.Lock()
+	// Immediately abort any in-flight upstream LLM HTTP stream so thinking/streaming stops in <1ms.
+	b.cancelTurnLocked()
 	s := b.agent
 	turn := b.turnDone
 	jobs := make(map[string]*job, len(b.jobs))
 	for k, j := range b.jobs {
 		jobs[k] = j
 	}
-	b.mu.Unlock()
-	b.mu.Lock()
 	nodes := maps.Clone(b.nodes)
 	b.mu.Unlock()
-	errs := make(chan error, len(jobs)+len(nodes)+1)
+	nodeErrs := make(chan error, len(jobs)+len(nodes))
+	abortCh := make(chan error, 1)
 	var wg sync.WaitGroup
 	for _, n := range nodes {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			_, e := n.Background(ctx, "bg-stop-all", rt.BackgroundCommand{}, nil)
-			errs <- e
+			nodeErrs <- e
 		}()
 	}
 	for jid, j := range jobs {
@@ -1025,48 +1061,153 @@ func (c *Core) stopActive(ctx context.Context, id string, b *live) error {
 			case <-ctx.Done():
 				e = errors.Join(e, ctx.Err())
 			}
-			errs <- e
+			nodeErrs <- e
 		}()
 	}
 	if s != nil {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			endCtx, end := context.WithTimeout(ctx, 2*time.Second)
+			endCtx, end := context.WithTimeout(ctx, 2500*time.Millisecond)
 			defer end()
-			errs <- s.Abort(endCtx)
+			abortCh <- s.Abort(endCtx)
 		}()
+	} else {
+		abortCh <- nil
 	}
 	wg.Wait()
-	close(errs)
-	for err := range errs {
-		e = errors.Join(e, err)
+	close(nodeErrs)
+	for err := range nodeErrs {
+		nodeErr = errors.Join(nodeErr, err)
 	}
-	// Keep a quiescent Pi process, including its current branch, warm.
-	check, endCheck := context.WithTimeout(ctx, 80*time.Millisecond)
+	abortErr = <-abortCh
+
+	// Give Pi up to 1.5s to unwind the aborted stream and become quiescent so warm state survives.
 	task, stateErr := c.Store.Get(id)
 	b.mu.Lock()
 	complete := stateErr == nil && len(b.nodes) == len(task.Nodes) && len(b.cleanup) == 0
 	b.mu.Unlock()
-	e = errors.Join(e, stateErr)
-	keep := complete && e == nil && s != nil && s.Quiescent(check)
-	if keep && turn != nil {
-		// Pi can acknowledge abort before the supervisor consumes its terminal event.
-		select {
-		case <-turn:
-		case <-check.Done():
-			keep = false
+	nodeErr = errors.Join(nodeErr, stateErr)
+
+	keep := false
+	if complete && nodeErr == nil && abortErr == nil && s != nil {
+		deadline := time.Now().Add(1500 * time.Millisecond)
+		if turn != nil {
+			waitCtx, cancelWait := context.WithDeadline(ctx, deadline)
+			select {
+			case <-turn:
+			case <-waitCtx.Done():
+			}
+			cancelWait()
+		}
+		for time.Now().Before(deadline) {
+			checkCtx, cancelCheck := context.WithTimeout(ctx, 250*time.Millisecond)
+			ok := s.Quiescent(checkCtx)
+			cancelCheck()
+			if ok {
+				keep = true
+				break
+			}
+			select {
+			case <-ctx.Done():
+				break
+			case <-time.After(50 * time.Millisecond):
+			}
 		}
 	}
-	endCheck()
+
 	if !keep {
-		e = errors.Join(e, c.release(id, b, !complete || e != nil))
-	} else {
+		// Cleanly release the hung agent process (preserving healthy warm nodes).
+		relErr := c.release(id, b, !complete || nodeErr != nil)
+		// If release succeeded cleanly and nodes are intact, a transient abort RPC timeout
+		// is fully recovered and should transition to IDLE rather than FAILED.
+		return errors.Join(nodeErr, relErr)
+	}
+	b.mu.Lock()
+	b.running = false
+	b.mu.Unlock()
+	return nodeErr
+}
+
+func (c *Core) compact(ctx context.Context, id, instructions string) (agent.CompactResult, error) {
+	var res agent.CompactResult
+	b := c.box(id)
+	b.op.Lock()
+	defer b.op.Unlock()
+	if deleting, err := c.Store.Deleting(id); err != nil || deleting {
+		if err != nil {
+			return res, err
+		}
+		return res, conflict("task deletion in progress")
+	}
+	t, err := c.Store.Get(id)
+	if err != nil {
+		return res, err
+	}
+	if t.Engine != "pi" {
+		return res, invalid("context compaction requires Pi engine")
+	}
+	b.mu.Lock()
+	if t.State == "RUNNING" || t.State == "INTERRUPTING" || b.running || b.stopping != nil || b.checkpointing {
+		b.mu.Unlock()
+		return res, conflict("wait for current turn to finish or stop before compacting")
+	}
+	s := b.agent
+	b.mu.Unlock()
+	if s == nil {
+		if err = c.start(ctx, t, b, false); err != nil {
+			return res, err
+		}
 		b.mu.Lock()
-		b.running = false
+		s = b.agent
 		b.mu.Unlock()
 	}
-	return e
+	if s == nil {
+		return res, errors.New("agent session unavailable")
+	}
+	// Mark RUNNING briefly so proxy.Reserve allows the compaction LLM call.
+	prevState := t.State
+	if prevState != "RUNNING" {
+		if err = c.set(id, "RUNNING"); err != nil {
+			return res, err
+		}
+	}
+	b.mu.Lock()
+	b.resetTurnCtxLocked(c.ctx)
+	b.mu.Unlock()
+	c.event(id, "compaction.started", map[string]any{"auto": false, "instructions": strings.TrimSpace(instructions)})
+	compactCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	res, err = s.Compact(compactCtx, strings.TrimSpace(instructions))
+	b.mu.Lock()
+	b.cancelTurnLocked()
+	b.mu.Unlock()
+	if prevState != "RUNNING" {
+		_ = c.set(id, "IDLE")
+	}
+	if err != nil {
+		c.event(id, "compaction.failed", map[string]any{"auto": false, "error": err.Error()})
+		return res, err
+	}
+	c.event(id, "compaction.finished", map[string]any{
+		"auto":                false,
+		"tokens_before":       res.TokensBefore,
+		"summary":             res.Summary,
+		"first_kept_entry_id": res.FirstKeptEntryID,
+	})
+	return res, nil
+}
+
+func (c *Core) interruptAndPrompt(ctx context.Context, id, msg string, attachments []string) (bool, error) {
+	if strings.TrimSpace(msg) == "" || len(msg) > 1<<20 {
+		return false, invalid("message must be 1 byte to 1 MiB")
+	}
+	intCtx, end := context.WithTimeout(c.ctx, 15*time.Second)
+	defer end()
+	if err := c.interrupt(intCtx, id, false); err != nil {
+		return false, err
+	}
+	return c.dispatch(ctx, id, "prompt", msg, attachments)
 }
 func (c *Core) exec(ctx context.Context, id, name string, argv []string, timeout time.Duration) (rt.Result, error) {
 	b := c.box(id)

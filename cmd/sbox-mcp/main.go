@@ -309,7 +309,11 @@ func main() {
 	if base == "" {
 		base = "http://127.0.0.1:8173"
 	}
-	if e := serve(os.Stdin, os.Stdout, base, os.Getenv("SBOX_ADMIN_TOKEN")); e != nil {
+	secret := os.Getenv("SBOX_PASSWORD")
+	if secret == "" {
+		secret = os.Getenv("SBOX_ADMIN_TOKEN")
+	}
+	if e := serve(os.Stdin, os.Stdout, base, secret); e != nil {
 		fmt.Fprintln(os.Stderr, e)
 		os.Exit(1)
 	}

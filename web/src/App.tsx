@@ -2,6 +2,8 @@ import {
   Activity,
   Camera,
   Command,
+  Eye,
+  EyeOff,
   FolderTree,
   GitBranch,
   LogOut,
@@ -93,6 +95,7 @@ export default function App() {
   const [status, setStatus] = useState<'loading' | 'login' | 'ready' | 'error'>('loading')
   const [loginError, setLoginError] = useState('')
   const [loginPending, setLoginPending] = useState(false)
+  const [showPassword, setShowPassword] = useState(false)
   const requests = useRef(0)
 
   useLayoutEffect(() => {
@@ -152,11 +155,11 @@ export default function App() {
   const authenticate = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (loginPending) return
-    const token = new FormData(event.currentTarget).get('token')
+    const password = String(new FormData(event.currentTarget).get('password') ?? '')
     setLoginPending(true)
     setLoginError('')
     try {
-      await write('/login', { token })
+      await write('/login', { password })
       await refresh()
     } catch (error) {
       setLoginError(errorMessage(error))
@@ -244,17 +247,27 @@ export default function App() {
               </div>
 
               <label className="mt-5 flex flex-col gap-1.5 text-[12px] text-[var(--text-secondary)]">
-                <span>访问令牌（Access Token）</span>
-                <input
-                  className="sbox-input numeric"
-                  name="token"
-                  type="password"
-                  placeholder="输入工作台访问令牌…"
-                  autoComplete="current-password"
-                  spellCheck={false}
-                  required
-                  autoFocus
-                />
+                <span>登录密码</span>
+                <div className="relative flex items-center">
+                  <input
+                    className="sbox-input w-full pr-9"
+                    name="password"
+                    type={showPassword ? 'text' : 'password'}
+                    placeholder="输入工作台登录密码…"
+                    autoComplete="current-password"
+                    spellCheck={false}
+                    required
+                    autoFocus
+                  />
+                  <button
+                    type="button"
+                    aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                    onClick={() => setShowPassword((v) => !v)}
+                    className="absolute right-2 flex h-6 w-6 items-center justify-center rounded-[4px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  >
+                    {showPassword ? <EyeOff size={14} /> : <Eye size={14} />}
+                  </button>
+                </div>
               </label>
 
               {loginError && (
@@ -572,7 +585,7 @@ function Workbench({
   )
 
   // 会话操作状态
-  const [mode, setMode] = useState<ComposeMode>('steer')
+  const [mode, setMode] = useState<ComposeMode>('interrupt-prompt')
   const [pending, setPending] = useState<string | null>(null)
   const [uploading, setUploading] = useState(false)
   const currentAction = useRef<string | null>(null)
@@ -638,6 +651,18 @@ function Workbench({
     })
   }
 
+  const handleCompact = useCallback(
+    (instructions?: string) => {
+      if (!task) return
+      void runAction('compact', async () => {
+        await write(taskPath(task.id, 'compact'), { instructions: instructions?.trim() ?? '' })
+        pushToast('上下文压缩已完成', { tone: 'ok' })
+      })
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [task?.id],
+  )
+
   const handleSend = () => {
     if (!task) return
     const currentDraft = drafts.get(task.id) ?? ''
@@ -647,7 +672,14 @@ function Workbench({
       textareaRef.current?.focus()
       return
     }
-    const routeName = liveState === 'RUNNING' ? mode : 'prompt'
+    if (text === '/compact' || text.startsWith('/compact ')) {
+      const instructions = text.slice('/compact'.length).trim()
+      updateDraft(task.id, (cur) => (cur === currentDraft ? '' : cur))
+      handleCompact(instructions)
+      return
+    }
+    const isTaskRunning = liveState === 'RUNNING' || task.state === 'RUNNING'
+    const routeName = isTaskRunning ? mode : 'prompt'
     void runAction('message', async () => {
       await write(taskPath(task.id, routeName), { text, attachment_ids: currentImages })
       updateImages(task.id, (prev) => prev.filter((id) => !currentImages.includes(id)))
@@ -665,10 +697,17 @@ function Workbench({
   }
 
   const handleInterrupt = () => {
-    if (!task || (liveState !== 'RUNNING' && liveState !== 'QUEUED')) return
+    if (!task) return
+    const active =
+      liveState === 'RUNNING' ||
+      liveState === 'QUEUED' ||
+      liveState === 'INTERRUPTING' ||
+      task.state === 'RUNNING' ||
+      task.state === 'QUEUED'
+    if (!active) return
     void runAction('interrupt', async () => {
       await write(taskPath(task.id, 'interrupt'))
-      pushToast('已发送停止指令', { tone: 'info' })
+      pushToast('已停止当前生成', { tone: 'info' })
     })
   }
 
@@ -953,6 +992,7 @@ function Workbench({
                 onModeChange={setMode}
                 onSend={handleSend}
                 onInterrupt={handleInterrupt}
+                onCompact={handleCompact}
                 onAddImages={handleAddImages}
                 onRemoveImage={(attId) => updateImages(task.id, (prev) => prev.filter((id) => id !== attId))}
                 onImportSource={handleImportSource}

@@ -316,6 +316,22 @@ function ExecStatus({ block }: { block: Block }) {
   )
 }
 
+function ThinkingElapsed({ startedAt }: { startedAt: string }) {
+  const [sec, setSec] = useState(() => {
+    const t = Date.parse(startedAt)
+    return Number.isFinite(t) ? Math.max(0, Math.floor((Date.now() - t) / 1000)) : 0
+  })
+  useEffect(() => {
+    const t = Date.parse(startedAt)
+    const base = Number.isFinite(t) ? t : Date.now()
+    const timer = window.setInterval(() => {
+      setSec(Math.max(0, Math.floor((Date.now() - base) / 1000)))
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [startedAt])
+  return <span className="numeric text-[11px] text-[var(--accent-indigo)]">{sec}s</span>
+}
+
 const BlockRow = memo(function BlockRow({
   feed,
   id,
@@ -338,7 +354,7 @@ const BlockRow = memo(function BlockRow({
         <article className="msg-user-wrap">
           <div className="msg-user-bubble">
             <div className="mb-1 flex items-center justify-end gap-2 text-[11px] text-[var(--text-muted)]">
-              <span>我</span>
+              <span>{block.label || '我'}</span>
               <time className="numeric" dateTime={block.at}>
                 {clock(block.at)}
               </time>
@@ -451,7 +467,14 @@ const BlockRow = memo(function BlockRow({
             {!expanded && block.text.length > 0 && (
               <span>{block.text.length.toLocaleString()} 字</span>
             )}
-            {block.live ? <LoaderCircle size={12} className="spin text-[var(--accent-indigo)]" /> : clock(block.at)}
+            {block.live ? (
+              <span className="inline-flex items-center gap-1.5">
+                <ThinkingElapsed startedAt={block.at} />
+                <LoaderCircle size={12} className="spin text-[var(--accent-indigo)]" />
+              </span>
+            ) : (
+              clock(block.at)
+            )}
           </span>
         )}
       </button>
@@ -602,6 +625,8 @@ export function Session({
 }) {
   const ids = useStore(feed, (state) => state.ids)
   const loadingInitial = useStore(feed, (state) => state.loadingInitial)
+  const compacting = useStore(feed, (state) => state.compacting)
+  const compactingAuto = useStore(feed, (state) => state.compactingAuto)
   const loadingOlder = useStore(feed, (state) => state.loadingOlder)
   const hasOlder = useStore(feed, (state) => state.hasOlder)
   const loadOlder = useStore(feed, (state) => state.loadOlder)
@@ -748,6 +773,14 @@ export function Session({
 
   return (
     <div className="session-content">
+      {compacting && (
+        <div className="shrink-0 border-b border-[color-mix(in_srgb,var(--accent-indigo)_35%,var(--border-subtle))] bg-[color-mix(in_srgb,var(--accent-indigo)_10%,var(--bg-surface-1))] px-4 py-1.5 text-center text-[12px] text-[var(--accent-indigo)]">
+          <span className="inline-flex items-center gap-2 font-medium">
+            <LoaderCircle size={13} className="spin" />
+            <span>{compactingAuto ? '上下文接近上限，正在自动压缩历史对话…' : '正在执行 /compact 压缩上下文，请稍候…'}</span>
+          </span>
+        </div>
+      )}
       <div
         className="session-scroll"
         role="region"

@@ -5,6 +5,7 @@ import {
   FolderUp,
   ImagePlus,
   LoaderCircle,
+  Minimize2,
   Network as NetworkIcon,
   Plus,
   Server,
@@ -46,7 +47,7 @@ import type { Model } from './Models'
 import type { Feed } from './stream'
 import { usePromptTemplates } from './templates'
 
-export type ComposeMode = 'steer' | 'follow-up'
+export type ComposeMode = 'interrupt-prompt' | 'steer' | 'follow-up'
 
 export type ComposerProps = {
   task: Task
@@ -64,6 +65,7 @@ export type ComposerProps = {
   onModeChange: (mode: ComposeMode) => void
   onSend: () => void
   onInterrupt: () => void
+  onCompact: (instructions?: string) => void
   onAddImages: (files: File[]) => Promise<void>
   onRemoveImage: (id: string) => void
   onImportSource: (files: File[]) => Promise<void>
@@ -91,6 +93,7 @@ export function Composer({
   onModeChange,
   onSend,
   onInterrupt,
+  onCompact,
   onAddImages,
   onRemoveImage,
   onImportSource,
@@ -102,6 +105,8 @@ export function Composer({
   const spend = useStore(feed, (s) => s.spent)
   const budgetHit = useStore(feed, (s) => s.budgetHit)
   const contextUsed = useStore(feed, (s) => s.contextUsed)
+  const compacting = useStore(feed, (s) => s.compacting)
+  const compactingAuto = useStore(feed, (s) => s.compactingAuto)
   const connection = useStore(feed, (s) => s.connection)
   const connectionError = useStore(feed, (s) => s.connectionError)
 
@@ -154,8 +159,25 @@ export function Composer({
   const canAddTokens = reached && tokenLimit > 0 && tokenIncrement > 0
   const canAddUsd = usdBudgets && reached && usdLimit > 0 && usdIncrement > 0
 
+  const isCompactDraft = useMemo(() => {
+    const t = draft.trim()
+    return t === '/compact' || t.startsWith('/compact ')
+  }, [draft])
+
+  const showSlashMenu = useMemo(() => {
+    const t = draft.trimStart()
+    return t.startsWith('/') && !t.includes('\n') && '/compact'.startsWith(t.split(/\s/, 1)[0]!.toLowerCase()) && !t.includes(' ')
+  }, [draft])
+
   const sendDisabledReason = useMemo(() => {
     if (uploading) return '正在上传附件，请稍候'
+    if (compacting || pending === 'compact') return '正在压缩上下文，请稍候'
+    if (isCompactDraft) {
+      if (task.engine !== 'pi') return '/compact 仅支持 Pi 引擎'
+      if (isBusyState) return '请等待当前回合结束或先停止后再执行 /compact'
+      if (pending) return '正在处理当前请求，请稍候'
+      return ''
+    }
     if (images.length > 0 && !visionSupported) return '当前引擎或模型不支持图片输入，请先移除附件'
     if (reached) return '已触及预算上限，请调整限额或设为无限制'
     if (state === 'QUEUED') return '任务排队中，暂不可发送新消息'
@@ -163,13 +185,19 @@ export function Composer({
     if (pending) return '正在处理当前请求，请稍候'
     if (!draft.trim()) return '请输入指令内容后发送'
     return ''
-  }, [uploading, images.length, visionSupported, reached, state, pending, draft])
+  }, [uploading, compacting, pending, isCompactDraft, task.engine, isBusyState, images.length, visionSupported, reached, state, draft])
 
   const canSend = !sendDisabledReason
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     // 严格保护中文输入法选词，避免回车误发送
     if (e.nativeEvent.isComposing || e.keyCode === 229) return
+
+    if (e.key === 'Tab' && showSlashMenu) {
+      e.preventDefault()
+      onDraftChange('/compact ')
+      return
+    }
 
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
@@ -259,6 +287,20 @@ export function Composer({
         disabled: !!pending,
         onSelect: () => sourceInputRef.current?.click(),
       },
+      {
+        id: 'compact-context',
+        label: '压缩上下文 (/compact)',
+        description: '摘要较早对话记录，释放上下文窗口',
+        icon: <Minimize2 size={14} />,
+        disabled: task.engine !== 'pi' || isBusyState || compacting || !!pending,
+        disabledReason:
+          task.engine !== 'pi'
+            ? '仅 Pi 引擎支持上下文压缩'
+            : compacting
+              ? '正在压缩上下文…'
+              : '请等待当前回合结束或先停止后再压缩',
+        onSelect: () => onCompact(),
+      },
     ]
     if (templates.length > 0) {
       items.push({ type: 'divider', id: 'div-tpl' })
@@ -277,7 +319,7 @@ export function Composer({
       }
     }
     return items
-  }, [visionSupported, uploading, pending, task.engine, templates, draft, onDraftChange, textareaRef])
+  }, [visionSupported, uploading, pending, task.engine, isBusyState, compacting, onCompact, templates, draft, onDraftChange, textareaRef])
 
   const engineOptions = useMemo<SelectOption<Engine>[]>(
     () =>
@@ -344,7 +386,7 @@ export function Composer({
         onDrop={handleDrop}
       >
         {/* 上层上下文条：节点胶囊 + 上下文窗口用量 + 预算提示（仅 Worker）+ 待发图片 */}
-        {(task.nodes.length > 0 || currentModel || images.length > 0 || reached) && (
+        {(task.nodes.length > 0 || currentModel || images.length > 0 || reached || compacting) && (
           <div className="flex flex-col gap-2 border-b border-[var(--border-subtle)] px-3 py-2">
             {/* Worker 专属预算触顶琥珀色提示条 */}
             {reached && !isMaster && (
@@ -417,16 +459,38 @@ export function Composer({
                 )
               })}
 
+              {(compacting || pending === 'compact') && (
+                <span className="inline-flex h-6 items-center gap-1.5 rounded-full border border-[color-mix(in_srgb,var(--accent-indigo)_45%,var(--border-default))] bg-[color-mix(in_srgb,var(--accent-indigo)_12%,transparent)] px-2.5 text-[11.5px] font-medium text-[var(--accent-indigo)]">
+                  <LoaderCircle size={12} className="spin" />
+                  <span>{compactingAuto ? '正在自动压缩上下文…' : '正在压缩上下文…'}</span>
+                </span>
+              )}
+
               {currentModel && (
-                <Tooltip content="最近一轮上下文输入（含缓存）与模型窗口上限">
-                  <span className="numeric ml-auto inline-flex h-6 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-2.5 text-[11px] text-[var(--text-secondary)]">
-                    <span>上下文</span>
-                    <span className="text-[var(--text-primary)]">
-                      {contextUsed !== undefined ? formatTokens(contextUsed) : '0'} / {formatTokens(currentModel.context_window)}
+                <div className="ml-auto flex items-center gap-1.5">
+                  <Tooltip content="最近一轮上下文输入（含缓存）与模型窗口上限">
+                    <span className="numeric inline-flex h-6 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-2.5 text-[11px] text-[var(--text-secondary)]">
+                      <span>上下文</span>
+                      <span className="text-[var(--text-primary)]">
+                        {contextUsed !== undefined ? formatTokens(contextUsed) : '0'} / {formatTokens(currentModel.context_window)}
+                      </span>
+                      {contextRatio !== null && <span className="text-[var(--text-muted)]">({contextRatio}%)</span>}
                     </span>
-                    {contextRatio !== null && <span className="text-[var(--text-muted)]">({contextRatio}%)</span>}
-                  </span>
-                </Tooltip>
+                  </Tooltip>
+                  {task.engine === 'pi' && !isBusyState && !compacting && (
+                    <Tooltip content="压缩上下文 (/compact)">
+                      <button
+                        type="button"
+                        disabled={!!pending}
+                        onClick={() => onCompact()}
+                        className="inline-flex h-6 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-2 text-[11px] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                      >
+                        <Minimize2 size={11} />
+                        <span>压缩</span>
+                      </button>
+                    </Tooltip>
+                  )}
+                </div>
               )}
             </div>
 
@@ -470,6 +534,32 @@ export function Composer({
           </div>
         )}
 
+        {/* 斜杠指令提示栏 */}
+        {showSlashMenu && (
+          <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface-2)]/80 px-3 py-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                if (task.engine === 'pi' && !isBusyState && !compacting && !pending) {
+                  onDraftChange('')
+                  onCompact()
+                } else {
+                  onDraftChange('/compact ')
+                  textareaRef.current?.focus()
+                }
+              }}
+              className="flex w-full items-center justify-between gap-2 rounded-[6px] px-2 py-1 text-left text-[12px] hover:bg-[var(--bg-surface-3)]"
+            >
+              <span className="flex items-center gap-2">
+                <Minimize2 size={13} className="text-[var(--accent-indigo)]" />
+                <code className="numeric font-semibold text-[var(--text-primary)]">/compact</code>
+                <span className="text-[var(--text-secondary)]">压缩当前会话上下文（可附带保留重点说明）</span>
+              </span>
+              <span className="text-[11px] text-[var(--text-muted)]">Tab 补全 · Enter 执行</span>
+            </button>
+          </div>
+        )}
+
         {/* 中层自适应输入框 */}
         <textarea
           ref={textareaRef}
@@ -478,10 +568,12 @@ export function Composer({
           aria-label="输入给智能体的消息"
           placeholder={
             isRunning
-              ? mode === 'steer'
-                ? '输入插话指令，立即引导当前运行中的智能体…'
-                : '输入追问消息，将在当前回合结束后自动执行…'
-              : '输入复现指令、分析目标，或拖入图片/源码文件…'
+              ? mode === 'interrupt-prompt'
+                ? '输入新指令，立即中止当前生成并马上执行…'
+                : mode === 'steer'
+                  ? '输入插话指令，在当前步骤结束后立刻转向引导…'
+                  : '输入追问消息，将在当前回合结束后自动执行…'
+              : '输入复现指令、/compact 压缩上下文，或拖入图片/源码文件…'
           }
           value={draft}
           onChange={(e) => {
@@ -617,20 +709,33 @@ export function Composer({
           <div className="flex items-center gap-2">
             {isRunning && (
               <div className="sbox-segments" role="group" aria-label="运行中消息投递模式">
-                <button
-                  type="button"
-                  aria-pressed={mode === 'steer'}
-                  onClick={() => onModeChange('steer')}
-                >
-                  插话引导
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={mode === 'follow-up'}
-                  onClick={() => onModeChange('follow-up')}
-                >
-                  排队追问
-                </button>
+                <Tooltip content="立即中止当前思考/输出，并马上发送新指令">
+                  <button
+                    type="button"
+                    aria-pressed={mode === 'interrupt-prompt'}
+                    onClick={() => onModeChange('interrupt-prompt')}
+                  >
+                    打断发送
+                  </button>
+                </Tooltip>
+                <Tooltip content="不中断当前步骤，在下一步开始前立即注入引导">
+                  <button
+                    type="button"
+                    aria-pressed={mode === 'steer'}
+                    onClick={() => onModeChange('steer')}
+                  >
+                    插话引导
+                  </button>
+                </Tooltip>
+                <Tooltip content="等待当前完整回合结束后自动发送">
+                  <button
+                    type="button"
+                    aria-pressed={mode === 'follow-up'}
+                    onClick={() => onModeChange('follow-up')}
+                  >
+                    排队追问
+                  </button>
+                </Tooltip>
               </div>
             )}
 

@@ -4,13 +4,13 @@ Linux local-first sandbox control plane. A single host daemon (`sboxd`) owns tas
 
 ## Wire contract
 
-Authenticated same-origin REST APIs live under `/api/v1`. Authentication uses either an `Authorization: Bearer` token or an `HttpOnly` session cookie issued by `POST /api/v1/login` (`{"token":"…"}`). Login issues a unique 12-hour cookie; `POST /api/v1/logout` durably revokes its digest and closes all active event streams and terminal sessions bound to that cookie.
+Authenticated same-origin REST APIs live under `/api/v1`. Authentication uses either an `Authorization: Bearer` credential or an `HttpOnly` session cookie issued by `POST /api/v1/login` (`{"password":"…"}`, backwards-compatible with `{"token":"…"}`) with per-IP brute-force rate limiting. Login issues a unique 12-hour cookie; `POST /api/v1/logout` durably revokes its digest and closes all active event streams and terminal sessions bound to that cookie.
 
 Task IDs and node/exec/snapshot identifiers are opaque safe path segments. Core routes:
 
 - `GET /api/v1/capabilities` — reports local host prerequisites.
 - `GET/POST /api/v1/tasks`, `GET/PATCH/DELETE /api/v1/tasks/{id}` — task lifecycle and configuration (`nodes[].source_read_only` protects `/workspace/src` per node).
-- `POST /api/v1/tasks/{id}/{prompt,steer,follow-up,interrupt,resume,release}` — messaging, interruption, budget resumption, and idle resource release. Message payloads accept `{"text":"…","attachment_ids":[]}`.
+- `POST /api/v1/tasks/{id}/{prompt,steer,follow-up,interrupt-prompt,interrupt,compact,resume,release}` — messaging, atomic interrupt-and-prompt, interruption, context compaction (`/compact`), budget resumption, and idle resource release. Message payloads accept `{"text":"…","attachment_ids":[]}`.
 - `GET/POST /api/v1/tasks/{id}/snapshots`, `DELETE /api/v1/tasks/{id}/snapshots/{snapshot}`, `POST /api/v1/tasks/{id}/snapshots/{snapshot}/restore` — snapshot management (`POST` takes `{"tag":"…"}`).
 - `GET /api/v1/tasks/{id}/events` — ordered event replay. Supports `since_seq=n` (forward replay) as well as `tail=1` and `before_seq=n` (reverse history pagination). Returns at most 128 events per page within a 512 KiB payload budget (one larger event may occupy a page). Response headers include `X-Sbox-Has-More`, `X-Sbox-Oldest-Seq`, and `X-Sbox-Latest-Seq`.
 - `GET /api/v1/tasks/{id}/stream?since_seq=n` — WebSocket equivalent. Opting into `format=batch-v1` delivers either a single event object or an ordered JSON array of up to 128 already-committed events with no artificial batching timer.

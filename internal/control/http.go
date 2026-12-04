@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"log"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -71,6 +73,64 @@ func sameOrigin(r *http.Request) bool {
 	u, e := url.Parse(origin)
 	return e == nil && u.Host == r.Host && ((u.Scheme == "http" && r.TLS == nil) || (u.Scheme == "https" && r.TLS != nil))
 }
+type loginGuard struct {
+	mu      sync.Mutex
+	buckets map[string][]time.Time
+}
+
+func newLoginGuard() *loginGuard {
+	return &loginGuard{buckets: map[string][]time.Time{}}
+}
+
+func (g *loginGuard) allow(ip string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := time.Now()
+	cutoff := now.Add(-time.Minute)
+	list := g.buckets[ip]
+	kept := list[:0]
+	for _, ts := range list {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) == 0 {
+		delete(g.buckets, ip)
+		return true
+	}
+	g.buckets[ip] = kept
+	return len(kept) < 10
+}
+
+func (g *loginGuard) fail(ip string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := time.Now()
+	cutoff := now.Add(-time.Minute)
+	list := g.buckets[ip]
+	kept := list[:0]
+	for _, ts := range list {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	g.buckets[ip] = append(kept, now)
+}
+
+func (g *loginGuard) clear(ip string) {
+	g.mu.Lock()
+	delete(g.buckets, ip)
+	g.mu.Unlock()
+}
+
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
 func (c *Core) cookie(expires string) string {
 	mac := hmac.New(sha256.New, []byte(c.Token))
 	mac.Write([]byte("session/" + expires))
@@ -99,16 +159,31 @@ func (c *Core) HTTP(assets fs.FS) http.Handler {
 	mux.HandleFunc("GET /api/v1/settings", c.settings)
 	mux.HandleFunc("PATCH /api/v1/settings", c.settings)
 	mux.HandleFunc("GET /api/v1/events/global", c.globalEvents)
+	guard := newLoginGuard()
 	mux.HandleFunc("POST /api/v1/login", func(w http.ResponseWriter, r *http.Request) {
-		var in struct{ Token string }
+		ip := clientIP(r)
+		if !guard.allow(ip) {
+			jsonOut(w, 429, map[string]string{"error": "登录尝试过于频繁，请一分钟后重试"})
+			return
+		}
+		var in struct {
+			Password string `json:"password"`
+			Token    string `json:"token"`
+		}
 		if e := body(w, r, &in); e != nil {
 			fail(w, e)
 			return
 		}
-		if !equal(in.Token, c.Token) {
-			jsonOut(w, 401, map[string]string{"error": "invalid access token"})
+		secret := in.Password
+		if secret == "" {
+			secret = in.Token
+		}
+		if !equal(secret, c.Token) {
+			guard.fail(ip)
+			jsonOut(w, 401, map[string]string{"error": "密码错误，请重试"})
 			return
 		}
+		guard.clear(ip)
 		expiry := time.Now().Add(12 * time.Hour)
 		http.SetCookie(w, &http.Cookie{Name: "sbox_session", Value: c.cookie(strconv.FormatInt(expiry.Unix(), 10) + "." + state.ID()), Path: "/api/v1", HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil, Expires: expiry})
 		w.WriteHeader(204)
@@ -205,7 +280,7 @@ func (c *Core) HTTP(assets fs.FS) http.Handler {
 			if r.URL.Path != "/api/v1/login" && !bearer {
 				cookie, expiry, ok := c.browserCookie(r)
 				if !ok || c.Store.SessionRevoked(cookie) {
-					jsonOut(w, 401, map[string]string{"error": "access token required"})
+					jsonOut(w, 401, map[string]string{"error": "请先登录工作台"})
 					return
 				}
 				if websocket.IsWebSocketUpgrade(r) {
@@ -336,6 +411,17 @@ func (c *Core) task(w http.ResponseWriter, r *http.Request) {
 			Attachments []string `json:"attachment_ids"`
 		}
 		if e = body(w, r, &in); e == nil {
+			trimmed := strings.TrimSpace(in.Text)
+			if rest == "prompt" && len(in.Attachments) == 0 && (trimmed == "/compact" || strings.HasPrefix(trimmed, "/compact ")) {
+				instr := strings.TrimSpace(strings.TrimPrefix(trimmed, "/compact"))
+				res, err := c.compact(r.Context(), id, instr)
+				if err != nil {
+					fail(w, err)
+					return
+				}
+				jsonOut(w, 200, res)
+				return
+			}
 			var queued bool
 			queued, e = c.dispatch(r.Context(), id, rest, in.Text, in.Attachments)
 			if queued && e == nil {
@@ -343,6 +429,35 @@ func (c *Core) task(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+	case "POST interrupt-prompt":
+		var in struct {
+			Text        string
+			Attachments []string `json:"attachment_ids"`
+		}
+		if e = body(w, r, &in); e == nil {
+			var queued bool
+			queued, e = c.interruptAndPrompt(r.Context(), id, in.Text, in.Attachments)
+			if queued && e == nil {
+				jsonOut(w, 202, map[string]string{"state": "QUEUED"})
+				return
+			}
+		}
+	case "POST compact":
+		var in struct {
+			Instructions string `json:"instructions"`
+		}
+		if r.ContentLength != 0 {
+			if e = body(w, r, &in); e != nil {
+				break
+			}
+		}
+		res, err := c.compact(r.Context(), id, in.Instructions)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		jsonOut(w, 200, res)
+		return
 	case "POST release":
 		b := c.box(id)
 		b.op.Lock()

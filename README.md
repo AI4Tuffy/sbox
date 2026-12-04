@@ -80,7 +80,7 @@ make build
 ./bin/sboxd -listen 127.0.0.1:8173 -data ./state
 ```
 
-- 首次启动会在数据目录自动生成高熵管理员令牌文件 `state/admin-token`（也可通过环境变量 `SBOX_ADMIN_TOKEN` 预设，长度不少于 16 字节）。
+- 工作台采用**密码登录**：推荐通过环境变量 `SBOX_PASSWORD` 设置登录密码（不少于 6 位，兼容旧版 `SBOX_ADMIN_TOKEN`）；未设置时首次启动会自动生成密码文件 `state/admin-token`。
 - 浏览器访问 `http://127.0.0.1:8173`，输入令牌登录工作台。退出登录会立即吊销当前会话 Cookie 并断开关联的事件流与终端连接。
 
 ### 3. 前端独立开发与校验（可选）
@@ -107,7 +107,7 @@ npm --prefix web run dev
 
 ```bash
 export SBOX_URL=http://127.0.0.1:8173
-export SBOX_ADMIN_TOKEN="$(cat state/admin-token)"
+export SBOX_PASSWORD="$(cat state/admin-token)"
 ./bin/sbox-mcp
 ```
 

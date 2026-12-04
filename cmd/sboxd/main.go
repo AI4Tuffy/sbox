@@ -161,16 +161,30 @@ func run() error {
 	if e = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); e != nil {
 		return errors.New("another daemon owns this directory")
 	}
-	token := os.Getenv("SBOX_ADMIN_TOKEN")
+	token := os.Getenv("SBOX_PASSWORD")
+	passwordMode := token != ""
+	if token == "" {
+		token = os.Getenv("SBOX_ADMIN_PASSWORD")
+		passwordMode = token != ""
+	}
+	_ = os.Unsetenv("SBOX_PASSWORD")
+	_ = os.Unsetenv("SBOX_ADMIN_PASSWORD")
+	if token == "" {
+		token = os.Getenv("SBOX_ADMIN_TOKEN")
+	}
 	if token == "" {
 		token, e = storedAdminToken(root)
 		if e != nil {
 			return e
 		}
-		log.Printf("workbench login token file %s", filepath.Join(root, "admin-token"))
+		log.Printf("workbench login password file %s", filepath.Join(root, "admin-token"))
 	}
-	if len(token) < 16 {
-		return errors.New("admin token must contain at least 16 bytes")
+	if passwordMode {
+		if len(token) < 6 {
+			return errors.New("SBOX_PASSWORD must contain at least 6 characters")
+		}
+	} else if len(token) < 16 {
+		return errors.New("admin token must contain at least 16 bytes (or set SBOX_PASSWORD with at least 6 characters)")
 	}
 	db, e := state.Open(filepath.Join(root, "sbox.sqlite3"))
 	if e != nil {

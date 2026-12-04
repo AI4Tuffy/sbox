@@ -48,6 +48,8 @@ export type FeedState = {
   deliverablesVersion: number
   reportsVersion: number
   contextUsed: number | undefined
+  compacting: boolean
+  compactingAuto: boolean
   checkpointError: string
   budgetHit: boolean
   oldestSeq: number | null
@@ -68,7 +70,7 @@ const emptyTelemetry: Telemetry = {
 }
 
 const maxPreview = 32 * 1024
-const pageLimit = 256
+const pageLimit = 120
 const maximumPending = 2048
 const maximumPendingBytes = 4 * 1024 * 1024
 const knownStates = new Set<string>(['QUEUED', 'IDLE', 'RUNNING', 'INTERRUPTING', 'PAUSED', 'FAILED'])
@@ -589,6 +591,54 @@ function applyEvents(events: readonly WireEvent[], runtime: ReducerRuntime, ctx:
       continue
     }
 
+    // 6b. 上下文压缩事件（手动 /compact 与自动压缩）
+    if (kind === 'compaction_started') {
+      finalizeAllSlots()
+      if (!ctx.isHistorical) {
+        changed.compacting = true
+        changed.compactingAuto = outer.auto === true
+      }
+      continue
+    }
+    if (kind === 'compaction_finished') {
+      finalizeAllSlots()
+      if (!ctx.isHistorical) {
+        changed.compacting = false
+        changed.compactingAuto = false
+      }
+      const tokensBefore = numeric(outer.tokens_before) ?? numeric(outer.tokensBefore)
+      const isAuto = outer.auto === true
+      const prefix = isAuto ? '系统已自动压缩上下文' : '已压缩当前会话上下文'
+      const detail = tokensBefore ? `${prefix}（压缩前约 ${tokensBefore.toLocaleString()} tokens）` : prefix
+      setBlock({
+        id: `event:${event.seq}`,
+        kind: 'notice',
+        at: event.at,
+        label: STREAM_LABELS.compacted,
+        text: detail,
+        live: false,
+        failed: false,
+      })
+      continue
+    }
+    if (kind === 'compaction_failed') {
+      finalizeAllSlots()
+      if (!ctx.isHistorical) {
+        changed.compacting = false
+        changed.compactingAuto = false
+      }
+      setBlock({
+        id: `event:${event.seq}`,
+        kind: 'notice',
+        at: event.at,
+        label: STREAM_LABELS.compactionFailed,
+        text: textValue(outer.error) ?? textValue(outer.text) ?? '压缩过程中发生错误',
+        live: false,
+        failed: true,
+      })
+      continue
+    }
+
     // 7. 用户消息事件
     if (kind.startsWith('user_') || kind === 'prompt' || kind === 'steer' || kind === 'follow_up') {
       finalizeAllSlots()
@@ -598,13 +648,19 @@ function applyEvents(events: readonly WireEvent[], runtime: ReducerRuntime, ctx:
         ? outer.attachment_ids.filter((id): id is string => typeof id === 'string' && /^[a-f0-9]{24}$/.test(id))
         : undefined
       if (!text && (!attachments || attachments.length === 0)) continue
+      const label =
+        kind === 'steer'
+          ? STREAM_LABELS.userSteer
+          : kind === 'follow_up'
+            ? STREAM_LABELS.userFollowUp
+            : STREAM_LABELS.user
       setBlock({
         id: `event:${event.seq}`,
         kind: 'message',
         at: event.at,
         text,
         live: false,
-        label: STREAM_LABELS.user,
+        label,
         role: 'user',
         attachments: attachments?.length ? attachments : undefined,
       })
@@ -624,8 +680,54 @@ function applyEvents(events: readonly WireEvent[], runtime: ReducerRuntime, ctx:
       const rawType = eventName(textValue(outer.type) ?? '')
       if (!rawType) continue
 
+      // Pi 自动上下文压缩状态帧
+      if (rawType === 'auto_compaction_start') {
+        finalizeAllSlots()
+        if (!ctx.isHistorical) {
+          changed.compacting = true
+          changed.compactingAuto = true
+        }
+        continue
+      }
+      if (rawType === 'auto_compaction_end') {
+        finalizeAllSlots()
+        if (!ctx.isHistorical) {
+          changed.compacting = false
+          changed.compactingAuto = false
+        }
+        const resultObj = object(outer.result)
+        const tokensBefore = numeric(resultObj.tokensBefore) ?? numeric(outer.tokensBefore)
+        const errMsg = textValue(outer.errorMessage) ?? textValue(outer.error)
+        const aborted = outer.aborted === true
+        if (errMsg) {
+          setBlock({
+            id: `event:${event.seq}`,
+            kind: 'notice',
+            at: event.at,
+            label: STREAM_LABELS.compactionFailed,
+            text: errMsg,
+            live: false,
+            failed: true,
+          })
+        } else if (!aborted) {
+          const detail = tokensBefore
+            ? `系统已自动压缩上下文（压缩前约 ${tokensBefore.toLocaleString()} tokens）`
+            : '系统已自动压缩上下文'
+          setBlock({
+            id: `event:${event.seq}`,
+            kind: 'notice',
+            at: event.at,
+            label: STREAM_LABELS.compacted,
+            text: detail,
+            live: false,
+            failed: false,
+          })
+        }
+        continue
+      }
+
       // 显式忽略协议内部控制帧
-      if (ignoredAgentRawTypes.has(rawType) || rawType.startsWith('auto_compaction_')) {
+      if (ignoredAgentRawTypes.has(rawType)) {
         continue
       }
 
@@ -900,6 +1002,8 @@ export function createFeed() {
     deliverablesVersion: 0,
     reportsVersion: 0,
     contextUsed: undefined,
+    compacting: false,
+    compactingAuto: false,
     checkpointError: '',
     budgetHit: false,
     oldestSeq: null,
@@ -1098,9 +1202,29 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
       const mergedBlocks = new Map(latest.blocks)
       const prependedIds: string[] = []
 
-      for (const id of pageIds) {
+      for (let i = 0; i < pageIds.length; i++) {
+        const id = pageIds[i]!
         const olderBlock = pageBlocks.get(id)
         if (!olderBlock) continue
+        // 若旧页最后一个流式分片与当前页第一个流式分片同属一条未闭合的助手消息/思考块，无缝拼接
+        if (i === pageIds.length - 1 && latest.ids.length > 0 && id.startsWith('stream:')) {
+          const firstCurrentId = latest.ids[0]!
+          const firstCurrent = mergedBlocks.get(firstCurrentId)
+          if (
+            firstCurrent &&
+            firstCurrentId.startsWith('stream:') &&
+            firstCurrent.kind === olderBlock.kind &&
+            firstCurrent.role === olderBlock.role &&
+            (olderBlock.kind === 'thinking' || olderBlock.role === 'assistant')
+          ) {
+            mergedBlocks.set(firstCurrentId, {
+              ...firstCurrent,
+              at: olderBlock.at || firstCurrent.at,
+              text: olderBlock.text + firstCurrent.text,
+            })
+            continue
+          }
+        }
         const existing = mergedBlocks.get(id)
         if (existing) {
           if (olderBlock.kind === 'exec' && existing.kind === 'exec') {
@@ -1235,6 +1359,13 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
           baseState: current,
           stageTelemetry,
         })
+        if (changed.state && changed.state !== 'RUNNING') {
+          for (const [bid, blk] of blocks.entries()) {
+            if (blk.live) blocks.set(bid, { ...blk, live: false })
+          }
+          liveRuntime.activeBlocks.clear()
+          liveRuntime.pendingSlots.clear()
+        }
         const firstSeq = taskEvents[0]!.seq
         const lastSeq = taskEvents.at(-1)!.seq
         seq = Math.max(lastSeq, latestHeader ?? lastSeq)

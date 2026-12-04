@@ -73,6 +73,7 @@ type Handler struct {
 	Task, Token string
 	Config      Config
 	Pause       func()
+	TurnContext func() context.Context
 	Client      *http.Client
 }
 
@@ -271,6 +272,12 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer settle()
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	if h.TurnContext != nil {
+		if turnCtx := h.TurnContext(); turnCtx != nil {
+			stopTurn := context.AfterFunc(turnCtx, cancel)
+			defer stopTurn()
+		}
+	}
 	upstream, e := http.NewRequestWithContext(ctx, "POST", endpoint(c.Origin, r.URL.RequestURI()), bytes.NewReader(raw))
 	if e != nil {
 		panic(e)

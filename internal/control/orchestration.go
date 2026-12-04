@@ -21,7 +21,11 @@ func (c *Core) StartOrchestration() error {
 	if e := os.MkdirAll(c.workspace("master"), 0700); e != nil {
 		return e
 	}
-	if e := c.Store.BootOrchestration(worker.Profile.ID, master.Profile.ID, worker.Profile.DefaultThinking, master.Profile.DefaultThinking); e != nil {
+	masterThinking := master.Profile.DefaultThinking
+	if masterThinking == "high" || masterThinking == "xhigh" {
+		masterThinking = "low"
+	}
+	if e := c.Store.BootOrchestration(worker.Profile.ID, master.Profile.ID, worker.Profile.DefaultThinking, masterThinking); e != nil {
 		return e
 	}
 	deletions, e := c.Store.Deletions()

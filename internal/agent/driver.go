@@ -140,7 +140,11 @@ func (s *Session) Start() error {
 					s.cmd.Process.Kill()
 					return
 				}
-				data = append(json.RawMessage(nil), line...)
+				if s.engine == "pi" && res.Type == "message_update" {
+					data = compactPiMessageUpdate(line)
+				} else {
+					data = append(json.RawMessage(nil), line...)
+				}
 				if s.engine == "claude" && res.Type == "result" {
 					s.mu.Lock()
 					s.claudeBusy = false
@@ -225,6 +229,28 @@ func completedPiTurn(data []byte) int64 {
 	}
 	return 0
 }
+// compactPiMessageUpdate strips the redundant full accumulated "message" snapshot
+// that Pi attaches to every token delta, cutting persisted event size by ~50-100x
+// while preserving assistantMessageEvent and type verbatim.
+func compactPiMessageUpdate(line []byte) json.RawMessage {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(line, &raw); err != nil {
+		return append(json.RawMessage(nil), line...)
+	}
+	if _, hasMsg := raw["message"]; !hasMsg {
+		return append(json.RawMessage(nil), line...)
+	}
+	if _, hasAME := raw["assistantMessageEvent"]; !hasAME {
+		return append(json.RawMessage(nil), line...)
+	}
+	delete(raw, "message")
+	trimmed, err := json.Marshal(raw)
+	if err != nil {
+		return append(json.RawMessage(nil), line...)
+	}
+	return trimmed
+}
+
 func (s *Session) write(v any) error { return s.writeWithin(v, time.Second) }
 func (s *Session) writeWithin(v any, timeout time.Duration) error {
 	s.writer.Lock()
@@ -259,10 +285,21 @@ func claudeUser(text string) any {
 	return map[string]any{"type": "user", "message": map[string]string{"role": "user", "content": text}}
 }
 func (s *Session) Prompt(text string) error { return s.send("prompt", text) }
-func (s *Session) Steer(text string) error  { return s.send("steer", text) }
+func (s *Session) Steer(text string) error {
+	if s.engine == "pi" {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := s.rpcAny(ctx, "steer", map[string]any{"message": text}, 5*time.Second)
+		return err
+	}
+	return s.send("steer", text)
+}
 func (s *Session) FollowUp(text string) error {
 	if s.engine == "pi" {
-		return s.send("follow_up", text)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := s.rpcAny(ctx, "follow_up", map[string]any{"message": text}, 5*time.Second)
+		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -295,6 +332,14 @@ func (s *Session) NextFollowUp() (bool, error) {
 	return true, s.writeLocked(claudeUser(text), time.Second)
 }
 func (s *Session) rpc(ctx context.Context, kind string, fields map[string]string) (json.RawMessage, error) {
+	anyFields := make(map[string]any, len(fields)+2)
+	for k, v := range fields {
+		anyFields[k] = v
+	}
+	return s.rpcAny(ctx, kind, anyFields, time.Second)
+}
+
+func (s *Session) rpcAny(ctx context.Context, kind string, fields map[string]any, writeTimeout time.Duration) (json.RawMessage, error) {
 	s.mu.Lock()
 	s.seq++
 	id := fmt.Sprintf("ctl-%d", s.seq)
@@ -303,7 +348,7 @@ func (s *Session) rpc(ctx context.Context, kind string, fields map[string]string
 	s.mu.Unlock()
 	defer func() { s.mu.Lock(); delete(s.pending, id); s.mu.Unlock() }()
 	if fields == nil {
-		fields = map[string]string{}
+		fields = map[string]any{}
 	}
 	fields["id"] = id
 	fields["type"] = kind
@@ -311,7 +356,7 @@ func (s *Session) rpc(ctx context.Context, kind string, fields map[string]string
 	if s.engine == "claude" {
 		payload = map[string]any{"type": "control_request", "request_id": id, "request": map[string]string{"subtype": kind}}
 	}
-	if e := s.write(payload); e != nil {
+	if e := s.writeWithin(payload, writeTimeout); e != nil {
 		return nil, e
 	}
 	select {
@@ -326,6 +371,7 @@ func (s *Session) rpc(ctx context.Context, kind string, fields map[string]string
 		return nil, errors.New("agent has exited")
 	}
 }
+
 func (s *Session) Abort(ctx context.Context) error {
 	if s.engine == "claude" {
 		s.mu.Lock()
@@ -335,10 +381,46 @@ func (s *Session) Abort(ctx context.Context) error {
 		_, e := s.rpc(ctx, "interrupt", nil)
 		return e
 	}
-	bash := make(chan error, 1)
-	go func() { _, e := s.rpc(ctx, "abort_bash", nil); bash <- e }()
+	// abort_bash is best-effort: when Pi is thinking or streaming without an active
+	// bash tool call, Pi returns an error for abort_bash which must not fail Abort.
+	bash := make(chan struct{})
+	go func() {
+		defer close(bash)
+		bashCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
+		defer cancel()
+		_, _ = s.rpc(bashCtx, "abort_bash", nil)
+	}()
 	_, e := s.rpc(ctx, "abort", nil)
-	return errors.Join(e, <-bash)
+	select {
+	case <-bash:
+	case <-ctx.Done():
+	}
+	return e
+}
+
+type CompactResult struct {
+	Summary          string `json:"summary,omitempty"`
+	FirstKeptEntryID string `json:"firstKeptEntryId,omitempty"`
+	TokensBefore     int64  `json:"tokensBefore,omitempty"`
+}
+
+func (s *Session) Compact(ctx context.Context, instructions string) (CompactResult, error) {
+	var out CompactResult
+	if s.engine != "pi" {
+		return out, errors.New("context compaction requires Pi")
+	}
+	fields := map[string]any{}
+	if instructions != "" {
+		fields["customInstructions"] = instructions
+	}
+	data, err := s.rpcAny(ctx, "compact", fields, 5*time.Second)
+	if err != nil {
+		return out, err
+	}
+	if len(data) > 0 {
+		_ = json.Unmarshal(data, &out)
+	}
+	return out, nil
 }
 func (s *Session) SessionPath(ctx context.Context) (string, error) {
 	st, e := s.piState(ctx)
@@ -461,6 +543,12 @@ func (s *Session) SendImages(kind, text string, images []Image) error {
 	}
 	if kind == "follow-up" {
 		kind = "follow_up"
+	}
+	if kind == "steer" || kind == "follow_up" {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_, err := s.rpcAny(ctx, kind, map[string]any{"message": text, "images": images}, 15*time.Second)
+		return err
 	}
 	return s.writeWithin(map[string]any{"type": kind, "message": text, "images": images}, 15*time.Second)
 }
