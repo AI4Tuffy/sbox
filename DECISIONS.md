@@ -96,3 +96,5 @@ Session 收到 Home 后，浏览器队列中可能仍有一个旧的贴底滚动
 Task prompt admission publishes RUNNING after the configured nodes and agent are live. Interrupt admission immediately revokes an in-flight start and coalesces concurrent pause requests. SQLite commits and guest cancellation run outside the task resource lock. An interrupt response waits for resource cleanup and the durable final state.
 
 Claude follow-up admission and turn completion share a queue. The driver orders dequeue against interrupt on its stdin writer and clears queued work on revocation. The browser keeps a stable reserved-token row and fixed execution-status columns while real provider receipts and guest logs arrive together.
+
+The 64-node mesh qualification starts sender and receiver programs through the task control socket and the release guest in each L1 node. The host observes receiver, firewall and cgroup counters. The start, interrupt and cleanup paths match normal sbx exec workloads.

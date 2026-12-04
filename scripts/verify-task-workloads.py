@@ -142,22 +142,6 @@ def verify_lab(task, names):
     return endpoints
 
 
-def finish_traffic(processes):
-    for process in processes:
-        if process.poll() is None:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGTERM)
-    deadline = time.monotonic() + 3
-    for process in processes:
-        try:
-            process.wait(timeout=max(0, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-    for process in processes:
-        process.wait(timeout=3)
-
-
 @contextlib.contextmanager
 def observe_mesh_uplinks(bridge):
     def tracked():
@@ -220,25 +204,13 @@ def observe_mesh_uplinks(bridge):
             raise RuntimeError("conntrack changed during the isolated mesh load")
 
 
-def aggregate_load(api, prompt, execute, env, base):
+def aggregate_load(api, prompt, execute, env, base, data):
     bundled = repo / "bin/sbox-qualify-iperf3"
     default_iperf = str(bundled) if os.access(bundled, os.X_OK) else "iperf"
     iperf = shutil.which(os.environ.get("SBOX_QUALIFY_IPERF", default_iperf))
     if not iperf:
         print("UNAVAILABLE install iperf 2 or iperf3 for the isolated task workload", flush=True)
         return 2
-    version = subprocess.run([iperf, "--version"], capture_output=True, text=True, timeout=5)
-    print((version.stdout + version.stderr).strip(), flush=True)
-    help_result = subprocess.run([iperf, "--help"], capture_output=True, text=True, timeout=5)
-    options = set(re.findall(r"(?<![\w-])--[\w-]+", help_result.stdout + help_result.stderr))
-    iperf3 = (version.stdout + version.stderr).lstrip().startswith("iperf 3.")
-    # Only a qualification build with bounded UDP_SEGMENT batches can use
-    # 64-byte datagrams on Linux. Distribution builds remain usable without GSO.
-    gsro = iperf3 and "--gsro" in options and (Path(iperf).resolve() == bundled or os.environ.get("SBOX_QUALIFY_GSRO") == "1")
-    batching = {"--sendmmsg", "--recvmmsg"} <= options
-    sender_batch = ("--gsro",) if gsro else (("--sendmmsg=64",) if batching else ())
-    receiver_batch = ("--recvmmsg=64",) if batching else ()
-    print(f"UDP generator: {sender_batch or 'individual datagrams'}; 64 bytes, 24,000 datagrams/s/pair", flush=True)
     senders = [f"tx-{index:02}" for index in range(PAIR_COUNT)]
     receivers = [f"rx-{index:02}" for index in range(PAIR_COUNT)]
     names = senders + receivers
@@ -246,12 +218,37 @@ def aggregate_load(api, prompt, execute, env, base):
                     "nodes": [{"name": name, "level": "L1"} for name in names]})["id"]
     route = "/" + task
     targets = Path(env.get("SBOX_TARGETS_CGROUP", "/sys/fs/cgroup/sbox.slice/sbox-targets.slice"))
-    processes = []
+    pool = None
+    jobs = []
     try:
         provisioning = time.monotonic()
         prompt(route, 180)
         print(f"MEASURE ready task with {len(names)} production mesh nodes after {time.monotonic() - provisioning:.3f} s", flush=True)
         endpoints = verify_lab(task, names)
+        # Both endpoints run under the same guest agent, UID, seccomp and
+        # executable mounts as a user's sbx exec. Keep the host as an observer.
+        work = data / "tasks" / task / "workspace" / "out"
+        binary = work / "qualification-iperf"
+        shutil.copyfile(iperf, binary)
+        binary.chmod(0o555)
+        guest_tool = "/workspace/out/" + binary.name
+        def tool_info(option):
+            result = execute([guest_tool, option], 5, receivers[0], task)
+            if result["exit_code"] != 0:
+                raise RuntimeError(f"guest benchmark {option}: {result}")
+            return result["head"] + result["tail"]
+
+        version = tool_info("--version")
+        print("Guest executable: " + version.strip(), flush=True)
+        options = set(re.findall(r"(?<![\w-])--[\w-]+", tool_info("--help")))
+        iperf3 = version.lstrip().startswith("iperf 3.")
+        # Only a qualification build with bounded UDP_SEGMENT batches can use
+        # 64-byte datagrams on Linux. Distribution builds remain usable without GSO.
+        gsro = iperf3 and "--gsro" in options and (Path(iperf).resolve() == bundled or os.environ.get("SBOX_QUALIFY_GSRO") == "1")
+        batching = {"--sendmmsg", "--recvmmsg"} <= options
+        sender_batch = ("--gsro",) if gsro else (("--sendmmsg=64",) if batching else ())
+        receiver_batch = ("--recvmmsg=64",) if batching else ()
+        print(f"UDP generator: {sender_batch or 'individual datagrams'}; 64 bytes, 24,000 datagrams/s/pair", flush=True)
         if gsro:
             # Force the kernel to split each bounded write into real frames
             # before nft ingress, and deliver individual datagrams at the far end.
@@ -265,52 +262,49 @@ def aggregate_load(api, prompt, execute, env, base):
                 if not re.search(r"(?m)^\s*" + feature + r": off(?:\s|$)", state):
                     raise RuntimeError(f"could not confirm individual-frame accounting on {name}")
 
-        def launch(name, log, *argv):
-            namespace, _ = endpoints[name]
-            group = targets / identity(task, name, "L1")
-            # Join the already-created compute node cgroup before iperf can send
-            # or receive anything. This fixture never joins the control slice.
-            process = subprocess.Popen(["sh", "-c", 'printf "%s\n" "$$" > "$1/cgroup.procs" || exit; shift; exec "$@"',
-                                        "sbox-qualification", group, "ip", "netns", "exec", namespace, iperf, *argv],
-                                       stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                                       env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
-            processes.append(process)
-            return process
+        # A hash in a throttled node cannot occupy its core until the next
+        # quota period. Independent nodes keep real compute work runnable.
+        parallel = min(len(names), 2 * math.ceil(capacity(targets)))
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=len(names) + parallel)
 
-        parallel = min(len(names), math.ceil(capacity(targets)))
-        with observe_mesh_uplinks(identity(task, "network")), tempfile.TemporaryFile(mode="w+t") as log, concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as pool:
+        def launch(name, *argv):
+            job = pool.submit(execute, [guest_tool, *argv], 45, name, task)
+            jobs.append(job)
+            return job
+
+        def require_active(active):
+            for job in active:
+                if job.done():
+                    raise RuntimeError("guest workload ended before the measurement: " + str(job.result()))
+
+        with observe_mesh_uplinks(identity(task, "network")):
             for name in receivers:
                 _, address = endpoints[name]
-                launch(name, log, "-s", *(() if iperf3 else ("-u",)), "-B", address, "-p", QUALIFICATION_PORT, *receiver_batch)
+                launch(name, "-s", *(() if iperf3 else ("-u", "-w", "512K")), "-B", address, "-p", QUALIFICATION_PORT, *receiver_batch)
             time.sleep(.5)
-            if any(process.poll() is not None for process in processes):
-                log.seek(0)
-                raise RuntimeError("one or more isolated UDP listeners failed to start: " + log.read(8192))
-            clients = []
+            require_active(jobs)
             for sender, receiver in zip(senders, receivers, strict=True):
                 _, source = endpoints[sender]
                 _, destination = endpoints[receiver]
-                clients.append(launch(sender, log, "-u", "-c", destination, "-B", source, "-p", QUALIFICATION_PORT,
-                                      "-l", "64", "-b", "12288000" if iperf3 else "24000pps", "-t", "17", *sender_batch))
+                launch(sender, "-u", "-c", destination, "-B", source, "-p", QUALIFICATION_PORT,
+                       "-l", "64", "-b", "12288000" if iperf3 else "24000pps", "-t", "17", *sender_batch)
             busy = [pool.submit(execute, ["timeout", "16", "nice", "-n", "19", "sha256sum", "/dev/zero"], 20, name, task)
                     for name in names[:parallel]]
             time.sleep(1)
-            if any(process.poll() is not None for process in processes):
-                log.seek(0)
-                raise RuntimeError("one or more isolated UDP flows failed to start: " + log.read(8192))
+            require_active(jobs)
             result = subprocess.run([sys.executable, repo / "scripts/verify-loaded-api.py"], timeout=20,
                                     env=dict(env, SBOX_URL=base, SBOX_LOAD_CGROUP=str(targets), SBOX_LOAD_NETNS=identity(task, "network"),
                                              SBOX_LOAD_RECEIVERS=json.dumps([endpoints[name][0] for name in receivers])))
-            if any(client.poll() is not None for client in clients):
-                raise RuntimeError("an isolated traffic producer exited before the measurement ended")
+            require_active(jobs)
             if any(worker.result(timeout=12)["exit_code"] != 124 for worker in busy):
                 raise RuntimeError("bounded CPU benchmark did not run to timeout")
             return result.returncode
     finally:
         try:
-            finish_traffic(processes)
-        finally:
             api(route + "/interrupt", {})
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True, cancel_futures=True)
 
 
 class Model(http.server.BaseHTTPRequestHandler):
@@ -585,7 +579,7 @@ sys.exit(0 if limited == (sys.argv[1] == "limited") else 1)
                 print(f"MEASURE after OOM: worker={nodes['worker']}, peer exec=0, task={state['state']}", flush=True)
             api(route + "/interrupt", {})
         if gate in {"all", "loaded-api"}:
-            status.append(aggregate_load(api, prompt, execute, env, base))
+            status.append(aggregate_load(api, prompt, execute, env, base, data))
         if gate in {"all", "interrupt"}:
             verify_terminal(api, base, token, data / "tasks")
         if any(code not in {0, 2} for code in status):
