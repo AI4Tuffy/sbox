@@ -61,10 +61,14 @@ func checkpointPiPath(ctx context.Context, s *agent.Session, assistant int64) (s
 	return path, nil
 }
 
-func (c *Core) saveCheckpoint(ctx context.Context, b *live, t state.Task, nodes []*rt.Node, path, tag, snapshotID string, assistant int64) error {
+func (c *Core) saveCheckpoint(ctx context.Context, b *live, t state.Task, nodes []*rt.Node, path, tag, snapshotID string, assistant int64, s *agent.Session) error {
 	session, ok := checkpointSessionName(path)
 	if !ok {
 		return errors.New("unexpected Pi session location")
+	}
+	leaf, err := nativePiLeaf(ctx, s, filepath.Join(filepath.Dir(c.workspace(t.ID)), "agent-sessions"))
+	if err != nil {
+		return err
 	}
 	root := filepath.Join(c.Data, "snapshots", t.ID)
 	if !b.snapshotQuota {
@@ -78,8 +82,7 @@ func (c *Core) saveCheckpoint(ctx context.Context, b *live, t state.Task, nodes 
 	if err := c.Runtime.SnapshotWithPiSession(ctx, nodes, target, session); err != nil {
 		return err
 	}
-	var err error
-	sn.Leaf, err = sessionLeaf(target, sn.Session, assistant)
+	sn.Leaf, err = sessionLeaf(target, sn.Session, assistant, leaf)
 	if err != nil {
 		return errors.Join(err, os.RemoveAll(target))
 	}
@@ -136,7 +139,7 @@ func (c *Core) saveCompletedTurn(id string, b *live, s *agent.Session, assistant
 		err = errors.New("unexpected Pi session location")
 	}
 	if err == nil && l2 && ready {
-		err = c.saveCheckpoint(ctx, b, t, nodes, path, "Pi turn", state.ID(), assistant)
+		err = c.saveCheckpoint(ctx, b, t, nodes, path, "Pi turn", state.ID(), assistant, s)
 	}
 	b.mu.Lock()
 	if err != nil && !(errors.Is(err, context.Canceled) && (b.stopping != nil || c.ctx.Err() != nil)) {
@@ -188,7 +191,7 @@ func (c *Core) checkpoint(ctx context.Context, id, tag, snapID string, create bo
 		if err != nil {
 			return err
 		}
-		return c.saveCheckpoint(ctx, b, t, nodes, path, tag, snapID, 0)
+		return c.saveCheckpoint(ctx, b, t, nodes, path, tag, snapID, 0, s)
 	}
 	cold := s == nil || len(nodes) != len(t.Nodes) || t.State == "FAILED"
 	if t.State != "IDLE" && t.State != "FAILED" {

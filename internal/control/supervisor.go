@@ -317,6 +317,9 @@ func (c *Core) start(ctx context.Context, t state.Task, b *live, restoring bool)
 	} else if t.Engine == "pi" {
 		var err error
 		piSession, err = c.selectedPiSession(t.ID, workspace)
+		if err == nil && piSession == "" {
+			piSession, err = latestPiSession(filepath.Join(filepath.Dir(workspace), "agent-sessions"))
+		}
 		if err != nil {
 			return err
 		}

@@ -1,11 +1,18 @@
 package control
 
 import (
+	"bufio"
+	"context"
+	"encoding/base64"
+	"fmt"
+
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"sbox/internal/agent"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -36,6 +43,56 @@ func (c *Core) selectedPiSession(id, workspace string) (string, error) {
 	return path, nil
 }
 
+// A legacy task may predate the persisted selection. Only its newest complete
+// native transcript can be handed to Pi; an explicit selection stays binding.
+func latestPiSession(directory string) (string, error) {
+	entries, err := os.ReadDir(directory)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var files []os.FileInfo
+	for _, entry := range entries {
+		if entry.Type().IsRegular() && strings.HasSuffix(entry.Name(), ".jsonl") {
+			info, err := entry.Info()
+			if err != nil {
+				return "", err
+			}
+			files = append(files, info)
+		}
+	}
+	slices.SortFunc(files, func(a, b os.FileInfo) int {
+		if order := b.ModTime().Compare(a.ModTime()); order != 0 {
+			return order
+		}
+		return strings.Compare(b.Name(), a.Name())
+	})
+	var invalid error
+	for _, entry := range files {
+		file, err := os.OpenFile(filepath.Join(directory, entry.Name()), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return "", err
+		}
+		scan := archivePiScanner(file)
+		var header piForkHeader
+		valid := scan.Scan() && json.Unmarshal(scan.Bytes(), &header) == nil && header.Type == "session" && header.ID != ""
+		for valid && scan.Scan() {
+			valid = json.Valid(scan.Bytes())
+		}
+		scanErr := scan.Err()
+		if err := file.Close(); err != nil {
+			return "", err
+		}
+		if valid && scanErr == nil {
+			return sessionPrefix + entry.Name(), nil
+		}
+		invalid = fmt.Errorf("invalid native Pi session %s", entry.Name())
+	}
+	return "", invalid
+}
+
 func archivedSession(checkpoint, path string) (*os.File, error) {
 	rel, ok := strings.CutPrefix(path, sessionPrefix)
 	if !ok || !filepath.IsLocal(rel) || !strings.HasSuffix(rel, ".jsonl") {
@@ -57,41 +114,123 @@ func archivedSession(checkpoint, path string) (*os.File, error) {
 	}
 	return file, nil
 }
-func sessionLeaf(checkpoint, path string, expectedAssistant int64) (string, error) {
-	f, e := archivedSession(checkpoint, path)
-	if e != nil {
-		return "", e
+
+// Pi's public HTML export serializes its live SessionManager leaf even when
+// the active entry is an interior node or a sibling was appended more recently.
+func nativePiLeaf(ctx context.Context, s *agent.Session, sessions string) (leaf string, err error) {
+	file, err := os.CreateTemp(sessions, ".sbox-leaf-*")
+	if err != nil {
+		return "", err
+	}
+	defer func() { err = errors.Join(err, file.Close(), os.Remove(file.Name())) }()
+	dir, err := os.Stat(sessions)
+	if err != nil {
+		return "", err
+	}
+	owner := dir.Sys().(*syscall.Stat_t)
+	if err = file.Chown(int(owner.Uid), int(owner.Gid)); err != nil {
+		return "", err
+	}
+	if err = s.ExportHTML(ctx, sessionPrefix+filepath.Base(file.Name())); err != nil {
+		return "", err
+	}
+	return exportedPiLeaf(ctx, file)
+}
+
+func exportedPiLeaf(ctx context.Context, file io.Reader) (string, error) {
+	reader := bufio.NewReader(file)
+	const tag = `script id="session-data" type="application/json">`
+	for {
+		_, err := reader.ReadSlice('<')
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("Pi export session data: %w", err)
+		}
+		prefix, err := reader.Peek(len(tag))
+		if err != nil {
+			return "", err
+		}
+		if string(prefix) == tag {
+			reader.Discard(len(tag))
+			break
+		}
+	}
+	decoder := json.NewDecoder(base64.NewDecoder(base64.StdEncoding, reader))
+	depth := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		token, err := decoder.Token()
+		if err != nil {
+			return "", fmt.Errorf("Pi export leaf: %w", err)
+		}
+		if delimiter, ok := token.(json.Delim); ok {
+			switch delimiter {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			}
+			if depth == 0 {
+				return "", errors.New("Pi export contains no leaf")
+			}
+		} else if depth == 1 && token == "leafId" {
+			var leaf string
+			if err := decoder.Decode(&leaf); err != nil || leaf == "" || len(leaf) > 128 {
+				return "", errors.Join(errors.New("invalid active Pi leaf"), err)
+			}
+			return leaf, nil
+		}
+	}
+}
+
+func sessionLeaf(checkpoint, path string, expectedAssistant int64, selected ...string) (string, error) {
+	f, err := archivedSession(checkpoint, path)
+	if err != nil {
+		return "", err
 	}
 	defer f.Close()
 	scan := archivePiScanner(f)
-	var leaf string
-	var assistant int64
+	assistants := make(map[string]int64)
+	tips := make(map[string]bool)
 	for scan.Scan() {
 		var row struct {
-			Type, ID string
-			Message  struct {
+			Type, ID, ParentID string
+			Message            struct {
 				Role      string
 				Timestamp int64
 			}
 		}
-		if e = json.Unmarshal(scan.Bytes(), &row); e != nil {
-			return "", e
+		if err := json.Unmarshal(scan.Bytes(), &row); err != nil {
+			return "", err
 		}
-		if row.Type != "session" && row.ID != "" {
-			leaf = row.ID
+		if row.Type == "session" || row.ID == "" {
+			continue
 		}
+		stamp := assistants[row.ParentID]
 		if row.Type == "message" && row.Message.Role == "assistant" {
-			assistant = row.Message.Timestamp
+			stamp = row.Message.Timestamp
+		}
+		assistants[row.ID] = stamp
+		tips[row.ID] = true
+		delete(tips, row.ParentID)
+	}
+	if err := scan.Err(); err != nil {
+		return "", err
+	}
+	var leaf string
+	if len(selected) > 0 {
+		leaf = selected[0]
+	} else if len(tips) == 1 {
+		for leaf = range tips {
 		}
 	}
-	if e = scan.Err(); e != nil {
-		return "", e
-	}
-	if leaf == "" {
-		return "", errors.New("no persisted Pi conversation entry")
-	}
-	if expectedAssistant != 0 && assistant != expectedAssistant {
-		return "", errors.New("archived Pi session does not match the completed turn")
+	stamp, exists := assistants[leaf]
+	if !exists || (expectedAssistant != 0 && stamp != expectedAssistant) {
+		return "", errors.New("active Pi entry or its completed turn is absent from the archive")
 	}
 	return leaf, nil
 }

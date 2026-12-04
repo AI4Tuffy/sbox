@@ -372,6 +372,21 @@ func (s *Session) CheckpointPath(ctx context.Context) (string, error) {
 func (s *Session) Switch(ctx context.Context, path string) error {
 	return s.moveSession(ctx, "switch_session", map[string]string{"sessionPath": path})
 }
+func (s *Session) ExportHTML(ctx context.Context, path string) error {
+	data, err := s.rpc(ctx, "export_html", map[string]string{"outputPath": path})
+	if err != nil {
+		return err
+	}
+	var result struct{ Path string }
+	if err := json.Unmarshal(data, &result); err != nil {
+		return err
+	}
+	if result.Path != path {
+		return errors.New("Pi exported an unexpected session path")
+	}
+	return nil
+}
+
 func (s *Session) Clone(ctx context.Context) error {
 	return s.moveSession(ctx, "clone", nil)
 }

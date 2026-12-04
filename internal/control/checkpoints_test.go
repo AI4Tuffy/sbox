@@ -45,11 +45,39 @@ func TestArchivedPiLeafCannotBindToAnEarlierTurn(t *testing.T) {
 	if _, err := sessionLeaf(root, sessionPrefix+name, 7); err == nil {
 		t.Fatal("a stale turn was bound to newer archived state")
 	}
+	sibling := `{"type":"message","id":"sibling","parentId":"first","message":{"role":"assistant","timestamp":11}}` + "\n"
+	if err := os.WriteFile(path, []byte(archive+sibling), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if leaf, err := sessionLeaf(root, sessionPrefix+name, 9, "compacted"); err != nil || leaf != "compacted" {
+		t.Fatalf("active branch shadowed by a later sibling: %s %v", leaf, err)
+	}
+	if _, err := sessionLeaf(root, sessionPrefix+name, 11, "compacted"); err == nil {
+		t.Fatal("accepted the sibling's turn")
+	}
 	if err := os.WriteFile(path, []byte(archive+"{\"type\":"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := sessionLeaf(root, sessionPrefix+name, 9); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("partial archive was accepted: %v", err)
+	}
+}
+
+func TestLegacyColdPiSelectionSkipsTornNewestTranscript(t *testing.T) {
+	dir := t.TempDir()
+	row := `{"type":"session","id":"one","version":3}` + "\n"
+	for i, file := range []struct{ name, data string }{{"older.jsonl", row}, {"newest.jsonl", row + "{"}} {
+		path := filepath.Join(dir, file.name)
+		if err := os.WriteFile(path, []byte(file.data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		at := time.Unix(int64(i), 0)
+		if err := os.Chtimes(path, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := latestPiSession(dir); err != nil || got != sessionPrefix+"older.jsonl" {
+		t.Fatalf("legacy cold selection %q: %v", got, err)
 	}
 }
 
