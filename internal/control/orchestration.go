@@ -63,7 +63,21 @@ func (c *Core) dispatch(ctx context.Context, id, kind, msg string, files []strin
 }
 func (c *Core) runClaim(ctx context.Context, q state.QueuedMessage) error {
 	err := c.admitMessage(ctx, q.ID, "prompt", q.Text, q.Attachments, q.Seq)
-	return errors.Join(err, c.Store.DropClaim(q.ID, q.Seq))
+	if err != nil {
+		return errors.Join(err, c.Store.FailClaim(q.ID, q.Seq, err))
+	}
+	return nil
+}
+
+// An active master consumes pending reports immediately after its current turn.
+func masterWakeDeadline(first, now time.Time, running bool) time.Time {
+	if running {
+		return now
+	}
+	if first.IsZero() {
+		return now.Add(1500 * time.Millisecond)
+	}
+	return first
 }
 func (c *Core) schedule() {
 	var wakeAt, idleSince, retry time.Time
@@ -115,12 +129,7 @@ func (c *Core) schedule() {
 		}
 		if pending > 0 {
 			idleSince = time.Time{}
-			if wakeAt.IsZero() {
-				wakeAt = now.Add(1500 * time.Millisecond)
-			}
-			if busy || t.State == "RUNNING" {
-				wakeAt = now
-			}
+			wakeAt = masterWakeDeadline(wakeAt, now, busy || t.State == "RUNNING")
 			if !busy && finish == nil && (t.State == "IDLE" || t.State == "FAILED") {
 				due := wakeAt
 				if retry.After(due) {

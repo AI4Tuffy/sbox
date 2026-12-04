@@ -129,6 +129,12 @@ function Workbench({ index, globalError, refreshModels, remove, task, tasks, rou
   const [right, setRight] = useState(() => window.innerWidth >= 1040)
   const [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null)
   const [pendingCreate, setPendingCreate] = useState(false)
+  const [imageDrafts,setImageDrafts]=useState(()=>new Map<string,string[]>())
+  const updateImages=(id:string,change:(previous:string[])=>string[])=>setImageDrafts(previous=>{
+    const next=new Map(previous),images=change(next.get(id)??[])
+    if(images.length)next.set(id,images);else next.delete(id)
+    return next
+  })
   const [drafts, setDrafts] = useState(() => new Map<string, string>())
   const updateDraft = useCallback((id: string, change: string | ((previous: string) => string)) => {
     setDrafts(previous => {
@@ -221,7 +227,7 @@ function Workbench({ index, globalError, refreshModels, remove, task, tasks, rou
             <button className="button" disabled={!!checkpointReason} title={checkpointReason} onClick={() => open('restore')}><RotateCcw size={14} /> <span>Restore</span></button>
           </div>
         </div>
-        {task ? <TaskView key={task.id} draft={drafts.get(task.id) ?? ''} updateDraft={updateDraft} task={task} view={view} linkedSnapshot={route.snapshot} navigate={navigate} dialog={dialog} close={close} completeDialog={completeDialog} node={node} selectNode={selectNode} onUpdate={onUpdate} onLogin={onLogin} notify={notify} report={report} settings={settings} feed={feed} right={right} error={notice?.error ? notice.text : undefined} /> :
+        {task ? <TaskView key={task.id} images={imageDrafts.get(task.id)??[]} updateImages={updateImages} draft={drafts.get(task.id) ?? ''} updateDraft={updateDraft} task={task} view={view} linkedSnapshot={route.snapshot} navigate={navigate} dialog={dialog} close={close} completeDialog={completeDialog} node={node} selectNode={selectNode} onUpdate={onUpdate} onLogin={onLogin} notify={notify} report={report} settings={settings} feed={feed} right={right} error={notice?.error ? notice.text : undefined} /> :
           <div className="view-area"><div className="empty-state"><Box size={29} /><h1>{route.task ? 'Task unavailable' : 'Create a task'}</h1>{route.task && tasks[0] ? <button className="button" onClick={() => changeTask(tasks[0]!.id)}>Open latest task</button> : <button className="button primary" onClick={newTask}><Plus size={15} /> New task</button>}</div></div>}
     {globalError && <div className="form-error" role="alert">{globalError}</div>}
     {notice && !(dialog && notice.error) && <div className={`toast ${notice.error ? 'toast-error' : ''}`} role={notice.error ? 'alert' : 'status'}><span>{notice.text}</span><button className="icon-button" onClick={() => setNotice(null)} aria-label="Dismiss notification">×</button></div>}
@@ -247,7 +253,9 @@ function Workbench({ index, globalError, refreshModels, remove, task, tasks, rou
 }
 
 type SettingsRef = { current: { interrupt?: () => void; send?: () => void } }
-function TaskView({ task, draft, updateDraft, view, linkedSnapshot, navigate, dialog, close, completeDialog, node, selectNode, onUpdate, onLogin, notify, report, settings, feed, right, error }: {
+function TaskView({ task, images, updateImages, draft, updateDraft, view, linkedSnapshot, navigate, dialog, close, completeDialog, node, selectNode, onUpdate, onLogin, notify, report, settings, feed, right, error }: {
+  images:string[]
+  updateImages:(id:string,change:(previous:string[])=>string[])=>void
   draft: string
   updateDraft: (id: string, change: string | ((previous: string) => string)) => void
   task: Task
@@ -272,11 +280,11 @@ function TaskView({ task, draft, updateDraft, view, linkedSnapshot, navigate, di
   const model=profiles.find(p=>p.id===task.model_id)
   const contextUsed=useStore(feed,s=>s.contextUsed)
   const filesVersion=useStore(feed,s=>s.filesVersion)
-  const [images,setImages]=useState<string[]>([])
+  const setImages=(change:(previous:string[])=>string[])=>updateImages(task.id,change)
   const [uploading,setUploading]=useState(false)
   const vision=!!model?.supports_vision && task.engine==='pi'
   const addImages=async(files:File[])=>{if(!vision||!files.length)return;setUploading(true);try{
-    for(const file of files){const data=await json<{id:string}>(taskPath(task.id,'attachments'),{method:'POST',body:file});if(mounted.current)setImages(prev=>[...prev,data.id])}
+    for(const file of files){const data=await json<{id:string}>(taskPath(task.id,'attachments'),{method:'POST',body:file});setImages(prev=>[...prev,data.id])}
   }catch(e){report(e)}finally{if(mounted.current)setUploading(false)}}
   const taskUpdate = useStore(feed, (state) => state.taskUpdate)
   const state = useStore(feed, (item) => item.state) ?? task.state
@@ -356,7 +364,7 @@ function TaskView({ task, draft, updateDraft, view, linkedSnapshot, navigate, di
     const route = state === 'RUNNING' ? mode : 'prompt'
     void action('message', async () => {
       await write(taskPath(taskId, route), { text, attachment_ids:images })
-      setImages([])
+      setImages(current=>current.filter(id=>!images.includes(id)))
       lastSubmitted.current = text
       setDraft((current) => current === draft ? '' : current)
     })

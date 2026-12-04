@@ -10,6 +10,7 @@ import (
 	"golang.org/x/sys/unix"
 	"io"
 	"io/fs"
+	"mime"
 	"net/http"
 	"os"
 	"path"
@@ -213,7 +214,11 @@ func (c *Core) uploadSource(w http.ResponseWriter, r *http.Request, id string) e
 		return invalid("missing upload file")
 	}
 	defer part.Close()
-	name := part.FileName()
+	_, params, err := mime.ParseMediaType(part.Header.Get("Content-Disposition"))
+	if err != nil {
+		return invalid("invalid file header")
+	}
+	name := params["filename"]
 	if !safeMember(name) || path.Base(name) != name {
 		return invalid("invalid upload filename")
 	}

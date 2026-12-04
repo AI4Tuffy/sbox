@@ -176,7 +176,7 @@ func (c *Core) set(id, to string) error {
 		if t.State == to {
 			return nil
 		}
-		allowed := map[string]map[string]bool{"IDLE": {"RUNNING": true, "PAUSED": true, "FAILED": true, "INTERRUPTING": true}, "RUNNING": {"IDLE": true, "INTERRUPTING": true, "FAILED": true}, "INTERRUPTING": {"IDLE": true, "PAUSED": true, "FAILED": true}, "PAUSED": {"IDLE": true, "INTERRUPTING": true, "FAILED": true}, "FAILED": {"IDLE": true, "RUNNING": true, "INTERRUPTING": true, "PAUSED": true}}
+		allowed := map[string]map[string]bool{"QUEUED": {"RUNNING": true, "FAILED": true, "INTERRUPTING": true, "PAUSED": true}, "IDLE": {"RUNNING": true, "PAUSED": true, "FAILED": true, "INTERRUPTING": true}, "RUNNING": {"IDLE": true, "INTERRUPTING": true, "FAILED": true}, "INTERRUPTING": {"IDLE": true, "PAUSED": true, "FAILED": true}, "PAUSED": {"IDLE": true, "INTERRUPTING": true, "FAILED": true}, "FAILED": {"IDLE": true, "RUNNING": true, "INTERRUPTING": true, "PAUSED": true}}
 		if !allowed[t.State][to] {
 			return conflict(fmt.Sprintf("illegal state transition %s -> %s", t.State, to))
 		}

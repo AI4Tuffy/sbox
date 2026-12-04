@@ -18,7 +18,8 @@ args = parser.parse_args()
 token = secrets.token_hex(24)
 env = {**os.environ, "SBOX_ADMIN_TOKEN": token}
 # No billable model is necessary for the cold control-plane checks.
-env.pop("SBOX_MODEL_KEY", None)
+for key in ("SBOX_MODEL_KEY","SBOX_MODEL","SBOX_MODEL_TARIFFS","SBOX_MODEL_ORIGIN"):
+    env.pop(key,None)
 env.pop("CREDENTIALS_DIRECTORY", None)
 with tempfile.TemporaryDirectory() as folder:
     data = Path(folder) / "state"

@@ -61,6 +61,10 @@ func TestConcurrentAdmissionAndDurableFIFO(t *testing.T) {
 		if e != nil || !ok || q.Text != q.ID || q.Seq <= seq {
 			t.Fatal(i, q, ok, e)
 		}
+		tState, e := db.Get(q.ID)
+		if e != nil || tState.State != "QUEUED" {
+			t.Fatalf("launching worker appeared complete: %s, %v", tState.State, e)
+		}
 		seq = q.Seq
 		if e = db.RecordInput(q.ID, "prompt", map[string]string{"text": q.Text}, q.Seq); e != nil {
 			t.Fatal(e)

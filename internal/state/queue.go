@@ -101,22 +101,7 @@ func (s *Store) Claim() (QueuedMessage, bool, error) {
 	if _, e = tx.Exec("UPDATE queued_prompts SET claimed=1 WHERE seq=?", seq); e != nil {
 		return q, false, e
 	}
-	t, e := get(tx, id)
-	if e != nil {
-		return q, false, e
-	}
-	t.State = q.Prior
-	if e = save(tx, t); e != nil {
-		return q, false, e
-	}
-	if e = emit(tx, id, "task.state", t); e != nil {
-		return q, false, e
-	}
-	if e = tx.Commit(); e == nil {
-		s.generation.Add(1)
-		s.signal(id)
-		s.Notify()
-	}
+	e = tx.Commit()
 	return q, e == nil, e
 }
 func (s *Store) HasClaim(id string, seq int64) (bool, error) {
@@ -124,10 +109,32 @@ func (s *Store) HasClaim(id string, seq int64) (bool, error) {
 	e := s.reader.QueryRow("SELECT EXISTS(SELECT 1 FROM queued_prompts WHERE task_id=? AND seq=? AND claimed=1)", id, seq).Scan(&yes)
 	return yes, e
 }
-func (s *Store) DropClaim(id string, seq int64) error {
-	_, e := s.db.Exec("DELETE FROM queued_prompts WHERE task_id=? AND seq=?", id, seq)
-	s.Notify()
-	return e
+func (s *Store) FailClaim(id string, seq int64, cause error) error {
+	return s.transaction(id, true, func(tx *sql.Tx) error {
+		res, e := tx.Exec("DELETE FROM queued_prompts WHERE task_id=? AND seq=?", id, seq)
+		if e != nil {
+			return e
+		}
+		n, e := res.RowsAffected()
+		if e != nil || n == 0 {
+			return e
+		}
+		t, e := get(tx, id)
+		if e != nil {
+			return e
+		}
+		if t.State != "QUEUED" {
+			return nil
+		}
+		if e = emit(tx, id, "runtime.error", map[string]string{"text": cause.Error()}); e != nil {
+			return e
+		}
+		t.State = "FAILED"
+		if e = save(tx, t); e != nil {
+			return e
+		}
+		return emit(tx, id, "task.state", t)
+	})
 }
 func (s *Store) RecordInput(id, kind string, body any, claim int64) error {
 	return s.transaction(id, false, func(tx *sql.Tx) error {

@@ -7,6 +7,7 @@ import { WebSocketServer } from 'ws'
 // Test-only HTTP/WebSocket fixture. It does not invoke a shell or any sandbox adapter.
 export async function serveFixture(dist) {
   const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.woff2': 'font/woff2' }
+  const globalStream=new WebSocketServer({ noServer:true })
   const sockets = new Set()
   const stream = new WebSocketServer({ noServer: true })
   const terminal = new WebSocketServer({ noServer: true })
@@ -47,6 +48,7 @@ export async function serveFixture(dist) {
   const event = (kind, data) => {
     const envelope = { seq: ++sequence, task_id: task.id, kind, at: new Date().toISOString(), data }
     events.push(envelope)
+    if(["task.created","task.updated","task.state","task.deleted","board.updated","master.unread"].includes(kind))for(const client of globalStream.clients) {if(client.readyState===1)client.send(JSON.stringify([envelope]))}
     for (const socket of sockets) send(socket, envelope)
   }
   const state = (value) => {
@@ -81,6 +83,8 @@ export async function serveFixture(dist) {
       }
       if (!authenticated(request)) { json(response, 401, { error: 'Authentication required' }); return }
       if (path === '/api/v1/logout') { json(response, 200, {}, { 'Set-Cookie': 'sbox_fixture=; Max-Age=0; Path=/' }); return }
+      if(path==='/api/v1/models'){json(response,200,[]);return}
+      if(path==='/api/v1/workbench'){json(response,200,{seq:sequence,boards:{},unread:0,kernel_profiles:[],mesh_ips:Array.from({length:64},(_,i)=>'10.82.0.'+(i+2))});return}
       if (path === '/api/v1/tasks') {
         if (request.method === 'POST') {
           const config = await body(request)
@@ -181,6 +185,9 @@ export async function serveFixture(dist) {
   })
   server.on('upgrade', (request, socket, head) => {
     const url = new URL(request.url, 'http://127.0.0.1')
+    if(authenticated(request)&&url.pathname==='/api/v1/events/global'){globalStream.handleUpgrade(request,socket,head,channel=>{
+      const cursor=Number(url.searchParams.get('since_seq'));const replay=events.filter(e=>e.seq>cursor && e.kind.startsWith('task.'));if(replay.length)channel.send(JSON.stringify(replay))
+    });return}
     if (!authenticated(request) || !task) { socket.destroy(); return }
     if (url.pathname === `/api/v1/tasks/${task.id}/stream`) {
       if (rejectStream) { rejectStream = false; socket.destroy(); return }
@@ -307,7 +314,8 @@ export async function serveFixture(dist) {
     },
     async close() {
       clearTimeout(loadTimer)
-      for (const channel of [...stream.clients, ...terminal.clients, ...liveLog.clients]) channel.terminate()
+      for (const channel of [...globalStream.clients,...stream.clients, ...terminal.clients, ...liveLog.clients]) channel.terminate()
+      globalStream.close()
       stream.close()
       terminal.close()
       liveLog.close()

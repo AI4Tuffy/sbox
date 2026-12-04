@@ -70,6 +70,8 @@ try {
     await expect.poll(height).toBeGreaterThan(previous)
     return height()
   }
+  const login=await page.request.post(fixture.url+"/api/v1/login",{data:{token:"fixture-token"}})
+  assert.ok(login.ok())
   await page.goto(fixture.url)
   await tab('Timeline').click()
   await expect(page.getByText('Native entry 0', { exact: true })).toBeVisible()
@@ -152,7 +154,7 @@ try {
     postponeA = { promise: new Promise((done) => { releaseA = done }) }
     await more.click()
     await expect.poll(() => cursors.at(-1)).toBe(pageSize)
-    await page.getByRole('button', { name: /History B/ }).click()
+    await page.getByRole('button', { name: /^History B/ }).click()
     await tab('Timeline').click()
     await expect(page.getByText('History B entry', { exact: true })).toBeVisible()
     await page.getByRole('button', { name: 'Snapshot', exact: true }).click()
