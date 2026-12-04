@@ -151,8 +151,9 @@ func (m *Manager) startVM(ctx context.Context, n *Node) error {
 		cmdline = strings.Replace(cmdline, " quiet ", " ", 1)
 	}
 	if n.spec.traceBoot || n.spec.traceInitcalls {
-		// x86 reports user-mode general-protection traps at KERN_INFO.
-		cmdline += " loglevel=7 printk.time=1"
+		// PID 1 reads initcall timings from /dev/kmsg. Synchronous serial
+		// output would add a VM exit for each byte to the measured boot.
+		cmdline += " printk.time=1"
 	}
 	if n.spec.traceInitcalls {
 		cmdline += " initcall_debug"

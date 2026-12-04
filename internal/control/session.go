@@ -4,18 +4,17 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
-	"fmt"
-
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"sbox/internal/agent"
 	"slices"
 	"strings"
 	"syscall"
 
+	"sbox/internal/agent"
 	rt "sbox/internal/runtime"
 )
 
@@ -187,6 +186,8 @@ func exportedPiLeaf(ctx context.Context, file io.Reader) (string, error) {
 	}
 }
 
+var errPiLeafSelection = errors.New("active Pi entry or its completed turn is absent from the archive")
+
 func sessionLeaf(checkpoint, path string, expectedAssistant int64, selected ...string) (string, error) {
 	f, err := archivedSession(checkpoint, path)
 	if err != nil {
@@ -230,7 +231,7 @@ func sessionLeaf(checkpoint, path string, expectedAssistant int64, selected ...s
 	}
 	stamp, exists := assistants[leaf]
 	if !exists || (expectedAssistant != 0 && stamp != expectedAssistant) {
-		return "", errors.New("active Pi entry or its completed turn is absent from the archive")
+		return "", errPiLeafSelection
 	}
 	return leaf, nil
 }

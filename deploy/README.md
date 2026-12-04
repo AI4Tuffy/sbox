@@ -101,3 +101,7 @@ sbox.example.org {
 Put a task instruction template path in `SBOX_INSTRUCTIONS_TEMPLATE`. The host renders a Go text template against the task and binds the resulting file read-only at both instruction paths. A named L3 kernel uses a trusted absolute host path in `SBOX_L3_PROFILE_<name>` and a node's `kernel_profile`. Host debug access uses the existing private Unix socket. Configure `SBOX_SNAPSHOT_RETENTION_DAYS` for the desired retention period.
 
 Additional model rates can be supplied as a JSON array in `SBOX_MODEL_TARIFFS`. Each entry uses `Model` and `MaxInput`. Supply all four rates `Input`, `Cached`, `CacheWrite` and `Output` for currency budgets. Omitted rates enable token-only accounting. An explicit zero records a known free rate.
+
+For live provider qualification, set `SBOX_QUALIFY_PROVIDER_MODEL` to the authorized model and run `scripts/verify_acceptance.sh --all` on the service host. The verifier checks the active service model before sending a turn and reads the local admin token. It retains the qualification task and releases its compute nodes. The operator can inspect its receipt and checkpoint in the workbench.
+
+For an upgrade, rebuild the base from the mounted compute image using `deploy/build-image.sh base /opt/sbox/rootfs /path/to/compute.erofs bin/sbox-guest`. The separate agent rootfs supplies the agent CLIs.

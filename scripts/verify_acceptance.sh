@@ -44,6 +44,9 @@ if [[ $mode != --physical ]]; then
     run env SBOX_HISTORY_OUTPUT="$evidence" node web/scripts/history-verify.mjs
 fi
 if [[ $mode != --portable ]]; then
+    if [[ -n ${SBOX_QUALIFY_PROVIDER_MODEL:-} ]]; then
+        run python3 scripts/verify-live-provider.py --model "$SBOX_QUALIFY_PROVIDER_MODEL"
+    fi
     run deploy/verify-physical.sh
     if [[ ${SBOX_QUALIFY_TASK_WORKLOADS:-1} == 1 ]]; then
         run python3 scripts/verify-task-workloads.py

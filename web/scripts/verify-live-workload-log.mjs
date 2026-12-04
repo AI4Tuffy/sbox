@@ -165,10 +165,21 @@ async function measureBrowserLog() {
       }
     })
     await page.evaluate(() => {
-      window.logSample = { times: [], longTasks: 0, cls: 0, active: true }
+      window.logSample = { times: [], longTasks: 0, cls: 0, shifts: [], active: true }
       const sample = window.logSample
       new PerformanceObserver(list => { if (sample.active) sample.longTasks += list.getEntries().length }).observe({type:'longtask'})
-      new PerformanceObserver(list => { if (sample.active) for (const item of list.getEntries()) if (!item.hadRecentInput) sample.cls += item.value }).observe({type:'layout-shift'})
+      new PerformanceObserver(list => {
+        if (!sample.active) return
+        for (const item of list.getEntries()) {
+          if (item.hadRecentInput) continue
+          sample.cls += item.value
+          if (sample.shifts.length < 10) sample.shifts.push(item.sources.map(({node, previousRect, currentRect}) => ({
+            element: node?.parentElement?.className, target: node?.className ?? node?.nodeName,
+            from: [previousRect.x, previousRect.y, previousRect.width, previousRect.height],
+            to: [currentRect.x, currentRect.y, currentRect.width, currentRect.height],
+          })))
+        }
+      }).observe({type:'layout-shift'})
       function tick(t) { if (sample.active) { sample.times.push(t); requestAnimationFrame(tick) } }
       requestAnimationFrame(tick)
     })
@@ -182,7 +193,7 @@ async function measureBrowserLog() {
       const s = window.logSample
       s.active = false
       const durationMs = s.times.at(-1) - s.times[0]
-      return { frames: s.times.length, durationMs, fps: (s.times.length-1)*1000/durationMs, longTasks: s.longTasks, cls: s.cls }
+      return { frames: s.times.length, durationMs, fps: (s.times.length-1)*1000/durationMs, longTasks: s.longTasks, cls: s.cls, shifts: s.shifts }
     })
     console.log('MEASURE Chromium production live_log', JSON.stringify({ ...result, websocketFrames: frames, receivedLines, receivedSeconds, linesPerSecond }))
     assert.ok(frames > 1 && result.durationMs >= 2000 && linesPerSecond >= 200, 'real browser must receive 200 log lines/s')

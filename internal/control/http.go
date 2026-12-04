@@ -124,6 +124,7 @@ func (c *Core) HTTP(assets fs.FS) http.Handler {
 	mux.HandleFunc("GET /api/v1/capabilities", func(w http.ResponseWriter, r *http.Request) {
 		capabilities := c.Runtime.Capabilities()
 		capabilities["usd_budget"] = usdBudgets
+		capabilities["model"] = c.Proxy.Tariff.Model
 		jsonOut(w, 200, capabilities)
 	})
 	mux.HandleFunc("GET /api/v1/tasks", func(w http.ResponseWriter, r *http.Request) {

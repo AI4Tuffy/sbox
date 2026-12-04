@@ -105,6 +105,7 @@ button.tree-row:hover:not(.selected) { background: var(--bg-surface-2); }
 .side-budget { margin: 8px 16px 23px; padding-top: 11px; border-top: 1px solid var(--border-default); }
 .meter-caption { display: flex; align-items: baseline; justify-content: space-between; gap: 5px; color: var(--text-secondary); }
 .meter-caption .numeric { min-width: 6ch; text-align: right; font-size: 11px; }
+.resource-meter .meter-caption .numeric { flex: 0 0 16ch; text-align: start; white-space: nowrap; }
 .budget-counter { min-width: 15ch; }
 .budget-counter strong { color: var(--text-primary); font-weight: 500; }
 .meter { height: 6px; background: var(--bg-surface-3); border-radius: 3px; margin-top: 5px; overflow: hidden; }
@@ -260,8 +261,7 @@ button.tree-row:hover:not(.selected) { background: var(--bg-surface-2); }
 .history-item { position: absolute; inset-inline: 0; height: 40px; display: flex; align-items: stretch; gap: 3px; }
 .timeline-row { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; position: relative; padding-left: 8px; border-bottom: 1px solid var(--border-subtle); text-align: left; }
 button.timeline-row:hover { background: var(--bg-surface-1); }
-.timeline-thread { position: absolute; left: calc(4px + var(--depth, 0) * 14px); top: 0; bottom: 0; border-left: 1px solid var(--border-strong); }
-.timeline-thread::before { content: ""; width: 7px; height: 7px; border: 1px solid var(--accent-indigo); border-radius: 50%; position: absolute; top: calc(50% - 4px); left: -4px; background: var(--bg-canvas); }
+.history-lanes { flex: none; color: var(--accent-indigo); }
 .timeline-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .timeline-row time { margin-left: auto; color: var(--text-secondary); min-width: 8ch; font-size: 11px; text-align: right; }
 .timeline-action { display: flex; align-items: center; gap: 6px; white-space: nowrap; color: var(--text-secondary); padding: 4px 8px; }

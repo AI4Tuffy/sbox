@@ -1,6 +1,6 @@
 import { Copy, Link2, RotateCcw } from 'lucide-react'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import type { CSSProperties, KeyboardEvent, RefObject } from 'react'
+import type { KeyboardEvent, RefObject } from 'react'
 import { useStore } from 'zustand'
 import { clock, errorMessage, json, taskPath } from './api'
 import type { Snapshot } from './api'
@@ -11,7 +11,8 @@ import type { Branch, Feed } from './stream'
 const rowHeight = 40
 const overscan = 6
 
-type TimelineRow = { key: string; label: string; at?: string; depth: number; parentLane?: number; snapshot?: Snapshot }
+type Track = { start: number; end: number }
+type TimelineRow = { id: string; parent?: string; key: string; label: string; at?: string; depth: number; parentLane?: number; snapshot?: Snapshot }
 type NativePage = { entries: Branch[]; next?: string }
 
 function useHistoryWindow(count: number) {
@@ -96,33 +97,62 @@ function arrangeTimeline(native: ReadonlyMap<string, Branch>, events: readonly B
   }
   const snapshotsById = new Map(snapshots.map((snapshot) => [snapshot.id, snapshot]))
   const snapshotsByLeaf = new Map(snapshots.filter((snapshot) => snapshot.session_node_id).map((snapshot) => [snapshot.session_node_id, snapshot]))
-  const lanes = new Map<string, number>()
-  const continued = new Set<string>()
-  let nextLane = 0
-  function track(id: string, parent?: string) {
-    const parentLane = parent ? lanes.get(parent) : undefined
-    const lane = parent && parentLane !== undefined && !continued.has(parent) ? parentLane : nextLane++
-    if (parent) continued.add(parent)
-    lanes.set(id, lane)
-    return { depth: Math.min(lane, 8), parentLane: parentLane === undefined ? undefined : Math.min(parentLane, 8) }
-  }
   const linked = new Set<string>()
   const rows: TimelineRow[] = []
   for (const branch of branches.values()) {
     const possible = (branch.snapshot ? snapshotsById.get(branch.snapshot) : undefined) ?? snapshotsByLeaf.get(branch.id)
     const snapshot = possible && !linked.has(possible.id) ? possible : undefined
-    const position = track(branch.id, branch.parent)
-    if (snapshot) { linked.add(snapshot.id); lanes.set(snapshot.id, position.depth) }
-    rows.push({ key: snapshot ? `snapshot:${snapshot.id}` : `branch:${branch.id}`, label: branch.label, at: branch.at, ...position, snapshot })
+    if (snapshot) linked.add(snapshot.id)
+    rows.push({ key: snapshot ? `snapshot:${snapshot.id}` : `branch:${branch.id}`, label: branch.label, at: branch.at, id: branch.id, parent: branch.parent, depth: 0, snapshot })
   }
   for (const snapshot of snapshots) {
-    if (!linked.has(snapshot.id)) rows.push({ key: `snapshot:${snapshot.id}`, label: snapshot.tag, at: snapshot.at ?? snapshot.created_at, ...track(snapshot.id, snapshot.parent_id), snapshot })
+    if (!linked.has(snapshot.id)) rows.push({ key: `snapshot:${snapshot.id}`, label: snapshot.tag, at: snapshot.at ?? snapshot.created_at, id: snapshot.id, parent: snapshot.parent_id, depth: 0, snapshot })
   }
-  return rows.sort((left, right) => {
+  rows.sort((left, right) => {
     const a = left.at ?? ''
     const b = right.at ?? ''
     return a < b ? -1 : a > b ? 1 : 0
   })
+  const indices = new Map<string, number>()
+  rows.forEach((row, index) => {
+    indices.set(row.id, index)
+    if (row.snapshot) indices.set(row.snapshot.id, index)
+  })
+  const parents = rows.map(({ parent }, i) => {
+    const index = parent ? indices.get(parent) : undefined
+    return index !== undefined && index < i ? index : undefined
+  })
+  const lastChild = new Map<number, number>()
+  parents.forEach((parent, index) => { if (parent !== undefined) lastChild.set(parent, index) })
+  const tracks: Track[][] = []
+  const free: number[] = []
+  rows.forEach((row, i) => {
+    const parent = parents[i]
+    row.parentLane = parent === undefined ? undefined : rows[parent]!.depth
+    const lane = parent !== undefined && lastChild.get(parent) === i ? rows[parent]!.depth : free.pop() ?? tracks.length
+    row.depth = lane
+    const track = tracks[lane] ?? (tracks[lane] = [])
+    const end = lastChild.get(i)
+    if (end === undefined) free.push(lane)
+    else track.push({ start: i, end })
+  })
+  return { rows, tracks }
+}
+
+// A parent link can cross thousands of virtualized rows.
+function trackPath(tracks: readonly Track[][], index: number) {
+  const segments: string[] = []
+  tracks.forEach((track, lane) => {
+    let first = 0, end = track.length
+    while (first < end) {
+      const middle = Math.floor((first + end) / 2)
+      if (track[middle]!.end <= index) first = middle + 1
+      else end = middle
+    }
+    const span = track[first]
+    if (span && span.start <= index) segments.push(`M${lane * 9 + 5},${span.start === index ? 20 : 0}v${span.start === index ? 20 : 40}`)
+  })
+  return segments.join(' ')
 }
 
 export function Timeline({ taskId, visible, snapshots, loaded, feed, error, pending, linkedSnapshot, head, restore, navigate }: {
@@ -180,7 +210,7 @@ export function Timeline({ taskId, visible, snapshots, loaded, feed, error, pend
     refreshedVersion.current = version
     void load(lastCursor)
   }, [visible, loading, failed, next, version, lastCursor, load])
-  const rows = useMemo(() => arrangeTimeline(native, events, snapshots), [native, events, snapshots])
+  const { rows, tracks } = useMemo(() => arrangeTimeline(native, events, snapshots), [native, events, snapshots])
   const { scroller, indices, measure, reveal, handleKey, setFocused } = useHistoryWindow(rows.length)
   const selected = useMemo(() => linkedSnapshot ? rows.findIndex(({ snapshot }) => snapshot?.id === linkedSnapshot) : -1, [linkedSnapshot, rows])
   useLayoutEffect(() => {
@@ -188,10 +218,10 @@ export function Timeline({ taskId, visible, snapshots, loaded, feed, error, pend
   }, [reveal, selected, visible])
   return <div className="timeline-view">
     <div className="timeline-scroll" aria-label="Snapshot timeline" role="region" tabIndex={0} ref={scroller} onScroll={measure} onKeyDown={handleKey} {...rowFocus(scroller, setFocused)}>
-      <div className="timeline-list" role="list" aria-label="Session history and snapshots" aria-busy={loading} style={{ height: rows.length * rowHeight }}>
+      <div className="timeline-list" role="list" aria-label="Session history and snapshots" aria-busy={loading} style={{ height: rows.length * rowHeight, minWidth: tracks.length * 9 + 220 }}>
         {indices.map((index) => {
           const row = rows[index]!
-          return <TimelineItem key={row.key} row={row} head={!!head && row.snapshot?.id === head} index={index} size={next ? -1 : rows.length} taskId={taskId} selected={index === selected} pending={pending} navigate={navigate} restore={restore} />
+          return <TimelineItem key={row.key} row={row} tracks={tracks} head={!!head && row.snapshot?.id === head} index={index} size={next ? -1 : rows.length} taskId={taskId} selected={index === selected} pending={pending} navigate={navigate} restore={restore} />
         })}
       </div>
       {!rows.length && !loading && !failed && !error && <div className="empty-state"><Copy size={25} /><h2>No history or snapshots</h2></div>}
@@ -207,18 +237,19 @@ export function Timeline({ taskId, visible, snapshots, loaded, feed, error, pend
   </div>
 }
 
-const TimelineItem = memo(function TimelineItem({ row, head, index, size, taskId, selected, pending, navigate, restore }: {
-  row: TimelineRow; head: boolean; index: number; size: number; taskId: string; selected: boolean; pending: boolean
+const TimelineItem = memo(function TimelineItem({ row, tracks, head, index, size, taskId, selected, pending, navigate, restore }: {
+  row: TimelineRow; tracks: Track[][]; head: boolean; index: number; size: number; taskId: string; selected: boolean; pending: boolean
   navigate: (location: WorkbenchLocation) => void; restore: (snapshot: Snapshot) => void
 }) {
   const snapshot = row.snapshot
   const target = snapshot ? { task: taskId, view: 'Timeline' as const, snapshot: snapshot.id } : undefined
-  const details = <><svg aria-hidden="true" width={Math.max(row.depth, row.parentLane ?? 0)*9+12} height="40" className="history-lanes">
+  const details = <><svg aria-hidden="true" width={tracks.length * 9 + 3} height="40" className="history-lanes">
+    <path d={trackPath(tracks, index)} stroke="currentColor" fill="none" />
     {row.parentLane !== undefined && <path d={`M ${row.parentLane*9+5} 0 L ${row.depth*9+5} 20`} stroke="currentColor" fill="none" />}
     <circle cx={row.depth*9+5} cy="20" r="3" fill="currentColor" />
   </svg><span className="timeline-name" title={row.label}>{row.label}</span>{head && <small>HEAD</small>}<time className="numeric" dateTime={row.at}>{clock(row.at)}</time></>
   return <div className="history-item" role="listitem" aria-posinset={index + 1} aria-setsize={size} tabIndex={-1} data-history-index={index}
-    style={{ top: index * rowHeight, '--depth': row.depth } as CSSProperties}>
+    style={{ top: index * rowHeight }}>
     {snapshot && target ? <>
       <button type="button" className="timeline-row" aria-label={`Select ${snapshot.tag}`} onClick={() => navigate(target)}>{details}</button>
       <button className="button" type="button" aria-label={`Restore ${snapshot.tag}`} onClick={() => restore(snapshot)} disabled={pending}><RotateCcw size={13} /> Restore</button>

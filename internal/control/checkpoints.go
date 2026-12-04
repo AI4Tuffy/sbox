@@ -66,10 +66,6 @@ func (c *Core) saveCheckpoint(ctx context.Context, b *live, t state.Task, nodes 
 	if !ok {
 		return errors.New("unexpected Pi session location")
 	}
-	leaf, err := nativePiLeaf(ctx, s, filepath.Join(filepath.Dir(c.workspace(t.ID)), "agent-sessions"))
-	if err != nil {
-		return err
-	}
 	root := filepath.Join(c.Data, "snapshots", t.ID)
 	if !b.snapshotQuota {
 		if err := c.Runtime.PrepareCheckpointQuota(ctx, t.ID, root); err != nil {
@@ -82,7 +78,17 @@ func (c *Core) saveCheckpoint(ctx context.Context, b *live, t state.Task, nodes 
 	if err := c.Runtime.SnapshotWithPiSession(ctx, nodes, target, session); err != nil {
 		return err
 	}
-	sn.Leaf, err = sessionLeaf(target, sn.Session, assistant, leaf)
+	var err error
+	if assistant != 0 {
+		sn.Leaf, err = sessionLeaf(target, sn.Session, assistant)
+	}
+	if assistant == 0 || errors.Is(err, errPiLeafSelection) {
+		leaf, nativeErr := nativePiLeaf(ctx, s, filepath.Join(filepath.Dir(c.workspace(t.ID)), "agent-sessions"))
+		if nativeErr != nil {
+			return errors.Join(nativeErr, os.RemoveAll(target))
+		}
+		sn.Leaf, err = sessionLeaf(target, sn.Session, assistant, leaf)
+	}
 	if err != nil {
 		return errors.Join(err, os.RemoveAll(target))
 	}
