@@ -70,7 +70,7 @@ const emptyTelemetry: Telemetry = {
 }
 
 const maxPreview = 32 * 1024
-const pageLimit = 120
+const pageLimit = 40
 const maximumPending = 2048
 const maximumPendingBytes = 4 * 1024 * 1024
 const knownStates = new Set<string>(['QUEUED', 'IDLE', 'RUNNING', 'INTERRUPTING', 'PAUSED', 'FAILED'])

@@ -713,13 +713,15 @@ export function Session({
   const triggerLoadOlder = useCallback(() => {
     const element = parent.current
     if (!element || !hasOlder || loadingOlder || olderAnchor.current) return
+    // 手动或滚动触发加载更早消息时先解除吸底锁，避免加载完毕后瞬间跳回底部
+    updateLatch(false)
     olderAnchor.current = {
       scrollHeight: element.scrollHeight,
       scrollTop: element.scrollTop,
       prevCount: ids.length,
     }
     void loadOlder()
-  }, [hasOlder, ids.length, loadOlder, loadingOlder])
+  }, [hasOlder, ids.length, loadOlder, loadingOlder, updateLatch])
 
   const reconcileScroll = () => {
     const element = parent.current
