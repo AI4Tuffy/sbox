@@ -437,3 +437,27 @@ func (s *Session) Quiescent(ctx context.Context) bool {
 	st, e := s.piState(ctx)
 	return e == nil && st.quiescent()
 }
+
+func (s *Session) SetThinkingLevel(ctx context.Context, level string) error {
+	if s.engine != "pi" {
+		return errors.New("live thinking level requires Pi")
+	}
+	_, err := s.rpc(ctx, "set_thinking_level", map[string]string{"level": level})
+	return err
+}
+
+type Image struct {
+	Type string `json:"type"`
+	Data string `json:"data"`
+	MIME string `json:"mimeType"`
+}
+
+func (s *Session) SendImages(kind, text string, images []Image) error {
+	if s.engine != "pi" {
+		return errors.New("image attachments require a Pi session")
+	}
+	if kind == "follow-up" {
+		kind = "follow_up"
+	}
+	return s.writeWithin(map[string]any{"type": kind, "message": text, "images": images}, 15*time.Second)
+}

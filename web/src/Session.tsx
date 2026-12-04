@@ -172,6 +172,7 @@ const BlockRow = memo(function BlockRow({ feed, id, task, visible }: { feed: Fee
   if (block.kind === 'message') return <article className="message-block">
     <div className="message-meta"><span>{block.label}</span><time className="numeric" dateTime={block.at}>{clock(block.at)}</time>{block.live && <span className="stream-cursor" title="Streaming" />}</div>
     <Markdown text={block.text} live={block.live} />
+    {block.attachments&&<div className="attachment-strip">{block.attachments.map(id=><img key={id} loading="lazy" src={'/api/v1'+taskPath(task,'attachments/'+id)} alt="Message attachment"/>)}</div>}
   </article>
   if (block.kind === 'notice') return <article className="notice-block"><time className="numeric" dateTime={block.at}>{clock(block.at)}</time><span>{block.label}</span>{block.text && <span>{block.text}</span>}</article>
   const exec = block.kind === 'exec'

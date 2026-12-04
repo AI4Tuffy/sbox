@@ -17,6 +17,7 @@ export type Block = {
   text: string
   live: boolean
   label: string
+  attachments?: string[]
   execId?: string
   liveLog?: boolean
   exit?: number
@@ -35,7 +36,7 @@ const maxPreview = 32 * 1024
 const maximumPending = 2048
 const maximumPendingBytes = 4 * 1024 * 1024
 const tokenKinds = ['token', 'assistant_delta', 'message_delta', 'text_delta', 'agent_token']
-const knownStates = ['IDLE', 'RUNNING', 'INTERRUPTING', 'PAUSED', 'FAILED']
+const knownStates = ['QUEUED','IDLE', 'RUNNING', 'INTERRUPTING', 'PAUSED', 'FAILED']
 const textValue = (value: unknown) => typeof value === 'string' ? value : undefined
 const numeric = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value : undefined
 const emptyObject: Record<string, unknown> = Object.freeze({})
@@ -81,6 +82,8 @@ export function createFeed() {
     spent: undefined as number | undefined,
     taskUpdate: undefined as Task | undefined,
     snapshotsVersion: 0,
+    filesVersion: 0,
+    contextUsed: undefined as number | undefined,
     checkpointError: '',
     budgetHit: false,
   }))
@@ -161,6 +164,9 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
         ? outer : { ...outer, ...envelope, ...native, ...assistant }
       const kind = eventName(event.kind)
       const type = eventName(textValue(deltaPart.type) ?? textValue(data.type) ?? '') || kind
+      if(kind==='worker_report'||kind==='deliverable_saved')changed.filesVersion=(changed.filesVersion??feed.getState().filesVersion)+1
+      const usage=object(data.usage)
+      if(type==='message_end' && typeof usage.input==='number')changed.contextUsed=usage.input+(numeric(usage.cacheRead)??0)+(numeric(usage.cacheWrite)??0)
       if (kind === 'telemetry') {
         stageTelemetry(data)
         continue
@@ -252,6 +258,7 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
         setBlock({
           id, kind: thinking ? 'thinking' : 'message', at: compatible && previous ? previous.at : event.at,
           text: delta && !ended && compatible && previous ? previous.text + messageText : messageText,
+          attachments:user && Array.isArray(data.attachment_ids)?data.attachment_ids.filter((id):id is string=>typeof id==='string'&&/^[a-f0-9]{24}$/.test(id)):undefined,
           label: thinking ? 'Thinking' : messageType === 'user' || user ? 'You' : 'Agent',
           live,
         })
@@ -347,6 +354,10 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
         const batched = message.data.startsWith('[')
         if (!batched && queue.length && queueBytes + size > maximumPendingBytes) { stopAtPrefix(); return }
         const value = JSON.parse(message.data) as WireEvent | WireEvent[]
+        if (!Array.isArray(value) && value.seq === 0 && value.kind === 'telemetry' && value.task_id === taskId) {
+          stageTelemetry(object(value.data))
+          return
+        }
         if (Array.isArray(value)) {
           if (!value.length || value.length > 128) throw new Error('Invalid event batch length.')
           if (queue.length + value.length <= maximumPending && queueBytes + size <= maximumPendingBytes) {

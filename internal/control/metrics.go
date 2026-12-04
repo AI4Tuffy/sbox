@@ -1,10 +1,12 @@
 package control
 
 import (
+	"encoding/json"
 	"maps"
 	"time"
 
 	"sbox/internal/runtime"
+	"sbox/internal/state"
 )
 
 type telemetrySample struct {
@@ -14,6 +16,47 @@ type telemetrySample struct {
 	Quota      *int64            `json:"quota_bytes"`
 	QuotaLimit *int64            `json:"quota_limit"`
 	PSS        map[string]*int64 `json:"node_pss_bytes"`
+}
+
+func (b *live) subscribeSamples() (<-chan []byte, func()) {
+	ch := make(chan []byte, 1)
+	b.mu.Lock()
+	if b.samples == nil {
+		b.samples = make(map[chan []byte]struct{})
+	}
+	b.samples[ch] = struct{}{}
+	b.mu.Unlock()
+	return ch, func() {
+		b.mu.Lock()
+		delete(b.samples, ch)
+		b.mu.Unlock()
+	}
+}
+
+func (b *live) publishSample(id string, sample telemetrySample) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.samples) == 0 {
+		return nil
+	}
+	frame, err := json.Marshal(struct {
+		Seq  int64           `json:"seq"`
+		Task string          `json:"task_id"`
+		Kind string          `json:"kind"`
+		At   string          `json:"at"`
+		Data telemetrySample `json:"data"`
+	}{0, id, "telemetry", state.Now(), sample})
+	if err != nil {
+		return err
+	}
+	for ch := range b.samples {
+		select {
+		case <-ch:
+		default:
+		}
+		ch <- frame
+	}
+	return nil
 }
 
 func (c *Core) monitor(id string, b *live, exit <-chan struct{}) {
@@ -89,7 +132,9 @@ func (c *Core) monitor(id string, b *live, exit <-chan struct{}) {
 				}
 			}
 			last = now
-			c.event(id, "telemetry", data)
+			if err := b.publishSample(id, data); err != nil {
+				c.event(id, "runtime.error", textData(err.Error()))
+			}
 		}
 	}
 }

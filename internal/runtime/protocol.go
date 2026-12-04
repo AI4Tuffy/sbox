@@ -17,7 +17,23 @@ import (
 const maxGuestRequest = 64 << 10
 const maxGuestResponse = 256 << 10
 
+type BackgroundCommand struct {
+	Name    string `json:"name,omitempty"`
+	Stage   bool   `json:"stage_bin,omitempty"`
+	Offset  int64  `json:"offset,omitempty"`
+	Limit   int    `json:"limit,omitempty"`
+	FromEnd bool   `json:"tail,omitempty"`
+}
+type BackgroundReply struct {
+	Name     string            `json:"name,omitempty"`
+	Status   string            `json:"status,omitempty"`
+	Services map[string]string `json:"services,omitempty"`
+	Offset   int64             `json:"offset,omitempty"`
+	Size     int64             `json:"size,omitempty"`
+	Data     []byte            `json:"data,omitempty"`
+}
 type request struct {
+	BackgroundCommand
 	Cols      uint16   `json:"cols,omitempty"`
 	Rows      uint16   `json:"rows,omitempty"`
 	Op        string   `json:"op"`
@@ -31,6 +47,7 @@ type guestFailure string
 func (e guestFailure) Error() string { return string(e) }
 
 type Result struct {
+	BackgroundReply
 	OK           bool   `json:"ok"`
 	Error        string `json:"error,omitempty"`
 	ID           string `json:"id,omitempty"`
@@ -208,6 +225,18 @@ func (n *Node) Exec(ctx context.Context, id string, argv []string, timeout time.
 	return result, err
 }
 
+func (n *Node) Background(ctx context.Context, op string, svc BackgroundCommand, argv []string) (BackgroundReply, error) {
+	n.transition.RLock()
+	defer n.transition.RUnlock()
+	short, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	result, err := n.request(short, request{Op: op, BackgroundCommand: svc, Argv: argv})
+	// A restored pre-registry guest has never admitted a managed service.
+	if op == "bg-stop-all" && errors.Is(err, guestFailure("invalid operation or arguments")) {
+		err = nil
+	}
+	return result.BackgroundReply, err
+}
 func (n *Node) Cancel(ctx context.Context, id string) error {
 	if !validID(id) {
 		return errors.New("invalid execution ID")

@@ -104,3 +104,11 @@ The control daemon sets a 64 MiB Go soft memory limit at process entry. GOMEMLIM
 L3 startup failure preserves the bounded serial ring in the task error, including the kernel stack trace before guest readiness. Streamed guest log reads allocate their bounded frame buffer when output arrives and grow it to match observed frames.
 
 Task lifecycle commits share a per-task ordering lock. Lease inspection and interrupt registration use the short-lived task mutex while SQLite or agent pipes are busy. One read-only WAL connection serves committed views during writer contention. The single FULL-synchronous writer obtains its reservation at transaction start so SQLite can wait for an existing writer before it reads the task.
+
+## v3 编排、凭据与数据所有权
+
+- 主会话与子任务共用任务状态、Pi RPC、额度预留和事件表。独立 Unix socket 决定每个角色可以执行的操作。主会话只调度有明确父任务关系的子任务。
+- 队列、工作槽、收件箱与报告存入同一个 SQLite WAL。报告提交后调度器负责释放计算资源。看板更新只通知工作台。主会话休眠后仍可从原 Pi 会话续接。
+- 宿主独占供应商凭据。注册表以原子操作发布新路由，并在每次请求开始时固定该次使用的费率。模型窗口与输出限制读取已启用的配置。未定价模型使用 token 限额。
+- 工作区、Pi 会话、快照、附件和不可变成果各有明确路径。工作区回滚只恢复检查点内的数据。后台服务由节点 guest 管理，暂存的可执行文件与服务日志都位于节点本地内存盘。
+- 全局事件按持久序号恢复。遥测只对在线订阅者推送最近一次采样。浏览器与 MCP 共用 REST 权限、字节范围及任务生命周期。

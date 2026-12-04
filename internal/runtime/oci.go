@@ -107,7 +107,7 @@ func (m *Manager) startOCI(n *Node) error {
 	if err := os.WriteFile(filepath.Join(run, "guest"), nil, 0500); err != nil {
 		return err
 	}
-	extra := []ociMount{bind(run, "/run/sbox", false), bind(m.cfg.Guest, "/run/sbox/guest", true)}
+	extra := []ociMount{bind(run, "/run/sbox", false), bind(m.cfg.Guest, "/run/sbox/guest", true), {"/run/sbox/svc", "tmpfs", "tmpfs", []string{"nosuid", "nodev", "noexec", "size=128m", "mode=0755"}}, {"/run/sbox/svc-bin", "tmpfs", "tmpfs", []string{"nosuid", "nodev", "size=64m", "mode=0755"}}}
 	if n.spec.SourceReadOnly {
 		extra = append(extra, bind(filepath.Join(n.spec.Workspace, "src"), "/workspace/src", true))
 	}
@@ -145,7 +145,7 @@ func (m *Manager) AgentCommand(ctx context.Context, spec AgentSpec) (*launch.Com
 	if err := m.prerequisites("agent"); err != nil {
 		return nil, err
 	}
-	if err := m.prepareWorkspace(ctx, spec.TaskID, spec.Workspace); err != nil {
+	if err := m.PrepareWorkspace(ctx, spec.TaskID, spec.Workspace); err != nil {
 		return nil, err
 	}
 	for _, path := range []string{spec.ControlSocket, spec.ModelSocket} {

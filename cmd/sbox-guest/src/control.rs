@@ -1,9 +1,10 @@
+use crate::service::{self, Service};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,7 @@ impl Execution {
 }
 
 struct State {
+    services: HashMap<String, Arc<Service>>,
     mounted: bool,
     active: HashMap<String, Execution>,
     cancellations: VecDeque<(String, Instant)>,
@@ -63,6 +65,7 @@ impl Control {
             proxy_port,
             boot_timing,
             state: Mutex::new(State {
+                services: HashMap::new(),
                 mounted: true,
                 active: HashMap::new(),
                 cancellations: VecDeque::new(),
@@ -78,6 +81,12 @@ impl Control {
         };
         let result = match req.op.as_str() {
             "ping" => Ok(()),
+            "bg-start" | "bg-stop" | "bg-list" | "bg-logs" | "bg-stop-all" => {
+                return match self.service(&req) {
+                    Ok(v) => wire::respond(&mut client, &v),
+                    Err(e) => wire::fail(&mut client, &e.to_string()),
+                }
+            }
             "boot-profile" => {
                 if let Some(timing) = self.boot_timing {
                     return match trace::inspect(timing) {
@@ -132,6 +141,88 @@ impl Control {
             Ok(()) => wire::ok(&mut client),
             Err(error) => wire::fail(&mut client, &error.to_string()),
         }
+    }
+
+    fn service(&self, req: &wire::Request) -> io::Result<serde_json::Value> {
+        use serde_json::json;
+        if req.op == "bg-list" {
+            let state = self.state.lock().unwrap();
+            let services: std::collections::BTreeMap<_, _> = state
+                .services
+                .iter()
+                .map(|(name, s)| (name, s.status()))
+                .collect();
+            return Ok(json!({"ok":true,"services":services}));
+        }
+        if req.op == "bg-stop-all" {
+            let entries = self.state.lock().unwrap().services.clone();
+            for (name, s) in entries {
+                s.stop()?;
+                let mut state = self.state.lock().unwrap();
+                if state
+                    .services
+                    .get(&name)
+                    .is_some_and(|v| Arc::ptr_eq(v, &s))
+                {
+                    service::remove_files(&name)?;
+                    state.services.remove(&name);
+                }
+            }
+            return Ok(json!({"ok":true}));
+        }
+        if !wire::valid_id(&req.name) {
+            return Err(io::Error::other("invalid service name"));
+        }
+        if req.op == "bg-start" {
+            let svc = Arc::new(Service::new());
+            {
+                let mut state = self.state.lock().unwrap();
+                if !state.mounted
+                    || state.services.len() >= 8
+                    || state.services.contains_key(&req.name)
+                {
+                    return Err(io::Error::other(
+                        "service name in use, workspace unmounted, or eight service slots occupied",
+                    ));
+                }
+                state.services.insert(req.name.clone(), Arc::clone(&svc));
+            }
+            if let Err(e) = svc.launch(req, &self.workspace, self.proxy_port) {
+                svc.finish(format!("failed:{e}"));
+                let mut s = self.state.lock().unwrap();
+                if s.services
+                    .get(&req.name)
+                    .is_some_and(|v| Arc::ptr_eq(v, &svc))
+                {
+                    service::remove_files(&req.name)?;
+                    s.services.remove(&req.name);
+                }
+                return Err(e);
+            }
+            return Ok(json!({"ok":true,"name":req.name,"status":svc.status()}));
+        }
+        let svc = self
+            .state
+            .lock()
+            .unwrap()
+            .services
+            .get(&req.name)
+            .cloned()
+            .ok_or_else(|| io::Error::other("unknown service"))?;
+        if req.op == "bg-logs" {
+            return service::logs(req);
+        }
+        svc.stop()?;
+        let mut state = self.state.lock().unwrap();
+        if state
+            .services
+            .get(&req.name)
+            .is_some_and(|v| Arc::ptr_eq(v, &svc))
+        {
+            service::remove_files(&req.name)?;
+            state.services.remove(&req.name);
+        }
+        Ok(json!({"ok":true,"name":req.name,"status":svc.status()}))
     }
 
     fn launch<T>(
@@ -406,16 +497,14 @@ impl Control {
         drop(state);
         let deadline = Instant::now() + CLEANUP_LIMIT;
         let mut status = None;
-        let cleanup = result.and_then(|()| {
-            loop {
-                if sys::reap_group(pid, &mut status)? {
-                    break Ok(());
-                }
-                if Instant::now() >= deadline {
-                    break Err(io::Error::other(CLEANUP_FAILED));
-                }
-                thread::sleep(Duration::from_millis(1));
+        let cleanup = result.and_then(|()| loop {
+            if sys::reap_group(pid, &mut status)? {
+                break Ok(());
             }
+            if Instant::now() >= deadline {
+                break Err(io::Error::other(CLEANUP_FAILED));
+            }
+            thread::sleep(Duration::from_millis(1));
         });
         self.finish(&mut self.state.lock().unwrap(), id, cleanup.is_err());
         if let Err(error) = &cleanup {
@@ -450,5 +539,73 @@ impl Control {
             state.mounted = false;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod service_tests {
+    use super::*;
+    use std::{env, fs, process::Command};
+
+    #[test]
+    #[ignore = "requires Linux mount privileges; run with --include-ignored on the qualification VM"]
+    fn staged_service_releases_workspace_mount() {
+        let marker = "SBOX_GUEST_MOUNT_TEST";
+        if env::var_os(marker).is_none() {
+            let status = Command::new("unshare")
+                .args(["--mount", "--propagation", "private"])
+                .arg(env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "control::service_tests::staged_service_releases_workspace_mount",
+                ])
+                .env(marker, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        sys::mount(
+            c"tmpfs",
+            c"/run",
+            c"tmpfs",
+            libc::MS_NOSUID | libc::MS_NODEV,
+            Some(c"mode=0755"),
+        )
+        .unwrap();
+        for dir in ["/run/sbox/svc", "/run/sbox/svc-bin", "/run/guest-test"] {
+            fs::create_dir_all(dir).unwrap()
+        }
+        sys::mount(
+            c"tmpfs",
+            c"/run/guest-test",
+            c"tmpfs",
+            libc::MS_NOSUID | libc::MS_NODEV,
+            Some(c"mode=0755"),
+        )
+        .unwrap();
+        fs::copy("/bin/sh", "/run/guest-test/program").unwrap();
+        let ctl = Control::new(CString::new("/run/guest-test").unwrap(), true, None, None);
+        let request = |data| serde_json::from_value::<wire::Request>(data).unwrap();
+        ctl.service(&request(serde_json::json!({"op":"bg-start","name":"proof","stage_bin":true,"argv":["./program","-c","echo ready; exec sleep 60"]}))).unwrap();
+        let logs = request(serde_json::json!({"op":"bg-logs","name":"proof","limit":128}));
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let data = ctl.service(&logs).unwrap();
+            if data["data"] == serde_json::json!([114, 101, 97, 100, 121, 10]) {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10))
+        }
+        ctl.workspace("unmount").unwrap();
+        ctl.service(&request(serde_json::json!({"op":"bg-stop","name":"proof"})))
+            .unwrap();
+        assert_eq!(
+            ctl.service(&request(serde_json::json!({"op":"bg-list"})))
+                .unwrap()["services"],
+            serde_json::json!({})
+        );
     }
 }

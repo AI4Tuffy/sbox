@@ -118,7 +118,7 @@ button.tree-row:hover:not(.selected) { background: var(--bg-surface-2); }
 
 .center { min-width: 0; min-height: 0; display: grid; grid-template-rows: var(--toolbar-height) minmax(0, 1fr) auto; padding: 21px 17px 15px 20px; }
 .center-toolbar { min-width: 0; display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; border-bottom: 1px solid var(--border-default); }
-.view-tabs { --tab-width: 106px; align-self: stretch; position: relative; display: grid; grid-template-columns: repeat(3, var(--tab-width)); }
+.view-tabs { --tab-width: 106px; align-self: stretch; position: relative; display: grid; grid-template-columns: repeat(4, var(--tab-width)); }
 .view-tabs button { isolation: isolate; position: relative; z-index: 1; color: var(--text-secondary); align-self: start; min-height: 32px; border-radius: 6px; padding-inline: 4px; }
 .view-tabs button:hover { color: var(--text-primary); }
 .view-tabs button[aria-selected="true"] { color: var(--text-primary); }
@@ -333,3 +333,28 @@ button.timeline-row:hover { background: var(--bg-surface-1); }
 
 
 .composer-toggle { justify-self: end; font-size: 11px; color: var(--text-secondary); }
+
+.model-settings,.files-view { display:grid;gap:12px;align-content:start }
+.model-settings { max-height:70vh;overflow:auto;padding:2px }
+.model-settings label,.files-view small,.project-name small {display:block;color:var(--text-secondary)}
+.model-checks,.attachment-strip,.composer-toolbar,.model-check {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.model-checks input,.model-check input {width:auto}
+.files-view {padding:16px 20px;overflow:auto;height:100%}
+.files-view h2 {font-size:14px;margin:8px 0 0}
+.files-view p {color:var(--text-secondary);margin:0}
+.files-view pre {white-space:pre-wrap;overflow-wrap:anywhere}
+.file-row,.project-line,.terminal-split-bar {display:flex;align-items:center;gap:6px}
+.file-row {padding:6px 0;border-bottom:1px solid var(--border-subtle)}
+.file-row>:first-child,.project-line .project-row {flex:1;min-width:0}
+.file-upload {position:relative;overflow:hidden;cursor:pointer}
+.file-upload input {position:absolute;inset:0;opacity:0;width:100%;cursor:pointer}
+.file-upload:has(input:disabled) {opacity:.5}
+.attachment-strip img {max-height:72px;max-width:108px;object-fit:contain}
+.project-name {display:grid;gap:3px;overflow:hidden;text-align:left}
+.project-name progress {height:3px;width:100%;accent-color:var(--text-secondary)}
+.master-row {border-bottom:1px solid var(--border-subtle);width:100%}
+.terminal-layout {display:grid;grid-template-rows:auto minmax(0,1fr);height:100%}
+.terminal-panes {display:grid;grid-template-columns:minmax(0,1fr);min-height:0}
+.terminal-panes.split {grid-template-columns:repeat(2,minmax(0,1fr));gap:1px}
+.terminal-panes>div {min-width:0;min-height:0}
+.terminal-split-bar {justify-content:flex-end;padding:3px 8px}

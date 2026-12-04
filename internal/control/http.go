@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -93,6 +94,10 @@ func (c *Core) browserCookie(r *http.Request) (string, int64, bool) {
 }
 func (c *Core) HTTP(assets fs.FS) http.Handler {
 	mux := http.NewServeMux()
+	c.modelRoutes(mux)
+	mux.HandleFunc("GET /api/v1/settings", c.settings)
+	mux.HandleFunc("PATCH /api/v1/settings", c.settings)
+	mux.HandleFunc("GET /api/v1/events/global", c.globalEvents)
 	mux.HandleFunc("POST /api/v1/login", func(w http.ResponseWriter, r *http.Request) {
 		var in struct{ Token string }
 		if e := body(w, r, &in); e != nil {
@@ -117,15 +122,42 @@ func (c *Core) HTTP(assets fs.FS) http.Handler {
 		http.SetCookie(w, &http.Cookie{Name: "sbox_session", Path: "/api/v1", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 		w.WriteHeader(204)
 	})
-	usdBudgets := "configured"
-	if !c.Proxy.SupportsUSDBudget() {
-		usdBudgets = "unpriced"
+	usdBudgets := func() string {
+		if c.priced("") {
+			return "configured"
+		}
+		return "unpriced"
 	}
 	mux.HandleFunc("GET /api/v1/capabilities", func(w http.ResponseWriter, r *http.Request) {
 		capabilities := c.Runtime.Capabilities()
-		capabilities["usd_budget"] = usdBudgets
+		capabilities["usd_budget"] = usdBudgets()
 		capabilities["model"] = c.Proxy.Tariff.Model
+		if c.Registry != nil {
+			capabilities["model"] = c.Registry.Table().Default(false)
+		}
 		jsonOut(w, 200, capabilities)
+	})
+	mux.HandleFunc("GET /api/v1/workbench", func(w http.ResponseWriter, r *http.Request) {
+		v, e := c.Store.WorkbenchIndex()
+		if e != nil {
+			fail(w, e)
+			return
+		}
+		profiles := []string{}
+		for _, kv := range os.Environ() {
+			k, v, _ := strings.Cut(kv, "=")
+			if name, ok := strings.CutPrefix(k, "SBOX_L3_PROFILE_"); ok && name != "" && filepath.IsAbs(v) {
+				profiles = append(profiles, name)
+			}
+		}
+		slices.Sort(profiles)
+		v["kernel_profiles"] = profiles
+		mesh := []string{}
+		for i := 0; i < 64; i++ {
+			mesh = append(mesh, rt.MeshAddress(i+2))
+		}
+		v["mesh_ips"] = mesh
+		jsonOut(w, 200, v)
 	})
 	mux.HandleFunc("GET /api/v1/tasks", func(w http.ResponseWriter, r *http.Request) {
 		payload, e := c.Store.TaskIndexJSON()
@@ -134,7 +166,7 @@ func (c *Core) HTTP(assets fs.FS) http.Handler {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("X-Sbox-USD-Budget", usdBudgets)
+		w.Header().Set("X-Sbox-USD-Budget", usdBudgets())
 		w.Write(payload)
 	})
 	mux.HandleFunc("POST /api/v1/tasks", func(w http.ResponseWriter, r *http.Request) {
@@ -198,6 +230,12 @@ func (c *Core) HTTP(assets fs.FS) http.Handler {
 }
 func (c *Core) local(id string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if handled, err := c.workerOperation(w, r, id, strings.TrimPrefix(r.URL.Path, "/"), true); handled {
+			if err != nil {
+				fail(w, err)
+			}
+			return
+		}
 		switch r.Method + " " + r.URL.Path {
 		case "GET /status":
 			t, e := c.Store.Get(id)
@@ -243,6 +281,21 @@ func (c *Core) local(id string) http.Handler {
 func (c *Core) task(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	rest := r.PathValue("rest")
+	if r.Method == "DELETE" && rest == "" {
+		if err := c.deleteTask(r.Context(), id); err != nil {
+			fail(w, err)
+			return
+		}
+		w.WriteHeader(204)
+		return
+	}
+	if removing, err := c.Store.Deleting(id); err != nil || removing {
+		if err == nil {
+			err = conflict("task deletion in progress")
+		}
+		fail(w, err)
+		return
+	}
 	if r.Method == http.MethodGet && rest == "" {
 		doc, err := c.Store.TaskJSON(id)
 		if err != nil {
@@ -258,6 +311,12 @@ func (c *Core) task(w http.ResponseWriter, r *http.Request) {
 		fail(w, e)
 		return
 	}
+	if handled, err := c.workerOperation(w, r, id, rest, false); handled {
+		if err != nil {
+			fail(w, err)
+		}
+		return
+	}
 	switch r.Method + " " + rest {
 	case "PATCH ":
 		e = c.patch(w, r, t)
@@ -269,9 +328,17 @@ func (c *Core) task(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	case "POST prompt", "POST steer", "POST follow-up":
-		var in struct{ Text string }
+		var in struct {
+			Text        string
+			Attachments []string `json:"attachment_ids"`
+		}
 		if e = body(w, r, &in); e == nil {
-			e = c.message(r.Context(), id, rest, in.Text)
+			var queued bool
+			queued, e = c.dispatch(r.Context(), id, rest, in.Text, in.Attachments)
+			if queued && e == nil {
+				jsonOut(w, 202, map[string]string{"state": "QUEUED"})
+				return
+			}
 		}
 	case "POST release":
 		b := c.box(id)
@@ -360,11 +427,21 @@ func (c *Core) task(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Sbox-Has-More", strconv.FormatBool(more))
 		jsonOut(w, 200, events)
 		return
+	case "POST attachments":
+		e = c.uploadAttachment(w, r, id)
+		if e == nil {
+			return
+		}
 	case "GET terminal":
 		c.terminal(w, r, id)
 		return
 	default:
-		if name, ok := strings.CutPrefix(rest, "logs/"); ok && r.Method == "GET" && safeName.MatchString(name) {
+		if aid, ok := strings.CutPrefix(rest, "attachments/"); ok && r.Method == "GET" {
+			e = c.serveAttachment(w, r, id, aid)
+			if e == nil {
+				return
+			}
+		} else if name, ok := strings.CutPrefix(rest, "logs/"); ok && r.Method == "GET" && safeName.MatchString(name) {
 			e = c.readCommandLog(w, r, id, name)
 			if e == nil {
 				return
@@ -485,7 +562,9 @@ func (c *Core) readRange(w http.ResponseWriter, r *http.Request, id string, open
 }
 func (c *Core) patch(w http.ResponseWriter, r *http.Request, t state.Task) (result error) {
 	var in struct {
-		Resume          bool `json:"resume"`
+		ModelID         *string `json:"model_id"`
+		ThinkingLevel   *string `json:"thinking_level"`
+		Resume          bool    `json:"resume"`
 		Engine, Network *string
 		Budget          *float64 `json:"budget_usd"`
 		TokenLimit      *int64   `json:"token_limit"`
@@ -513,10 +592,34 @@ func (c *Core) patch(w http.ResponseWriter, r *http.Request, t state.Task) (resu
 	if in.TokenLimit != nil && (*in.TokenLimit < 1 || *in.TokenLimit > state.MaxTokenLimit || *in.TokenLimit < t.AccountedTokens()+t.HeldTokens) {
 		return invalid("token limit below committed usage or outside range")
 	}
-	if in.Budget != nil && (*in.Budget < 0 || *in.Budget > 1e6 || (*in.Budget > 0 && (!c.Proxy.SupportsUSDBudget() || *in.Budget < t.Spent+t.Held))) {
+	savedConfig := false
+	candidate := t
+	if t.Role == "master" && engine != "pi" {
+		return invalid("the master uses Pi")
+	}
+	candidate.Engine = engine
+	if in.Budget != nil {
+		candidate.Budget = *in.Budget
+	}
+	if in.ModelID != nil && *in.ModelID != t.ModelID {
+		if t.State == "RUNNING" || t.State == "INTERRUPTING" {
+			return conflict("change model between turns")
+		}
+		candidate.ModelID = *in.ModelID
+		candidate.ThinkingLevel = ""
+	}
+	if in.ThinkingLevel != nil {
+		candidate.ThinkingLevel = *in.ThinkingLevel
+	}
+	if in.ModelID != nil || in.ThinkingLevel != nil || in.Engine != nil {
+		if err := c.setTaskModel(&candidate, candidate.ModelID, candidate.ThinkingLevel); err != nil {
+			return err
+		}
+	}
+	if in.Budget != nil && (*in.Budget < 0 || *in.Budget > 1e6 || (*in.Budget > 0 && (!c.priced(candidate.ModelID) || *in.Budget < t.Spent+t.Held))) {
 		return invalid("budget below committed spending or outside range")
 	}
-	if engine != t.Engine {
+	if engine != t.Engine || candidate.ModelID != t.ModelID {
 		if t.State == "RUNNING" || t.State == "INTERRUPTING" {
 			return conflict("change engine between turns")
 		}
@@ -524,7 +627,25 @@ func (c *Core) patch(w http.ResponseWriter, r *http.Request, t state.Task) (resu
 			return e
 		}
 	}
-	savedConfig := false
+	if candidate.ModelID == t.ModelID && candidate.ThinkingLevel != t.ThinkingLevel {
+		b.mu.Lock()
+		s := b.agent
+		b.mu.Unlock()
+		if s != nil {
+			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			defer cancel()
+			if err := s.SetThinkingLevel(ctx, candidate.ThinkingLevel); err != nil {
+				return err
+			}
+			defer func() {
+				if result != nil && !savedConfig {
+					rollback, end := context.WithTimeout(context.Background(), 3*time.Second)
+					defer end()
+					result = errors.Join(result, s.SetThinkingLevel(rollback, t.ThinkingLevel))
+				}
+			}()
+		}
+	}
 	if network != t.Network {
 		if c.Runtime.Capabilities()[network] != "configured" {
 			return fmt.Errorf("%w: %s network adapter unavailable", rt.ErrUnavailable, network)
@@ -587,6 +708,8 @@ func (c *Core) patch(w http.ResponseWriter, r *http.Request, t state.Task) (resu
 				v.State = "IDLE"
 			}
 		}
+		v.ModelID = candidate.ModelID
+		v.ThinkingLevel = candidate.ThinkingLevel
 		v.Engine = engine
 		v.Network = network
 		saved = *v
@@ -651,6 +774,8 @@ func (c *Core) stream(w http.ResponseWriter, r *http.Request, id string, after i
 	ctx := watchPeer(r.Context(), ws, nil, nil)
 	keep := time.NewTicker(20 * time.Second)
 	defer keep.Stop()
+	samples, unsubscribe := c.box(id).subscribeSamples()
+	defer unsubscribe()
 	batchFrames := r.URL.Query().Get("format") == "batch-v1"
 	for {
 		select {
@@ -701,6 +826,10 @@ func (c *Core) stream(w http.ResponseWriter, r *http.Request, id string, after i
 		case <-c.ctx.Done():
 			return
 		case <-wake:
+		case sample := <-samples:
+			if cwrite(ws, websocket.TextMessage, sample) != nil {
+				return
+			}
 		case <-keep.C:
 			if cwrite(ws, websocket.PingMessage, nil) != nil {
 				return

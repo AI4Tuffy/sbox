@@ -43,7 +43,8 @@ with tempfile.TemporaryDirectory() as folder:
         for _ in range(100):
             start = time.perf_counter_ns()
             with urllib.request.urlopen(request, timeout=3) as res:
-                assert json.load(res) == []
+                listed=json.load(res)
+                assert [(v["id"],v["role"],v["nodes"]) for v in listed]==[("master","master",[])]
             samples.append((time.perf_counter_ns() - start) / 1e6)
         print(f"MEASURE unloaded task-list API P99={sorted(samples)[98]:.3f} ms (100 calls)", flush=True)
         frames = [
@@ -54,10 +55,10 @@ with tempfile.TemporaryDirectory() as folder:
         result = subprocess.run([ROOT / "bin/sbox-mcp"], env={**env, "SBOX_URL": base},
             input="".join(json.dumps(x) + "\n" for x in frames), text=True, capture_output=True, timeout=10, check=True)
         messages = [json.loads(line)["result"] for line in result.stdout.splitlines()]
-        assert {"task_patch", "task_resume", "snapshot_list", "snapshot_create", "snapshot_restore", "task_prompt", "task_interrupt", "task_steer", "task_create", "task_status", "artifact_read"} == {v["name"] for v in messages[1]["tools"]} and not messages[2]["isError"]
+        assert {"task_patch", "task_resume", "snapshot_list", "snapshot_create", "snapshot_restore", "task_prompt", "task_interrupt", "task_steer", "task_create", "task_status", "artifact_read","task_events","task_board","task_report","deliverable_list","deliverable_read","task_delete","model_list"} == {v["name"] for v in messages[1]["tools"]} and not messages[2]["isError"]
         actual = json.loads(messages[2]["content"][0]["text"])
         assert actual["name"] == "mcp-smoke" and actual["network"] == "offline"
-        print("PASS eleven-tool MCP discovery and task creation via running daemon", flush=True)
+        print("PASS eighteen-tool MCP discovery and task creation via running daemon", flush=True)
         if not args.api_only:
             sessions = data / "tasks" / actual["id"] / "agent-sessions"
             sessions.mkdir(parents=True, exist_ok=True)

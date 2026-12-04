@@ -8,6 +8,9 @@ import (
 )
 
 type usage struct {
+	InputDetails struct {
+		Cached *int64 `json:"cached_tokens"`
+	} `json:"input_tokens_details"`
 	Input      *int64 `json:"input_tokens"`
 	Read       *int64 `json:"cache_read_input_tokens"`
 	Write      *int64 `json:"cache_creation_input_tokens"`
@@ -20,6 +23,7 @@ type usage struct {
 }
 
 type meter struct {
+	responses                    bool
 	messages                     bool
 	input, output, cached, write int64
 	start, final, terminal       bool
@@ -41,14 +45,27 @@ func (m *meter) observe(data []byte, p Tariff, streaming bool) error {
 		return nil
 	}
 	var event struct {
-		Type    string
-		Usage   *usage
-		Message struct{ Usage *usage }
+		Type     string
+		Usage    *usage
+		Message  struct{ Usage *usage }
+		Response struct{ Usage *usage }
 	}
 	if err := json.Unmarshal(data, &event); err != nil {
 		return err
 	}
 	u := event.Usage
+	if m.responses {
+		if streaming {
+			if event.Type != "response.completed" && event.Type != "response.incomplete" {
+				return nil
+			}
+			u = event.Response.Usage
+		}
+		if u == nil {
+			return errReceipt
+		}
+		u.Prompt, u.Completion, u.Details.Cached = u.Input, u.Output, u.InputDetails.Cached
+	}
 	if m.messages && streaming {
 		switch event.Type {
 		case "message_stop":
@@ -110,6 +127,9 @@ func (m *meter) observe(data []byte, p Tariff, streaming bool) error {
 	}
 	if cost < m.cost || tokens < m.tokens {
 		return errReceipt
+	}
+	if m.responses && m.final {
+		m.terminal = true
 	}
 	m.cost, m.tokens = cost, tokens
 	return nil

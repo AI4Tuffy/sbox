@@ -13,6 +13,16 @@ const TAIL_SIZE: usize = 24576;
 pub struct Request {
     pub op: String,
     #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub stage_bin: bool,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default)]
+    pub limit: u32,
+    #[serde(default)]
+    pub tail: bool,
+    #[serde(default)]
     pub id: String,
     #[serde(default, deserialize_with = "read_argv")]
     pub argv: Vec<String>,

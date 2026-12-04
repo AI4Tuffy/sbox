@@ -12,9 +12,9 @@ pub const WORKSPACE: &CStr = c"/workspace";
 pub const WORKSPACE_NAME: &str = "/workspace";
 const COMMAND_PATH: &str = "/opt/runtimes/bin:/usr/local/bin:/usr/bin:/bin";
 #[cfg(not(feature = "qualification"))]
-const EXEC_UID: libc::uid_t = 1000;
+pub(crate) const EXEC_UID: libc::uid_t = 1000;
 #[cfg(feature = "qualification")]
-const EXEC_UID: libc::uid_t = 0;
+pub(crate) const EXEC_UID: libc::uid_t = 0;
 
 pub fn check(result: c_int) -> io::Result<c_int> {
     if result < 0 {
@@ -419,7 +419,10 @@ pub fn reap_group(pid: pid_t, status: &mut Option<c_int>) -> io::Result<bool> {
     if status.is_none() {
         let mut value = 0;
         match check(unsafe { libc::waitpid(pid, &mut value, libc::WNOHANG) }) {
-            Ok(0) => return Ok(false),
+            Ok(0) => {
+                kill_group(pid)?;
+                return Ok(false);
+            }
             Ok(_) => *status = Some(value),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(false),
             Err(error) => return Err(error),
@@ -446,5 +449,31 @@ pub fn exit_code(status: c_int) -> c_int {
         libc::WEXITSTATUS(status)
     } else {
         128 + libc::WTERMSIG(status)
+    }
+}
+
+#[cfg(test)]
+mod reap_tests {
+    use super::*;
+    use std::{
+        os::unix::process::CommandExt,
+        process::Command,
+        time::{Duration, Instant},
+    };
+    #[test]
+    fn reaping_a_live_group_resends_kill_until_gone() {
+        let child = Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        let mut status = None;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !reap_group(pid, &mut status).unwrap() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(exit_code(status.unwrap()), 128 + libc::SIGKILL);
     }
 }

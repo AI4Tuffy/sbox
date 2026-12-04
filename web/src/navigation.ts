@@ -1,4 +1,4 @@
-export const views = ['Session', 'Terminal', 'Timeline'] as const
+export const views = ['Session', 'Terminal', 'Timeline', 'Files'] as const
 export type View = (typeof views)[number]
 export type WorkbenchLocation = { task?: string; view: View; snapshot?: string }
 

@@ -384,7 +384,7 @@ func (m *Manager) Start(ctx context.Context, spec NodeSpec) (*Node, error) {
 	if err := m.prerequisites(spec.Level); err != nil {
 		return nil, err
 	}
-	if err := m.prepareWorkspace(ctx, spec.TaskID, spec.Workspace); err != nil {
+	if err := m.PrepareWorkspace(ctx, spec.TaskID, spec.Workspace); err != nil {
 		return nil, err
 	}
 	id := key(spec.TaskID, spec.Name, spec.Level)

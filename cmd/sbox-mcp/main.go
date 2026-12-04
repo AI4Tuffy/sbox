@@ -50,7 +50,17 @@ func def(name, desc string, fields ...field) tool {
 
 var task = field{"task_id", "string", true}
 var message = field{"text", "string", true}
-var catalog = []tool{def("task_create", "Create a task with isolated compute nodes", field{"name", "string", true}, field{"nodes", "array", false}, field{"engine", "string", false}, field{"network", "string", false}, field{"token_limit", "integer", false}, field{"budget_usd", "number", false}), def("task_prompt", "Start an agent turn", task, message), def("task_steer", "Steer the active turn", task, message), def("task_interrupt", "Interrupt the agent and all active commands", task), def("task_status", "Read durable task state", task), def("snapshot_list", "List saved checkpoints", task), def("task_patch", "Change task limits or network", task, field{"token_limit", "integer", false}, field{"budget_usd", "number", false}, field{"network", "string", false}), def("task_resume", "Resume a paused task with sufficient quota", task), def("snapshot_create", "Checkpoint an idle Pi task with only L2 nodes", task, field{"tag", "string", true}), def("snapshot_restore", "Restore a saved Pi checkpoint on an L2 topology", task, field{"snapshot_id", "string", true}), def("artifact_read", "Read a bounded byte range from a task artifact", task, field{"path", "string", true}, field{"offset", "integer", false}, field{"limit", "integer", false})}
+var profile = field{"model_id", "string", false}
+var thinking = field{"thinking_level", "string", false}
+var catalog = []tool{def("task_create", "Create a task with isolated compute nodes", field{"name", "string", true}, profile, thinking, field{"nodes", "array", false}, field{"engine", "string", false}, field{"network", "string", false}, field{"token_limit", "integer", false}, field{"budget_usd", "number", false}), def("task_prompt", "Start an agent turn", task, message), def("task_steer", "Steer the active turn", task, message), def("task_interrupt", "Interrupt the agent and all active commands", task), def("task_status", "Read durable task state", task), def("snapshot_list", "List saved checkpoints", task), def("task_patch", "Change task configuration", task, profile, thinking, field{"token_limit", "integer", false}, field{"budget_usd", "number", false}, field{"network", "string", false}), def("task_resume", "Resume a paused task with sufficient quota", task), def("snapshot_create", "Checkpoint an idle Pi task with only L2 nodes", task, field{"tag", "string", true}), def("snapshot_restore", "Restore a saved Pi checkpoint on an L2 topology", task, field{"snapshot_id", "string", true}), def("artifact_read", "Read a bounded byte range from a task artifact", task, field{"path", "string", true}, field{"offset", "integer", false}, field{"limit", "integer", false}),
+	def("task_events", "Read durable events and assistant replies after a sequence number", task, field{"since_seq", "integer", false}),
+	def("task_board", "Read the task progress board", task),
+	def("task_report", "Read worker reports", task),
+	def("deliverable_list", "List saved deliverables", task),
+	def("deliverable_read", "Read a byte range from a saved deliverable", task, field{"deliverable_id", "string", true}, field{"offset", "integer", false}, field{"limit", "integer", false}),
+	def("task_delete", "Release and delete a worker task", task),
+	def("model_list", "List registered models and capabilities"),
+}
 
 type rpc struct {
 	JSONRPC string
@@ -67,7 +77,7 @@ func call(ctx context.Context, base, token, name string, in map[string]any) (any
 	method, path := "POST", "/tasks"
 	id, _ := in["task_id"].(string)
 	delete(in, "task_id")
-	if name != "task_create" {
+	if name != "task_create" && name != "model_list" {
 		if !segment.MatchString(id) {
 			return nil, errors.New("invalid task_id")
 		}
@@ -96,9 +106,31 @@ func call(ctx context.Context, base, token, name string, in map[string]any) (any
 		}
 		path += "/snapshots/" + sid + "/restore"
 		delete(in, "snapshot_id")
-	case "artifact_read":
+	case "model_list":
+		method, path = "GET", "/models"
+	case "task_delete":
+		method = "DELETE"
+	case "task_events", "task_board", "task_report", "deliverable_list":
+		method = "GET"
+		path += "/" + map[string]string{"task_events": "events", "task_board": "board", "task_report": "reports", "deliverable_list": "deliverables"}[name]
+		if v, ok := in["since_seq"]; ok {
+			n, ok := v.(float64)
+			if !ok || n < 0 || float64(int64(n)) != n {
+				return nil, errors.New("expected non-negative since_seq")
+			}
+			path += "?since_seq=" + strconv.FormatInt(int64(n), 10)
+		}
+	case "artifact_read", "deliverable_read":
 		method = "GET"
 		f, _ := in["path"].(string)
+		prefix := "/artifacts/"
+		if name == "deliverable_read" {
+			f, _ = in["deliverable_id"].(string)
+			if !segment.MatchString(f) {
+				return nil, errors.New("invalid deliverable_id")
+			}
+			prefix = "/deliverables/"
+		}
 		for _, s := range strings.Split(f, "/") {
 			if s == "" || s == "." || s == ".." {
 				return nil, errors.New("invalid artifact path")
@@ -117,12 +149,12 @@ func call(ctx context.Context, base, token, name string, in map[string]any) (any
 				q.Set(key, strconv.FormatInt(int64(n), 10))
 			}
 		}
-		path += "/artifacts/" + strings.Join(parts, "/") + "?" + q.Encode()
+		path += prefix + strings.Join(parts, "/") + "?" + q.Encode()
 	default:
 		return nil, errors.New("unknown tool")
 	}
 	var body io.Reader
-	if method != "GET" {
+	if method == "POST" || method == "PATCH" {
 		b, err := json.Marshal(in)
 		if err != nil {
 			return nil, err
@@ -144,7 +176,7 @@ func call(ctx context.Context, base, token, name string, in map[string]any) (any
 	if e != nil {
 		return nil, e
 	}
-	if name == "artifact_read" && res.StatusCode < 300 && (!utf8.Valid(out) || bytes.IndexByte(out, 0) >= 0) {
+	if (name == "artifact_read" || name == "deliverable_read") && res.StatusCode < 300 && (!utf8.Valid(out) || bytes.IndexByte(out, 0) >= 0) {
 		return map[string]any{"isError": false, "content": []any{map[string]any{"type": "resource", "resource": map[string]string{"uri": "sbox://task" + strings.Split(path, "?")[0], "mimeType": "application/octet-stream", "blob": base64.StdEncoding.EncodeToString(out)}}}}, nil
 	}
 	msg := string(out)

@@ -26,7 +26,16 @@ func run(args []string) (int, error) {
 		timeout = d.Milliseconds()
 		args = append([]string{"exec"}, args[3:]...)
 	}
+	workMethod, workPath, workBody, err := workerArgs(args)
+	if err == nil && len(args) > 0 && args[0] == "task" {
+		workMethod, workPath, workBody, err = taskArgs(args)
+	}
+	if err != nil {
+		return 2, err
+	}
 	switch {
+	case workPath != "":
+		method, path, body = workMethod, workPath, workBody
 	case len(args) == 1 && args[0] == "status":
 	case len(args) >= 4 && args[0] == "exec" && args[2] == "--":
 		method, path = "POST", "/exec"
@@ -83,7 +92,7 @@ func run(args []string) (int, error) {
 	if status >= 300 {
 		return 1, fmt.Errorf("daemon %d: %s", status, b)
 	}
-	if path == "/status" {
+	if path != "/exec" {
 		_, e = os.Stdout.Write(b)
 		return 0, e
 	}

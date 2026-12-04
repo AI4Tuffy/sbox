@@ -8,6 +8,11 @@ import { AppCommands, DollarBudgets, Inspector, Modal, NewTaskForm, Segments, Sh
 import type { CreateTask } from './Controls'
 import { readLocation, views, workbenchUrl } from './navigation'
 import type { View, WorkbenchLocation } from './navigation'
+import { ModelSettings, Models, thinkingLevels } from './Models'
+import type { Model } from './Models'
+import { Files } from './Files'
+import { useWorkbench } from './useWorkbench'
+import type { Board } from './useWorkbench'
 import { Session } from './Session'
 import { connectFeed, createFeed } from './stream'
 import type { Feed } from './stream'
@@ -16,7 +21,7 @@ import { SnapshotPicker, Timeline } from './Timeline'
 const Terminal = lazy(() => import('./Terminal').then(({ Terminal }) => ({ default: Terminal })))
 const composeModes = [{ value: 'steer', label: 'Steer' }, { value: 'follow-up', label: 'Follow-up' }] as const
 type ComposeMode = (typeof composeModes)[number]['value']
-type Dialog = 'create' | 'snapshot' | 'restore' | 'commands' | null
+type Dialog = 'models' | 'create' | 'snapshot' | 'restore' | 'commands' | null
 
 export default function App() {
   const [tasks, setTasks] = useState<Task[]>([])
@@ -77,7 +82,13 @@ export default function App() {
     updateTask(task)
     navigate({ task: task.id, view: 'Session' })
   }, [updateTask, navigate])
-  const task = route.task ? tasks.find(({ id }) => id === route.task) : tasks[0]
+  const remove = useCallback((id:string)=>setTasks(list=>list.filter(t=>t.id!==id)),[])
+  const index=useWorkbench(status==='ready',refresh,updateTask,remove)
+  const [models,setModels]=useState<Model[]>([])
+  const [modelError,setModelError]=useState('')
+  const refreshModels=useCallback(async()=>{try{setModels(await json<Model[]>('/models'));setModelError('')}catch(e){setModelError(errorMessage(e));throw e}},[])
+  useEffect(()=>{if(status==='ready')void refreshModels().catch(()=>{})},[status,refreshModels])
+  const task = route.task ? tasks.find(({ id }) => id === route.task) : tasks.find(t=>t.id==='master') ?? tasks[0]
   if (status !== 'ready') return <div className="app-shell">
     <header className="app-header"><Brand /></header>
     <div className="launch-view">
@@ -88,15 +99,19 @@ export default function App() {
       </form> : status === 'error' ? <div className="empty-state"><h2>Unable to connect</h2><p role="alert">{loginError}</p><button className="button" onClick={() => void refresh()}>Retry</button></div> : <span role="status" className="loading">Connecting…</span>}
     </div>
   </div>
-  return <DollarBudgets value={usdBudgets}><Workbench task={task} tasks={tasks} route={route} navigate={navigate} onCreate={create} onUpdate={updateTask} onLogin={requireLogin} /></DollarBudgets>
+  return <Models value={models}><DollarBudgets value={usdBudgets}><Workbench index={index.data} globalError={index.error || modelError} refreshModels={refreshModels} remove={remove} task={task} tasks={tasks} route={route} navigate={navigate} onCreate={create} onUpdate={updateTask} onLogin={requireLogin} /></DollarBudgets></Models>
 }
 
 function Brand() {
   return <div className="brand"><span className="brand-icon" aria-hidden="true" /> SBOX</div>
 }
 
-function Workbench({ task, tasks, route, navigate, onCreate, onUpdate, onLogin }: {
+function Workbench({ index, globalError, refreshModels, remove, task, tasks, route, navigate, onCreate, onUpdate, onLogin }: {
   task?: Task
+  index: {unread:number;boards:Record<string,Board>;kernel_profiles:string[];mesh_ips:string[]}
+  globalError: string
+  refreshModels:()=>Promise<void>
+  remove:(id:string)=>void
   tasks: readonly Task[]
   route: WorkbenchLocation
   navigate: (location: WorkbenchLocation) => void
@@ -104,6 +119,7 @@ function Workbench({ task, tasks, route, navigate, onCreate, onUpdate, onLogin }
   onUpdate: (task: Task) => void
   onLogin: () => void
 }) {
+  const models=useContext(Models)
   const { view } = route
   const setView = useCallback((next: View) => {
     if (next !== view) navigate({ task: task?.id ?? route.task, view: next })
@@ -113,6 +129,18 @@ function Workbench({ task, tasks, route, navigate, onCreate, onUpdate, onLogin }
   const [right, setRight] = useState(() => window.innerWidth >= 1040)
   const [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null)
   const [pendingCreate, setPendingCreate] = useState(false)
+  const [drafts, setDrafts] = useState(() => new Map<string, string>())
+  const updateDraft = useCallback((id: string, change: string | ((previous: string) => string)) => {
+    setDrafts(previous => {
+      const prior = previous.get(id) ?? ''
+      const value = typeof change === 'string' ? change : change(prior)
+      if (value === prior) return previous
+      const next = new Map(previous)
+      if (value) next.set(id, value)
+      else next.delete(id)
+      return next
+    })
+  }, [])
   const feed = useMemo(createFeed, [task?.id])
   const settings = useRef<{ interrupt?: () => void; send?: () => void }>({})
   const [nodeSelection, setNodeSelection] = useState<{ task?: string; node?: string }>({})
@@ -145,7 +173,7 @@ function Workbench({ task, tasks, route, navigate, onCreate, onUpdate, onLogin }
       if (dialog) return
       if (mod && key === 'b') { event.preventDefault(); setLeft((current) => !current); return }
       if (mod && event.key === 'Enter') { event.preventDefault(); settings.current.send?.(); return }
-      if (event.altKey && ['Digit1', 'Digit2', 'Digit3'].includes(event.code)) {
+      if (event.altKey && ['Digit1', 'Digit2', 'Digit3','Digit4'].includes(event.code)) {
         const next = views[Number(event.code.at(-1)) - 1]
         if (next) { event.preventDefault(); setView(next) }
         return
@@ -164,6 +192,7 @@ function Workbench({ task, tasks, route, navigate, onCreate, onUpdate, onLogin }
       <Brand />
       <div className="breadcrumb"><span>Sandbox</span><ChevronRight size={13} /><strong>{task?.name ?? 'Workbench'}</strong></div>
       <div className="header-actions">
+        <button className="button" onClick={()=>open('models')}>Settings</button>
         <button className="icon-button" onClick={() => setLeft(!left)} aria-label="Toggle projects" title="Toggle projects (Ctrl+B)" aria-pressed={left}><PanelLeft size={17} /></button>
         <button className="icon-button" onClick={() => open('commands')} aria-label="Command palette" title="Command palette (Ctrl+K)"><Command size={17} /></button>
         <button className="icon-button" onClick={inspect} aria-label="Toggle configuration" title="Toggle configuration" aria-pressed={right}><PanelRight size={17} /></button>
@@ -171,7 +200,7 @@ function Workbench({ task, tasks, route, navigate, onCreate, onUpdate, onLogin }
       </div>
     </header>
     <div className={`workbench ${left ? 'left-open' : ''} ${right ? 'right-open' : ''}`}>
-      <div className="left-drawer" inert={!left}><Sidebar tasks={tasks} task={task} node={node} feed={feed} onTask={changeTask} onNode={selectNode} onCreate={newTask} /></div>
+      <div className="left-drawer" inert={!left}><Sidebar meshIPs={index.mesh_ips} unread={index.unread} boards={index.boards} onDelete={item=>{if(window.confirm('Permanently delete '+item.name+' and its workspace, snapshots and deliverables?'))void request(taskPath(item.id),{method:'DELETE'}).then(()=>{remove(item.id);if(task?.id===item.id)changeTask('master')},report)}} tasks={tasks} task={task} node={node} feed={feed} onTask={changeTask} onNode={name=>{selectNode(name);setView('Terminal')}} onCreate={newTask} /></div>
       <main className="center">
         <div className="center-toolbar">
           <div className="view-tabs" role="tablist" aria-label="Workbench view" onKeyDown={(event) => {
@@ -192,13 +221,15 @@ function Workbench({ task, tasks, route, navigate, onCreate, onUpdate, onLogin }
             <button className="button" disabled={!!checkpointReason} title={checkpointReason} onClick={() => open('restore')}><RotateCcw size={14} /> <span>Restore</span></button>
           </div>
         </div>
-        {task ? <TaskView key={task.id} task={task} view={view} linkedSnapshot={route.snapshot} navigate={navigate} dialog={dialog} close={close} completeDialog={completeDialog} node={node} selectNode={selectNode} onUpdate={onUpdate} onLogin={onLogin} notify={notify} report={report} settings={settings} feed={feed} right={right} error={notice?.error ? notice.text : undefined} /> :
+        {task ? <TaskView key={task.id} draft={drafts.get(task.id) ?? ''} updateDraft={updateDraft} task={task} view={view} linkedSnapshot={route.snapshot} navigate={navigate} dialog={dialog} close={close} completeDialog={completeDialog} node={node} selectNode={selectNode} onUpdate={onUpdate} onLogin={onLogin} notify={notify} report={report} settings={settings} feed={feed} right={right} error={notice?.error ? notice.text : undefined} /> :
           <div className="view-area"><div className="empty-state"><Box size={29} /><h1>{route.task ? 'Task unavailable' : 'Create a task'}</h1>{route.task && tasks[0] ? <button className="button" onClick={() => changeTask(tasks[0]!.id)}>Open latest task</button> : <button className="button primary" onClick={newTask}><Plus size={15} /> New task</button>}</div></div>}
+    {globalError && <div className="form-error" role="alert">{globalError}</div>}
     {notice && !(dialog && notice.error) && <div className={`toast ${notice.error ? 'toast-error' : ''}`} role={notice.error ? 'alert' : 'status'}><span>{notice.text}</span><button className="icon-button" onClick={() => setNotice(null)} aria-label="Dismiss notification">×</button></div>}
       </main>
     </div>
     {!task && <div className={`right-drawer empty-inspector ${right ? 'open' : ''}`} inert={!right}><Inspector feed={feed} pending={false} onConfig={() => {}} onTemplate={() => {}} /></div>}
-    {dialog === 'create' && <Modal title="New task" onClose={close} error={notice?.error ? notice.text : undefined}><NewTaskForm pending={pendingCreate} onCreate={(options) => {
+    {dialog==='models'&&<Modal title="Settings · Models" onClose={close}><ModelSettings models={models} refresh={refreshModels}/></Modal>}
+    {dialog === 'create' && <Modal title="New task" onClose={close} error={notice?.error ? notice.text : undefined}><NewTaskForm kernelProfiles={index.kernel_profiles} pending={pendingCreate} onCreate={(options) => {
       if (pendingCreate) return
       setPendingCreate(true)
       void onCreate(options).then(() => completeDialog('create'), report).finally(() => setPendingCreate(false))
@@ -216,7 +247,9 @@ function Workbench({ task, tasks, route, navigate, onCreate, onUpdate, onLogin }
 }
 
 type SettingsRef = { current: { interrupt?: () => void; send?: () => void } }
-function TaskView({ task, view, linkedSnapshot, navigate, dialog, close, completeDialog, node, selectNode, onUpdate, onLogin, notify, report, settings, feed, right, error }: {
+function TaskView({ task, draft, updateDraft, view, linkedSnapshot, navigate, dialog, close, completeDialog, node, selectNode, onUpdate, onLogin, notify, report, settings, feed, right, error }: {
+  draft: string
+  updateDraft: (id: string, change: string | ((previous: string) => string)) => void
   task: Task
   view: View
   linkedSnapshot?: string
@@ -235,6 +268,16 @@ function TaskView({ task, view, linkedSnapshot, navigate, dialog, close, complet
   right: boolean
   error?: string
 }) {
+  const profiles=useContext(Models)
+  const model=profiles.find(p=>p.id===task.model_id)
+  const contextUsed=useStore(feed,s=>s.contextUsed)
+  const filesVersion=useStore(feed,s=>s.filesVersion)
+  const [images,setImages]=useState<string[]>([])
+  const [uploading,setUploading]=useState(false)
+  const vision=!!model?.supports_vision && task.engine==='pi'
+  const addImages=async(files:File[])=>{if(!vision||!files.length)return;setUploading(true);try{
+    for(const file of files){const data=await json<{id:string}>(taskPath(task.id,'attachments'),{method:'POST',body:file});if(mounted.current)setImages(prev=>[...prev,data.id])}
+  }catch(e){report(e)}finally{if(mounted.current)setUploading(false)}}
   const taskUpdate = useStore(feed, (state) => state.taskUpdate)
   const state = useStore(feed, (item) => item.state) ?? task.state
   const spend = useStore(feed, (item) => item.spent)
@@ -243,7 +286,7 @@ function TaskView({ task, view, linkedSnapshot, navigate, dialog, close, complet
   const [snapshots, setSnapshots] = useState<Snapshot[]>([])
   const [snapshotError, setSnapshotError] = useState('')
   const [snapshotsLoaded, setSnapshotsLoaded] = useState(false)
-  const [draft, setDraft] = useState('')
+  const setDraft = (change: string | ((previous: string) => string)) => updateDraft(task.id, change)
   const lastSubmitted = useRef('')
   const [mode, setMode] = useState<ComposeMode>('steer')
   const [visitedTerminal, setVisitedTerminal] = useState(view === 'Terminal')
@@ -309,23 +352,24 @@ function TaskView({ task, view, linkedSnapshot, navigate, dialog, close, complet
   const send = () => {
     const text = draft.trim()
     if (!text) { composer.current?.focus(); return }
-    if (reached || state === 'INTERRUPTING') return
+    if (reached || uploading || state==='QUEUED' || state === 'INTERRUPTING') return
     const route = state === 'RUNNING' ? mode : 'prompt'
     void action('message', async () => {
-      await write(taskPath(taskId, route), { text })
+      await write(taskPath(taskId, route), { text, attachment_ids:images })
+      setImages([])
       lastSubmitted.current = text
-      if (mounted.current) setDraft((current) => current === draft ? '' : current)
+      setDraft((current) => current === draft ? '' : current)
     })
   }
   const interrupt = () => {
-    if (state !== 'RUNNING') return
+    if (state !== 'RUNNING' && state!=='QUEUED') return
     void action('interrupt', async () => { await write(taskPath(taskId, 'interrupt')); if (mounted.current) notify('Interrupt sent') })
   }
   useEffect(() => {
     settings.current = { interrupt, send }
     return () => { settings.current = {} }
   })
-  const config = (body: Partial<Pick<Task, 'network' | 'engine' | 'budget_usd' | 'token_limit'>> & { resume?: boolean }) => {
+  const config = (body: Partial<Pick<Task, 'network' | 'engine' | 'budget_usd' | 'token_limit' | 'model_id' | 'thinking_level'>> & { resume?: boolean }) => {
     void action('configuration', async () => {
       const response = await write(taskPath(taskId), body, 'PATCH')
       const updated = response.status === 204 ? await json<Task>(taskPath(taskId)) : await response.json() as Task
@@ -353,6 +397,7 @@ function TaskView({ task, view, linkedSnapshot, navigate, dialog, close, complet
   }
   return <>
     <div className="view-area">
+      {view==='Files'&&<div className="view-layer active" id="view-Files" role="tabpanel" aria-labelledby="tab-Files"><Files task={taskId} version={filesVersion}/></div>}
       <div className={`view-layer ${view === 'Session' ? 'active' : ''}`} role="tabpanel" aria-labelledby="tab-Session" id="view-Session" inert={view !== 'Session'}>
         <Session feed={feed} task={taskId} visible={view === 'Session'} />
       </div>
@@ -364,15 +409,20 @@ function TaskView({ task, view, linkedSnapshot, navigate, dialog, close, complet
       </div>
     </div>
     <form className="composer" onSubmit={(event) => { event.preventDefault(); send() }}>
-      <div className="composer-toolbar"><Segments label="Message mode" options={composeModes} value={mode} onChange={setMode} />{view !== 'Session' && <button type="button" className="composer-toggle" aria-expanded={!collapseComposer} onClick={() => setCollapseComposer(!collapseComposer)}>{collapseComposer ? 'Show composer' : 'Hide composer'}</button>}<ConnectionStatus feed={feed} /></div>
+      <div className="composer-toolbar"><label>Model <select aria-label="Task model" value={task.model_id??''} disabled={!!pending||state==='RUNNING'||state==='QUEUED'||state==='INTERRUPTING'} onChange={e=>config({model_id:e.target.value})}>{!task.model_id&&<option value="">Select model</option>}{profiles.filter(p=>p.enabled).map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
+      {model&&<span className="numeric" title="Last turn input and cache tokens / model context window">{contextUsed?.toLocaleString()??'—'} / {model.context_window.toLocaleString()}</span>}
+      {model?.supports_thinking&&task.engine==='pi'&&<label>Thinking <select aria-label="Thinking level" disabled={!!pending} value={task.thinking_level??model.default_thinking} onChange={e=>config({thinking_level:e.target.value})}>{thinkingLevels.map(l=><option key={l}>{l}</option>)}</select></label>}
+      <Segments label="Message mode" options={composeModes} value={mode} onChange={setMode} />{view !== 'Session' && <button type="button" className="composer-toggle" aria-expanded={!collapseComposer} onClick={() => setCollapseComposer(!collapseComposer)}>{collapseComposer ? 'Show composer' : 'Hide composer'}</button>}<ConnectionStatus feed={feed} /></div>
       <div style={view !== 'Session' && collapseComposer ? {display:"none"} : undefined} className="input-shell">
-        <textarea ref={composer} aria-label="Message agent" placeholder="Message agent…" rows={1} value={draft} onChange={(event) => setDraft(event.target.value)} />
-        <button className="icon-button send" aria-label="Send message" title="Send message (Ctrl+Enter)" type="submit" disabled={!draft.trim() || !!pending || reached || state === 'INTERRUPTING'}><ArrowUp size={16} /></button>
+        <label className="button file-upload" title={vision?'Attach images':'Selected model does not support image input'}>Image<input type="file" multiple accept="image/png,image/jpeg,image/webp" aria-label="Attach images" disabled={!vision||uploading||!!pending} onChange={e=>{void addImages(Array.from(e.target.files??[]));e.target.value=''}}/></label>
+        <textarea onPaste={e=>{const files=Array.from(e.clipboardData.files);if(files.length){e.preventDefault();if(vision)void addImages(files);else notify('Selected model does not support image input',true)}}} ref={composer} aria-label="Message agent" placeholder="Message agent…" rows={1} value={draft} onChange={(event) => setDraft(event.target.value)} />
+        <button className="icon-button send" aria-label="Send message" title="Send message (Ctrl+Enter)" type="submit" disabled={!draft.trim() || uploading || (!!images.length&&!vision) || state==="QUEUED" || !!pending || reached || state === 'INTERRUPTING'}><ArrowUp size={16} /></button>
         {resumeFunded && <button type="button" className="button replenish" disabled={!!pending} onClick={() => config({ resume: true })}>Resume</button>}
         {canAddTokens && <button type="button" className="button replenish numeric" disabled={!!pending} onClick={() => config({ token_limit: tokenLimit + tokenIncrement })}>+{tokenIncrement.toLocaleString()} tokens</button>}
         {canAddUsd && <button type="button" className="button replenish numeric" disabled={!!pending} onClick={() => config({ budget_usd: Math.round((usdLimit + usdIncrement) * 100) / 100 })}>+{money(usdIncrement)}</button>}
-        <button type="button" className="button danger interrupt" disabled={state !== 'RUNNING' || pending === 'interrupt'} onClick={interrupt}><Square size={11} /> {pending === 'interrupt' || state === 'INTERRUPTING' ? 'Interrupting…' : 'Interrupt'} <Shortcut>Esc</Shortcut></button>
+        <button type="button" className="button danger interrupt" disabled={(state !== 'RUNNING' && state!=='QUEUED') || pending === 'interrupt'} onClick={interrupt}><Square size={11} /> {pending === 'interrupt' || state === 'INTERRUPTING' ? 'Interrupting…' : 'Interrupt'} <Shortcut>Esc</Shortcut></button>
       </div>
+      {!!images.length&&<div className="attachment-strip">{images.map(a=><button type="button" key={a} aria-label="Remove attachment" onClick={()=>setImages(prev=>prev.filter(id=>id!==a))}><img src={'/api/v1'+taskPath(taskId,'attachments/'+a)} alt="Pending attachment"/></button>)}</div>}
     </form>
     <div className="right-drawer task-inspector" inert={!right}><Inspector task={task} feed={feed} pending={!!pending} onConfig={config} onTemplate={(text) => { setDraft(text); composer.current?.focus() }} /></div>
     {dialog === 'snapshot' && <Modal title="Create snapshot" onClose={close} error={error}><form className="dialog-form" onSubmit={(event) => {

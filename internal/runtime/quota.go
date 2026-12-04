@@ -98,7 +98,7 @@ func validateQuotaPath(path string) error {
 	return nil
 }
 
-func (m *Manager) prepareWorkspace(ctx context.Context, taskID, path string) error {
+func (m *Manager) PrepareWorkspace(ctx context.Context, taskID, path string) error {
 	if err := validateQuotaPath(path); err != nil {
 		return err
 	}
@@ -196,8 +196,17 @@ func (m *Manager) prepareWorkspace(ctx context.Context, taskID, path string) err
 // Protect the host-managed checkpoint archive separately from guest writes.
 // Existing archives are assigned to the project before adding new snapshots.
 func (m *Manager) PrepareCheckpointQuota(ctx context.Context, taskID, path string) error {
+	return m.privateQuota(ctx, taskID, "snapshots", path, snapshotHardBytes, snapshotHardInodes)
+}
+func (m *Manager) PrepareOutputQuota(ctx context.Context, taskID, kind, path string) error {
+	if kind != "deliverables" && kind != "attachments" {
+		return errors.New("invalid output quota")
+	}
+	return m.privateQuota(ctx, taskID, kind, path, quotaHardBytes, quotaHardInodes)
+}
+func (m *Manager) privateQuota(ctx context.Context, taskID, kind, path string, hardBytes int64, hardInodes uint64) error {
 	if !validID(taskID) {
-		return errors.New("invalid task ID for checkpoint quota")
+		return errors.New("invalid task ID for private storage quota")
 	}
 	if err := os.MkdirAll(path, 0700); err != nil {
 		return err
@@ -217,7 +226,7 @@ func (m *Manager) PrepareCheckpointQuota(ctx context.Context, taskID, path strin
 	if info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) || info.Mode().Perm()&0077 != 0 {
 		return errors.New("checkpoint quota requires a private host directory")
 	}
-	return m.configureQuota(ctx, taskID+"/snapshots", path, file, snapshotHardBytes, snapshotHardInodes)
+	return m.configureQuota(ctx, taskID+"/"+kind, path, file, hardBytes, hardInodes)
 }
 
 func (m *Manager) configureQuota(ctx context.Context, taskID, path string, file *os.File, hardBytes int64, hardInodes uint64) error {

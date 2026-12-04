@@ -68,6 +68,7 @@ func (c Config) Check() error {
 }
 
 type Handler struct {
+	Registry    *Registry
 	Store       *state.Store
 	Task, Token string
 	Config      Config
@@ -90,10 +91,12 @@ type request struct {
 		Content   json.RawMessage
 		ToolCalls []struct{ Type string } `json:"tool_calls"`
 	}
-	Tools       []struct{ Type string }
-	WebSearch   json.RawMessage `json:"web_search_options"`
-	ServiceTier string          `json:"service_tier"`
-	Modalities  []string
+	Tools         []struct{ Type string }
+	WebSearch     json.RawMessage `json:"web_search_options"`
+	ServiceTier   string          `json:"service_tier"`
+	ResponseInput json.RawMessage `json:"input"`
+	ResponseMax   int64           `json:"max_output_tokens"`
+	Modalities    []string
 
 	Model         string
 	Max           int64 `json:"max_tokens"`
@@ -117,22 +120,54 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(w, 401, "invalid task credential")
 		return
 	}
-	if r.Method != "POST" || (r.URL.Path != "/v1/messages" && r.URL.Path != "/v1/chat/completions") || (r.URL.RawQuery != "" && !(r.URL.Path == "/v1/messages" && r.URL.RawQuery == "beta=true")) {
+	if r.Method != "POST" || (r.URL.Path != "/v1/messages" && r.URL.Path != "/v1/chat/completions" && r.URL.Path != "/v1/responses") || (r.URL.RawQuery != "" && !(r.URL.Path == "/v1/messages" && r.URL.RawQuery == "beta=true")) {
 		reject(w, 404, "unsupported model endpoint")
 		return
 	}
 	c := h.Config
-	if e := c.Check(); e != nil {
-		reject(w, 503, e.Error())
-		return
-	}
-	raw, e := io.ReadAll(http.MaxBytesReader(w, r.Body, 4<<20))
+	raw, e := io.ReadAll(http.MaxBytesReader(w, r.Body, 48<<20))
 	var in request
 	if e != nil || json.Unmarshal(raw, &in) != nil || in.N > 1 || in.N < 0 {
 		reject(w, 400, "invalid request or unpriced model")
 		return
 	}
-	if in.Model != c.Tariff.Model {
+	outputLimit := int64(1000000)
+	vision := true
+	if h.Registry != nil {
+		route, ok := h.Registry.Table().Lookup(in.Model)
+		if !ok || !route.Profile.Enabled {
+			reject(w, 400, "model is not enabled")
+			return
+		}
+		paths := map[string]string{"anthropic-messages": "/v1/messages", "openai-completions": "/v1/chat/completions", "openai-responses": "/v1/responses"}
+		if r.URL.Path != paths[route.Profile.API] {
+			reject(w, 400, "request API does not match model profile")
+			return
+		}
+		if route.key == "" {
+			reject(w, 503, "model credential missing")
+			return
+		}
+		c.Origin, c.Key, c.Tariff = route.Profile.BaseURL, route.key, route.tariff()
+		outputLimit = route.Profile.MaxOutput
+		vision = route.Profile.Vision
+		if route.Profile.Upstream != in.Model {
+			var envelope map[string]json.RawMessage
+			if e = json.Unmarshal(raw, &envelope); e != nil {
+				reject(w, 400, "invalid model request")
+				return
+			}
+			envelope["model"], _ = json.Marshal(route.Profile.Upstream)
+			raw, e = json.Marshal(envelope)
+			if e != nil {
+				reject(w, 400, "invalid model request")
+				return
+			}
+		}
+	} else if err := c.Check(); err != nil {
+		reject(w, 503, err.Error())
+		return
+	} else if in.Model != c.Tariff.Model {
 		price, ok := c.Models[in.Model]
 		if !ok || price.Model != in.Model {
 			reject(w, 400, "model is not enabled")
@@ -148,8 +183,8 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(w, 400, "unpriced provider service or tool")
 		return
 	}
-	maxOutput := max(in.Max, in.Completion)
-	if maxOutput <= 0 || maxOutput > 1000000 {
+	maxOutput := max(in.Max, in.Completion, in.ResponseMax)
+	if maxOutput <= 0 || maxOutput > outputLimit {
 		reject(w, 400, "a bounded output token limit is required")
 		return
 	}
@@ -170,7 +205,11 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		p.Input, p.Output, p.CacheWrite, p.Cached = 0, 0, 0, 0
 	}
-	input := in.reserveInput(int64(len(raw)), p.MaxInput)
+	input, err := in.inputReservation(int64(len(raw)), p.MaxInput, vision)
+	if err != nil {
+		reject(w, 400, err.Error())
+		return
+	}
 	held := state.Usage{Tokens: input + maxOutput, NUSD: input*max(p.Cached, p.CacheWrite, p.Input) + maxOutput*p.Output}
 	pause := sync.OnceFunc(h.Pause)
 	if e = h.Store.Reserve(h.Task, held); e != nil {
@@ -219,7 +258,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer settle()
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	upstream, e := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(c.Origin, "/")+r.URL.RequestURI(), bytes.NewReader(raw))
+	upstream, e := http.NewRequestWithContext(ctx, "POST", endpoint(c.Origin, r.URL.RequestURI()), bytes.NewReader(raw))
 	if e != nil {
 		panic(e)
 	}
@@ -280,7 +319,7 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ct := res.Header.Get("Content-Type")
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Cache-Control", "no-store")
-	m := meter{messages: r.URL.Path == "/v1/messages"}
+	m := meter{messages: r.URL.Path == "/v1/messages", responses: r.URL.Path == "/v1/responses"}
 	receipt := func() (state.Usage, bool) {
 		usage := state.Usage{Tokens: m.tokens, NUSD: m.cost}
 		if usage.Tokens > held.Tokens || usage.NUSD > held.NUSD {
@@ -390,59 +429,6 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-}
-
-// Provider-run tools and non-token tariffs require separate pricing. User-defined
-// functions execute inside the task and do not introduce a provider-side fee.
-// Plain text has a bounded wire representation. Remote media and unknown
-// content blocks retain the configured maximum regardless of their URL length.
-func (r request) reserveInput(size, ceiling int64) int64 {
-	if len(r.Messages) == 0 {
-		return ceiling
-	}
-	for _, m := range r.Messages {
-		if m.Role == "assistant" && len(m.ToolCalls) > 0 && (len(m.Content) == 0 || string(m.Content) == "null") {
-			for _, call := range m.ToolCalls {
-				if call.Type != "function" {
-					return ceiling
-				}
-			}
-			continue
-		}
-		if !boundedMessageContent(m.Content, true) {
-			return ceiling
-		}
-	}
-	return min(ceiling, 2*size+512+32*int64(len(r.Messages)))
-}
-
-func boundedMessageContent(content json.RawMessage, allowTools bool) bool {
-	if len(content) > 0 && content[0] == '"' {
-		return true
-	}
-	var parts []struct {
-		Type    string
-		Content json.RawMessage
-	}
-	if json.Unmarshal(content, &parts) != nil || len(parts) == 0 {
-		return false
-	}
-	for _, part := range parts {
-		switch part.Type {
-		case "text":
-		case "tool_use":
-			if !allowTools {
-				return false
-			}
-		case "tool_result":
-			if !allowTools || !boundedMessageContent(part.Content, false) {
-				return false
-			}
-		default:
-			return false
-		}
-	}
-	return true
 }
 
 func (r request) tokenPriced() bool {

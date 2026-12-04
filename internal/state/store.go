@@ -34,6 +34,10 @@ type Reservation struct {
 	USD    float64 `json:"usd,omitempty"`
 }
 type Task struct {
+	Role            string       `json:"role"`
+	Parent          string       `json:"parent_task_id,omitempty"`
+	ModelID         string       `json:"model_id,omitempty"`
+	ThinkingLevel   string       `json:"thinking_level,omitempty"`
 	Blocked         *Reservation `json:"blocked_reservation,omitempty"`
 	ID              string       `json:"id"`
 	Name            string       `json:"name"`
@@ -109,18 +113,17 @@ type taskDocument struct {
 var statusHash = maphash.MakeSeed()
 
 type Store struct {
-	lastTelemetryPrune atomic.Int64
-	status             [16]atomic.Pointer[taskDocument]
-	sessions           browserSessions
-	indexMu            sync.Mutex
-	generation         atomic.Uint64
-	index              atomic.Pointer[taskIndex]
-	inserts            [3]*sql.Stmt
-	streamInsert       *sql.Stmt
-	db                 *sql.DB
-	reader             *sql.DB
-	mu                 sync.Mutex
-	wake               map[string]chan struct{}
+	status       [16]atomic.Pointer[taskDocument]
+	sessions     browserSessions
+	indexMu      sync.Mutex
+	generation   atomic.Uint64
+	index        atomic.Pointer[taskIndex]
+	inserts      [3]*sql.Stmt
+	streamInsert *sql.Stmt
+	db           *sql.DB
+	reader       *sql.DB
+	mu           sync.Mutex
+	wake         map[string]chan struct{}
 }
 
 func Open(path string) (*Store, error) {
@@ -130,14 +133,12 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	// This single connection owns both telemetry and authoritative events.
-	// Reuse the WAL sooner so an idle task's one-Hz durable telemetry does
-	// not grow its file cache by multiple megabytes before checkpointing.
+	// Keep the single writer and checkpoint its WAL at a bounded page count.
 	_, err = db.Exec(`PRAGMA wal_autocheckpoint=64;
  CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, body BLOB NOT NULL);
  CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL REFERENCES tasks(id), kind TEXT NOT NULL, at TEXT NOT NULL, data BLOB NOT NULL);
  CREATE INDEX IF NOT EXISTS task_seq ON events(task,seq);
- CREATE INDEX IF NOT EXISTS telemetry_age ON events(at) WHERE kind='telemetry';
+ DROP INDEX IF EXISTS telemetry_age;
  CREATE TABLE IF NOT EXISTS revoked_sessions(digest BLOB PRIMARY KEY, expires INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS retired_snapshots(task TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(task,id));
  CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks(id), body BLOB NOT NULL);
@@ -181,6 +182,10 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	if _, err = db.Exec(migrateTokenLimit, DefaultTokenLimit); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if _, err = db.Exec(modelSchema + "\n" + workSchema); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -231,6 +236,7 @@ func (s *Store) transaction(id string, taskChanged bool, op func(*sql.Tx) error)
 	if e = tx.Commit(); e == nil {
 		if taskChanged {
 			s.generation.Add(1)
+			s.Notify()
 		}
 		s.signal(id)
 	}
@@ -402,16 +408,6 @@ func (s *Store) Append(id, kind string, data any) error {
 		return err
 	}
 	// A standalone INSERT is already one durable SQLite transaction.
-	if kind == "telemetry" {
-		now := time.Now().UTC()
-		last := s.lastTelemetryPrune.Load()
-		if now.Unix()-last >= 3600 && s.lastTelemetryPrune.CompareAndSwap(last, now.Unix()) {
-			if _, err := s.db.Exec("DELETE FROM events WHERE kind='telemetry' AND at < ?", now.Add(-24*time.Hour).Format(time.RFC3339Nano)); err != nil {
-				s.lastTelemetryPrune.CompareAndSwap(now.Unix(), last)
-				return err
-			}
-		}
-	}
 	_, err = s.inserts[0].Exec(id, Now(), kind, raw)
 	if err == nil {
 		s.signal(id)

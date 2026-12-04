@@ -22,14 +22,18 @@ export const Terminal = memo(function Terminal({ task, nodes, node, onSelect }: 
   onSelect: (node: string) => void
 }) {
   const [mode, setMode] = useState<Mode>('shell')
-  const [opened, setOpened] = useState<readonly string[]>([])
-  const active = JSON.stringify([node, mode])
-  const keys = opened.includes(active) ? opened : [...opened, active]
-  useEffect(() => {setOpened(previous => previous.includes(active) ? previous : [...previous, active])}, [active])
-  return <>{keys.map(key => {
-    const [name, type] = JSON.parse(key) as [string, Mode]
-    return <TerminalPane key={key} task={task} nodes={nodes} node={name} mode={type} active={key === active} onMode={setMode} onSelect={onSelect} />
-  })}</>
+  const [split,setSplit]=useState(false)
+  const [second,setSecond]=useState(nodes.find(n=>n.name!==node)?.name??node)
+  const [secondMode,setSecondMode]=useState<Mode>('serial')
+  const [opened,setOpened]=useState<readonly string[]>([])
+  const left=JSON.stringify([node,mode]),right=JSON.stringify([second,secondMode])
+  const keys=[...new Set([...opened,left,...(split?[right]:[])])]
+  useEffect(()=>{setOpened(previous=>[...new Set([...previous,left,...(split?[right]:[])])])},[left,right,split])
+  return <div className="terminal-layout"><div className="terminal-split-bar"><button className="button" aria-pressed={split} disabled={!node} onClick={()=>setSplit(!split)}>Split</button></div><div className={'terminal-panes '+(split?'split':'')}>{keys.map(key=>{
+    const [name,type]=JSON.parse(key) as [string,Mode]
+    const isLeft=key===left,isRight=split && key===right && !isLeft
+    return <div key={key} hidden={!isLeft&&!isRight} style={{gridColumn:isLeft?1:2,gridRow:1}}><TerminalPane task={task} nodes={nodes} node={name} mode={type} active={isLeft||isRight} onMode={isRight?setSecondMode:setMode} onSelect={isRight?setSecond:onSelect}/></div>
+  })}{split&&left===right&&<div><label>Second node<select value={second} onChange={e=>setSecond(e.target.value)}>{nodes.map(n=><option key={n.name}>{n.name}</option>)}</select></label><Segments label="Second terminal mode" options={modes} value={secondMode} onChange={setSecondMode}/></div>}</div></div>
 })
 
 function TerminalPane({ task, nodes, node, mode, active, onMode, onSelect }: {

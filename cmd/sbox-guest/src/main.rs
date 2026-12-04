@@ -1,4 +1,5 @@
 mod control;
+mod service;
 mod socket;
 mod sys;
 mod trace;
@@ -48,6 +49,15 @@ fn boot_mounts() -> io::Result<()> {
         libc::MS_NOSUID | libc::MS_NODEV,
         Some(c"mode=1777,size=64m"),
     )?;
+    sys::mount(
+        c"tmpfs",
+        c"/run",
+        c"tmpfs",
+        libc::MS_NOSUID | libc::MS_NODEV,
+        Some(c"mode=0755,size=160m"),
+    )?;
+    fs::create_dir_all("/run/sbox/svc")?;
+    fs::create_dir_all("/run/sbox/svc-bin")?;
     sys::mount_workspace(sys::WORKSPACE)?;
     if Path::new("/dev/pmem1").try_exists()? {
         sys::mount(

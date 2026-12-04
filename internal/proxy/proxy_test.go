@@ -356,7 +356,14 @@ func TestPlainTextReservationAndUnknownContent(t *testing.T) {
 		if err := json.Unmarshal([]byte(tc.body), &in); err != nil {
 			t.Fatal(err)
 		}
-		if got := in.reserveInput(100, 200000); got != tc.want {
+		got, err := in.inputReservation(100, 200000, true)
+		if strings.Contains(tc.body, "\"type\":\"image") {
+			if err == nil {
+				t.Fatal("malformed image admitted")
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
 			t.Fatalf("reserveInput(%s)=%d, want %d", tc.body, got, tc.want)
 		}
 	}

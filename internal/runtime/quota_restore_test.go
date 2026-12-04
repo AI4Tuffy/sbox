@@ -30,7 +30,7 @@ func TestPhysicalRestoreQuotaAccounting(t *testing.T) {
 			t.Run(test.name, func(t *testing.T) {
 				m, scene := requirePhysical(t)
 				spec := physicalSpec(t, scene, "L1", "proof")
-				if err := m.prepareWorkspace(t.Context(), spec.TaskID, spec.Workspace); err != nil {
+				if err := m.PrepareWorkspace(t.Context(), spec.TaskID, spec.Workspace); err != nil {
 					t.Fatal(err)
 				}
 				root, err := openDirectory(spec.Workspace)
@@ -102,7 +102,7 @@ func TestPhysicalRestoreQuotaAccounting(t *testing.T) {
 func testPhysicalRestoreLegacySymlink(t *testing.T) {
 	m, scene := requirePhysical(t)
 	spec := physicalSpec(t, scene, "L1", "legacy-symlink")
-	if err := m.prepareWorkspace(t.Context(), spec.TaskID, spec.Workspace); err != nil {
+	if err := m.PrepareWorkspace(t.Context(), spec.TaskID, spec.Workspace); err != nil {
 		t.Fatal(err)
 	}
 	root, err := openDirectory(spec.Workspace)
@@ -173,7 +173,7 @@ func testPhysicalAlternateQuotaFallback(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	require(m.prepareWorkspace(t.Context(), spec.TaskID, spec.Workspace))
+	require(m.PrepareWorkspace(t.Context(), spec.TaskID, spec.Workspace))
 	writeAgentMountFixture(t, spec.Workspace)
 	anchors := agentMountAnchors(spec.Workspace)
 	require(os.Remove(filepath.Join(spec.Workspace, agentMetadataDir, agentSessionsDir, "anchor")))
@@ -359,7 +359,7 @@ func TestRestoreProjectCrashProcess(t *testing.T) {
 func testPhysicalAlternateRestoreProject(t *testing.T) {
 	m, scene := requirePhysical(t)
 	spec := physicalSpec(t, scene, "L1", "alternate")
-	if err := m.prepareWorkspace(t.Context(), spec.TaskID, spec.Workspace); err != nil {
+	if err := m.PrepareWorkspace(t.Context(), spec.TaskID, spec.Workspace); err != nil {
 		t.Fatal(err)
 	}
 	stage := makeFixtureDir(t, filepath.Join(scene, "original-stage"))

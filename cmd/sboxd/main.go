@@ -220,7 +220,15 @@ func run() error {
 	if e = db.Recover(); e != nil {
 		return e
 	}
+	registry, e := proxy.NewRegistry(db, root, cfg)
+	if e != nil {
+		return e
+	}
 	core := control.New(db, manager, root, token, cfg)
+	core.Registry = registry
+	if e = core.StartOrchestration(); e != nil {
+		return e
+	}
 	assets, e := fs.Sub(web.Assets, "dist")
 	if e != nil {
 		return e

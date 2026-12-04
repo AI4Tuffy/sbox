@@ -11,7 +11,10 @@ export type Node = { name: string; level: Level; source_read_only?: boolean; sta
 export type TaskConfig = { name: string; engine: Engine; network: Network; budget_usd?: number; token_limit?: number }
 export type Task = TaskConfig & {
   id: string
-  state: 'IDLE' | 'RUNNING' | 'INTERRUPTING' | 'PAUSED' | 'FAILED'
+  model_id?: string
+  thinking_level?: string
+  role?: 'master'|'worker'
+  state: 'QUEUED' | 'IDLE' | 'RUNNING' | 'INTERRUPTING' | 'PAUSED' | 'FAILED'
   snapshot_id?: string
   spent_usd?: number
   used_tokens?: number
