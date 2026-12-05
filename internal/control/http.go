@@ -544,7 +544,7 @@ func (c *Core) task(w http.ResponseWriter, r *http.Request) {
 				fail(w, err)
 				return
 			}
-			limit, err := integer(r, "limit", 200, 1, 512)
+			limit, err := integer(r, "limit", 30, 1, 100)
 			if err != nil {
 				fail(w, err)
 				return

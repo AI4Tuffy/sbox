@@ -637,6 +637,7 @@ export function Session({
   const pointerAtScrollbar = useRef(false)
   const touchStartY = useRef<number | undefined>(undefined)
   const olderAnchor = useRef<{ scrollHeight: number; scrollTop: number; prevCount: number } | null>(null)
+  const lastScrollLoadAt = useRef(0)
   const prevLoadingInitial = useRef(loadingInitial)
 
   const [showLatest, setShowLatest] = useState(false)
@@ -663,7 +664,7 @@ export function Session({
     getScrollElement: () => parent.current,
     getItemKey: getKey,
     estimateSize: () => 56,
-    overscan: 10,
+    overscan: 5,
     useAnimationFrameWithResizeObserver: true,
   })
   virtual.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) =>
@@ -737,7 +738,8 @@ export function Session({
       updateLatch(false)
     }
 
-    if (!pinned.current && top < 300 && hasOlder && !loadingOlder) {
+    if (!pinned.current && top < 120 && hasOlder && !loadingOlder && performance.now() - lastScrollLoadAt.current > 400) {
+      lastScrollLoadAt.current = performance.now()
       triggerLoadOlder()
     }
   }

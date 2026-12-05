@@ -446,9 +446,52 @@ function Workbench({
   const reportsVersion = useStore(feed, (s) => s.reportsVersion)
   const snapshotsVersion = useStore(feed, (s) => s.snapshotsVersion)
 
+  const lastCounterSync = useRef(0)
+  const pendingCounterTask = useRef<Task | null>(null)
+  const counterTimer = useRef<number | undefined>(undefined)
   useEffect(() => {
-    if (taskUpdate) onUpdate(taskUpdate)
+    if (!taskUpdate) return
+    const structuralChanged =
+      !task ||
+      task.id !== taskUpdate.id ||
+      task.state !== taskUpdate.state ||
+      task.name !== taskUpdate.name ||
+      task.model_id !== taskUpdate.model_id ||
+      task.thinking_level !== taskUpdate.thinking_level ||
+      task.network !== taskUpdate.network ||
+      task.engine !== taskUpdate.engine ||
+      task.nodes.length !== taskUpdate.nodes.length ||
+      task.nodes.some((n, i) => n.state !== taskUpdate.nodes[i]?.state)
+    const now = performance.now()
+    if (structuralChanged || now - lastCounterSync.current >= 1000) {
+      lastCounterSync.current = now
+      pendingCounterTask.current = null
+      if (counterTimer.current !== undefined) {
+        clearTimeout(counterTimer.current)
+        counterTimer.current = undefined
+      }
+      onUpdate(taskUpdate)
+      return
+    }
+    pendingCounterTask.current = taskUpdate
+    if (counterTimer.current === undefined) {
+      counterTimer.current = window.setTimeout(() => {
+        counterTimer.current = undefined
+        if (pendingCounterTask.current) {
+          lastCounterSync.current = performance.now()
+          onUpdate(pendingCounterTask.current)
+          pendingCounterTask.current = null
+        }
+      }, 1000 - (now - lastCounterSync.current))
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [taskUpdate, onUpdate])
+  useEffect(
+    () => () => {
+      if (counterTimer.current !== undefined) clearTimeout(counterTimer.current)
+    },
+    [],
+  )
 
   useEffect(() => {
     if (!task) return

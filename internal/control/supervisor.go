@@ -560,6 +560,11 @@ func (c *Core) instructions(t state.Task) error {
 - 预置运行时层：/opt/runtimes
 - Token 配额：%s
 
+## 沙箱网络与代理规范（重要）
+- SBOX 靶机内**不开放直连外网与本地 UDP/53 DNS**，因此 `+"`getent hosts`"+`、`+"`dig`"+`、`+"`nslookup`"+`、`+"`ping`"+` 失败属于正常隔离行为，**不代表无网络**；
+- 当网络策略为 `+"`pull-only`"+` 或 `+"`audited`"+` 时，系统已自动注入 `+"`http_proxy`"+` / `+"`https_proxy`"+`（`+"`10.82.0.1:<port>`"+`），由宿主机代理完成远程 DNS 解析与 HTTPS 转发。拉取源码或安装依赖（`+"`curl`"+`、`+"`git`"+`、`+"`pip`"+`、`+"`npm`"+`、`+"`apt`"+`）请直接走环境变量代理，切勿加 `+"`--noproxy`"+`；
+- 若当前任务被设为 `+"`offline`"+` 且确实缺少源码/依赖无法继续，请通过 `+"`sbx report --status blocked`"+` 明确向总控申请开启 `+"`pull-only`"+` 或 `+"`audited`"+`，切勿原地死磕。
+
 ## 命令执行与多机靶标服务规范
 - **短时命令（编译、探测、运行验证脚本、采集诊断结果）**：统一使用 `+"`sbx exec [--timeout DURATION] NODE -- PROGRAM [ARGS...]`"+`。前台 `+"`exec`"+` 退出时会自动回收其整个进程组，切勿用 `+"`sbx exec`"+` 后台拉起常驻服务。
 - **常驻靶标/服务端进程（含多机 `+"`victim`"+` 靶机服务）**：使用 `+"`sbx bg start [--stage-bin] NODE NAME -- PROGRAM ARGS`"+` 启动，配合 `+"`sbx bg list`"+`、`+"`sbx bg logs`"+`、`+"`sbx bg stop`"+` 管理。若服务需要跨 L2 快照/检查点存活，必须加 `+"`--stage-bin`"+` 暂存可执行文件，并将服务打开的文件放在 `+"`/workspace`"+` 之外。

@@ -319,7 +319,7 @@ export function NewTaskModal({
 
   const [name, setName] = useState('')
   const [engine, setEngine] = useState<Engine>('pi')
-  const [network, setNetwork] = useState<Network>('offline')
+  const [network, setNetwork] = useState<Network>('pull-only')
   const [modelID, setModelID] = useState<string>(() => profiles.find((p) => p.is_worker_default)?.id ?? '')
   const [thinking, setThinking] = useState<string>('off')
   const [tokenLimit, setTokenLimit] = useState<number>(defaultTokenLimit)

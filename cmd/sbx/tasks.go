@@ -28,7 +28,7 @@ func taskArgs(args []string) (method, path string, body []byte, err error) {
 	if op == "create" {
 		name := f.String("name", "", "")
 		nodes := f.String("nodes", "", "")
-		network := f.String("network", "offline", "")
+		network := f.String("network", "pull-only", "")
 		model := f.String("model", "", "")
 		thinking := f.String("thinking", "", "")
 		tokens := f.Int64("token-limit", -1, "")

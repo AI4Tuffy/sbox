@@ -12,7 +12,7 @@ import (
 
 func TestPullRejectsBeforeNetwork(t *testing.T) {
 	p := New("t", "n", t.TempDir(), []string{"registry.example"}, func() string { return "pull-only" })
-	for _, v := range []struct{ method, url string }{{"POST", "http://registry.example/pkg"}, {"GET", "http://unlisted.example/out"}, {"CONNECT", "https://registry.example:443"}} {
+	for _, v := range []struct{ method, url string }{{"POST", "http://registry.example/pkg"}, {"GET", "http://unlisted.example/out"}, {"CONNECT", "https://unlisted.example:443"}} {
 		r := httptest.NewRequest(v.method, v.url, nil)
 		w := httptest.NewRecorder()
 		p.ServeHTTP(w, r)

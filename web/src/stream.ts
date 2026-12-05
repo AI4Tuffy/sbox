@@ -70,7 +70,7 @@ const emptyTelemetry: Telemetry = {
 }
 
 const maxPreview = 32 * 1024
-const pageLimit = 40
+const pageLimit = 30
 const maximumPending = 2048
 const maximumPendingBytes = 4 * 1024 * 1024
 const knownStates = new Set<string>(['QUEUED', 'IDLE', 'RUNNING', 'INTERRUPTING', 'PAUSED', 'FAILED'])
@@ -1099,11 +1099,30 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
     feed.setState(changed)
   }
 
+  let flushTimer: number | undefined
+  function scheduleFlush(immediate: boolean) {
+    if (immediate) {
+      if (flushTimer !== undefined) {
+        clearTimeout(flushTimer)
+        flushTimer = undefined
+      }
+      if (frame === undefined) frame = requestAnimationFrame(flush)
+      return
+    }
+    if (frame !== undefined || flushTimer !== undefined) return
+    flushTimer = window.setTimeout(() => {
+      flushTimer = undefined
+      if (!closed && frame === undefined) frame = requestAnimationFrame(flush)
+    }, 50)
+  }
+
   function push(event: WireEvent, size = 0) {
     if (event.task_id !== taskId || !Number.isSafeInteger(event.seq) || event.seq <= (queue.at(-1)?.seq ?? seq)) return
     queue.push(event)
     queueBytes += size
-    if (frame === undefined) frame = requestAnimationFrame(flush)
+    // 仅纯流式增量做 50ms 合并节流（~20 FPS），状态变更/用户消息/结束事件立即渲染
+    const immediate = event.kind !== 'agent.raw' || queue.length >= 64
+    scheduleFlush(immediate)
   }
 
   function scheduleReconnect() {
@@ -1412,6 +1431,7 @@ export function connectFeed(taskId: string, feed: Feed, onLogin: () => void) {
     if (retryTimer !== undefined) clearTimeout(retryTimer)
     if (telemetryTimer !== undefined) clearTimeout(telemetryTimer)
     if (frame !== undefined) cancelAnimationFrame(frame)
+    if (flushTimer !== undefined) clearTimeout(flushTimer)
     queue = []
     queueBytes = 0
   }

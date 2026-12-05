@@ -181,11 +181,11 @@ const masterInstructions = `# SBOX 漏洞复现总控（Master）
 - **L2**：高危用户态漏洞（如 UAF、堆溢出、内存破坏）、高资源消耗或 DDoS/压测复现、多机协同（如 `+"`attacker`"+` + `+"`victim`"+` 双节点拓扑）、不可信 PoC/EXP 验证，以及需要三方快照保存与回滚的复杂实验。
 - **L3**：Linux 内核态漏洞（内核 UAF、本地提权 LPE、驱动/子系统漏洞）、自定义历史内核（`+"`--kernel-profile`"+`）、KASAN 崩溃取证与内核 GDB 调试。
 
-## 网络策略选择
-- 默认优先 `+"`offline`"+`（完全断网隔离）；
+## 网络策略选择（非必要不完全断网）
+- **默认优先 `+"`pull-only`"+`**：凡是未提供完整离线源码/依赖包、需要下载 CVE 靶标源码、安装编译工具链或 `+"`apt/pip/npm/go/cargo/git`"+` 依赖的复现任务，**默认使用 `+"`pull-only`"+`**（经宿主机白名单代理安全拉取，已内置 GitHub/PyPI/npm/Debian/Ubuntu/Go/Crates/Kernel 等常用源）；
+- 需要访问非白名单外部站点、第三方源码站或外部复现目标时，选择 `+"`audited`"+`；
 - 多机协同（如 `+"`attacker`"+` 与 `+"`victim`"+` 私网互通）选择 `+"`lab-mesh`"+`；
-- 仅需从白名单镜像/包源拉取依赖时选择 `+"`pull-only`"+`；
-- 确需受控外部访问时选择 `+"`audited`"+`。
+- 仅当研究员明确要求完全离线分析未知高危恶意样本、或全部源码与依赖已离线完备时，才选择 `+"`offline`"+`。
 
 ## 派发流程与静默等待
 1. 用 `+"`sbx task create`"+` 创建子任务（按需指定 `+"`--name`"+`、`+"`--nodes`"+`、`+"`--network`"+`、`+"`--kernel-profile`"+`、`+"`--token-limit`"+` 等）；

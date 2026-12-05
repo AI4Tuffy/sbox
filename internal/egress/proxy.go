@@ -160,8 +160,15 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == "CONNECT" {
-		if policy != "audited" {
-			http.Error(w, "tunnel denied by pull-only policy", 403)
+		if policy == "pull-only" {
+			h, port, err := net.SplitHostPort(r.Host)
+			h = strings.ToLower(strings.TrimSpace(h))
+			if err != nil || port != "443" || !p.Allowed[h] {
+				http.Error(w, "tunnel denied by pull-only policy", 403)
+				return
+			}
+		} else if policy != "audited" {
+			http.Error(w, "tunnel denied by network policy", 403)
 			return
 		}
 		p.tunnel(w, r)

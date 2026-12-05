@@ -284,6 +284,10 @@ impl<'a> Command<'a> {
         if let Some(port) = proxy_port {
             environment.push(c_string(format!("http_proxy=http://10.82.0.1:{port}"))?);
             environment.push(c_string(format!("https_proxy=http://10.82.0.1:{port}"))?);
+            environment.push(c_string(format!("HTTP_PROXY=http://10.82.0.1:{port}"))?);
+            environment.push(c_string(format!("HTTPS_PROXY=http://10.82.0.1:{port}"))?);
+            environment.push(c"no_proxy=127.0.0.1,localhost,10.82.0.0/24".into());
+            environment.push(c"NO_PROXY=127.0.0.1,localhost,10.82.0.0/24".into());
         }
         Ok(Self {
             workspace,

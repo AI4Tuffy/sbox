@@ -378,6 +378,42 @@ func (l *link) preparePort(ctx context.Context) error {
 	return nil
 }
 
+var defaultPullHosts = []string{
+	"github.com",
+	"api.github.com",
+	"raw.githubusercontent.com",
+	"codeload.github.com",
+	"objects.githubusercontent.com",
+	"release-assets.githubusercontent.com",
+	"pypi.org",
+	"files.pythonhosted.org",
+	"registry.npmjs.org",
+	"deb.debian.org",
+	"security.debian.org",
+	"archive.ubuntu.com",
+	"security.ubuntu.com",
+	"proxy.golang.org",
+	"sum.golang.org",
+	"crates.io",
+	"static.crates.io",
+	"index.crates.io",
+	"cdn.kernel.org",
+	"ftp.gnu.org",
+	"dl-cdn.alpinelinux.org",
+}
+
+func pullAllowlist() []string {
+	raw := strings.TrimSpace(os.Getenv("SBOX_PULL_HOSTS"))
+	if raw == "" {
+		return defaultPullHosts
+	}
+	if strings.HasPrefix(raw, "+") {
+		extra := strings.Split(strings.TrimPrefix(raw, "+"), ",")
+		return append(append([]string(nil), defaultPullHosts...), extra...)
+	}
+	return strings.Split(raw, ",")
+}
+
 func (l *link) ensureGateway(ctx context.Context, n *Node, policy string) error {
 	if l.gateway != nil || (policy != "pull-only" && policy != "audited") {
 		return nil
@@ -396,7 +432,7 @@ func (l *link) ensureGateway(ctx context.Context, n *Node, policy string) error 
 	if e != nil {
 		return e
 	}
-	handler := egress.New(n.spec.TaskID, n.spec.Name, cache, strings.Split(os.Getenv("SBOX_PULL_HOSTS"), ","), func() string { return l.policy.Load().(string) })
+	handler := egress.New(n.spec.TaskID, n.spec.Name, cache, pullAllowlist(), func() string { return l.policy.Load().(string) })
 	handler.Limits = &l.task.limits
 	g, e := newGateway(sock, handler)
 	if e != nil {
